@@ -1,6 +1,10 @@
 import * as THREE from 'three';
-import type { DoorState, LocationArchetype, MapData, MatchSnapshot } from '../sim/types';
-import type { GraphicsSceneRig } from './lighting';
+import type { DoorState, MapData, MatchSnapshot } from '../sim/types';
+import {
+  resolveAtmospherePreset,
+  type AtmospherePreset,
+  type GraphicsSceneRig,
+} from './lighting';
 
 export interface DoorVisual {
   id: string;
@@ -213,7 +217,86 @@ function createExtractionStripeTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createSkyboxDome(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
+/** Soft dark gradient apron texture for wall-to-floor & cover-to-floor contact AO shadows */
+function createContactAOTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.clearRect(0, 0, size, size);
+  const grad = ctx.createRadialGradient(size / 2, size / 2, size * 0.16, size / 2, size / 2, size * 0.5);
+  grad.addColorStop(0, 'rgba(2, 6, 23, 0.62)');
+  grad.addColorStop(0.6, 'rgba(2, 6, 23, 0.34)');
+  grad.addColorStop(1, 'rgba(2, 6, 23, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** Subtle muted hazard stripe band for exterior perimeter jersey barriers */
+function createHazardStripeTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#1f2937';
+  ctx.fillRect(0, 0, size, 64);
+
+  ctx.fillStyle = '#d97706';
+  for (let i = -64; i < size + 64; i += 44) {
+    ctx.beginPath();
+    ctx.moveTo(i, 64);
+    ctx.lineTo(i + 20, 64);
+    ctx.lineTo(i + 44, 0);
+    ctx.lineTo(i + 24, 0);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+/** Illuminated green highway gantry signboard texture */
+function createHighwaySignTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#064e3b';
+  ctx.fillRect(0, 0, 512, 128);
+  ctx.strokeStyle = '#ecfdf5';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(8, 8, 496, 112);
+
+  ctx.fillStyle = '#ecfdf5';
+  ctx.font = 'bold 34px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('METRO EXPWY  //  TUNNEL', 256, 56);
+  ctx.fillStyle = '#4ade80';
+  ctx.font = 'bold 26px monospace';
+  ctx.fillText('▲   BRIDGE ESCAPE   ▲', 256, 96);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createSkyboxDome(atmosphere: AtmospherePreset): {
+  mesh: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+} {
   const geo = new THREE.SphereGeometry(120, 24, 16);
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
@@ -221,11 +304,12 @@ function createSkyboxDome(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
     depthWrite: false,
     fog: false,
     uniforms: {
-      uZenithColor: { value: new THREE.Color(0x070d1b) },
-      uMidColor: { value: new THREE.Color(0x162542) },
-      uHorizonColor: { value: new THREE.Color(0x2d486b) },
-      uGlowColor: { value: new THREE.Color(0x3b6ea5) },
-      uGroundColor: { value: new THREE.Color(0x0b1120) },
+      uZenithColor: { value: new THREE.Color(atmosphere.skyZenith) },
+      uMidColor: { value: new THREE.Color(atmosphere.skyMid) },
+      uHorizonColor: { value: new THREE.Color(atmosphere.skyHorizon) },
+      uGlowColor: { value: new THREE.Color(atmosphere.skyGlow) },
+      uGroundColor: { value: new THREE.Color(atmosphere.skyGround) },
+      uSkylineColor: { value: new THREE.Color(atmosphere.skylineColor) },
       uBlackout: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
@@ -241,6 +325,7 @@ function createSkyboxDome(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
       uniform vec3 uHorizonColor;
       uniform vec3 uGlowColor;
       uniform vec3 uGroundColor;
+      uniform vec3 uSkylineColor;
       uniform float uBlackout;
       varying vec3 vWorldDir;
 
@@ -255,19 +340,19 @@ function createSkyboxDome(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
           col = mix(uHorizonColor, uMidColor, tMid);
           col = mix(col, uZenithColor, tZen);
 
-          // Soft directional sunset/dusk rim glow along the horizon
-          float horizonBand = exp(-h * 9.5);
+          // Atmospheric directional sun/moon horizon glow band
+          float horizonBand = exp(-h * 8.5);
           float azimuthGlow = 0.5 + 0.5 * dot(normalize(vec2(d.x, d.z) + vec2(0.0001)), normalize(vec2(0.55, -0.83)));
-          col += uGlowColor * horizonBand * (0.28 + 0.32 * azimuthGlow);
+          col += uGlowColor * horizonBand * (0.22 + 0.34 * azimuthGlow);
 
-          // Subtle stylized distant urban skyline silhouette near the horizon
+          // Distant far-horizon city skyline silhouette layered behind the 3D skyline ring
           float ang = atan(d.z, d.x);
           float b1 = step(0.32, fract(ang * 5.2)) * 0.032;
           float b2 = step(0.58, fract(ang * 11.7 + 0.35)) * 0.022;
           float b3 = step(0.72, fract(ang * 19.3 + 0.12)) * 0.014;
           float skyLineH = 0.012 + b1 + b2 + b3;
           float inCity = 1.0 - smoothstep(skyLineH - 0.004, skyLineH + 0.004, h);
-          col = mix(col, vec3(0.06, 0.09, 0.16), inCity * 0.65);
+          col = mix(col, uSkylineColor, inCity * 0.72);
         } else {
           col = mix(uHorizonColor * 0.45, uGroundColor, smoothstep(0.0, -0.25, h));
         }
@@ -284,28 +369,23 @@ function createSkyboxDome(): { mesh: THREE.Mesh; mat: THREE.ShaderMaterial } {
   return { mesh, mat };
 }
 
-function getArchetypeAccents(archetype: LocationArchetype): { windowHex: number; stripHex: number } {
-  switch (archetype) {
-    case 'dockside_warehouse':
-      return { windowHex: 0xf59e0b, stripHex: 0x38bdf8 };
-    case 'penthouse_suite':
-      return { windowHex: 0x67e8f9, stripHex: 0x38bdf8 };
-    case 'roadside_motel':
-      return { windowHex: 0xfb923c, stripHex: 0x2dd4bf };
-    case 'vault_bank':
-    default:
-      return { windowHex: 0x38bdf8, stripHex: 0x60a5fa };
-  }
-}
-
 /**
- * Generates the entire CQB building, architectural wall caps/trim, exterior windows & light strips,
- * skybox gradient, doors, cover, exterior staging/getaway alley, high-contrast 1m/5m floor grid,
- * Vault Bag, and Extraction Bay directly from `MapData` (single source of truth).
+ * Generates the grounded CQB architectural compound, map-matched atmosphere & skybox,
+ * contact AO shadows, corner pilasters, recessed door frames/lintels, skylight ceiling trusses,
+ * exterior streetlamps, distant city skyline silhouette ring, 4-Act Hot Pursuit highway
+ * (`CITY -> HIGHWAY -> TUNNEL -> BRIDGE FINALE`), high-contrast 1m/5m floor grid,
+ * Vault Bag, and Extraction Bay directly from `MapData`.
  */
 export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisuals {
   const root = new THREE.Group();
   scene.add(root);
+
+  // Resolve and push map-matched atmosphere mood to lighting.ts (supports any init order)
+  const initialRig = scene.userData?.graphicsRig as GraphicsSceneRig | undefined;
+  scene.userData.pendingAtmosphere = { archetype: map.archetype, seed: map.seed };
+  const atmosphere: AtmospherePreset = initialRig
+    ? initialRig.setAtmosphere(map.archetype, map.seed)
+    : resolveAtmospherePreset(map.archetype, map.seed);
 
   // Track shared GPU assets so dispose() releases every geometry/material/texture cleanly
   const ownedGeometries = new Set<THREE.BufferGeometry>();
@@ -327,6 +407,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
   // Shared unit primitives — drastically reduces buffer allocations & holds 60fps
   const unitBoxGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+  const unitPlaneGeo = trackGeo(new THREE.PlaneGeometry(1, 1));
   const unitEdgesGeo = trackGeo(new THREE.EdgesGeometry(unitBoxGeo));
   const edgeMatDark = trackMat(
     new THREE.LineBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.44 })
@@ -360,20 +441,23 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   };
 
   // Fallback lights ONLY if lighting.ts (`setupGraphics`) has not attached yet.
-  // If `setupGraphics` runs later, it automatically disables any `userData.isFallbackLight` lights.
   let fallbackAmbient: THREE.AmbientLight | null = null;
   let fallbackSun: THREE.DirectionalLight | null = null;
-  if (!scene.userData?.graphicsRig) {
-    fallbackAmbient = new THREE.AmbientLight(0xdbeafe, 0.72);
+  if (!initialRig) {
+    fallbackAmbient = new THREE.AmbientLight(atmosphere.hemiSkyColor, 0.72);
     fallbackAmbient.userData.isFallbackLight = true;
     root.add(fallbackAmbient);
 
-    const fallbackHemi = new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 0.45);
+    const fallbackHemi = new THREE.HemisphereLight(
+      atmosphere.hemiSkyColor,
+      atmosphere.hemiGroundColor,
+      0.45
+    );
     fallbackHemi.userData.isFallbackLight = true;
     root.add(fallbackHemi);
 
-    fallbackSun = new THREE.DirectionalLight(0xffffff, 0.9);
-    fallbackSun.position.set(18, 38, 22);
+    fallbackSun = new THREE.DirectionalLight(atmosphere.keyColor, 0.95);
+    fallbackSun.position.set(...atmosphere.keyOffset);
     fallbackSun.castShadow = true;
     fallbackSun.shadow.mapSize.set(1024, 1024);
     fallbackSun.shadow.camera.near = 5;
@@ -388,12 +472,12 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     root.add(fallbackSun);
   }
 
-  const alarmLight = new THREE.PointLight(0xef4444, 0, 26, 1.5);
+  const alarmLight = new THREE.PointLight(0xef4444, 0, 28, 1.5);
   alarmLight.position.set(map.objectiveSpawn.x, 3.0, map.objectiveSpawn.z);
   root.add(alarmLight);
 
-  // Skybox gradient dome (follows chase focus so player never drives out of it)
-  const skybox = createSkyboxDome();
+  // Skybox gradient dome matched to active atmosphere (tracks focus during highway chase)
+  const skybox = createSkyboxDome(atmosphere);
   trackGeo(skybox.mesh.geometry);
   trackMat(skybox.mat);
   root.add(skybox.mesh);
@@ -403,8 +487,142 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   const asphaltTex = trackTex(createAsphaltTexture());
   const floorTex = trackTex(createFloorGridTexture());
   const extractionTex = trackTex(createExtractionStripeTexture());
+  const contactAOTex = trackTex(createContactAOTexture());
+  const hazardStripeTex = trackTex(createHazardStripeTexture());
+  const highwaySignTex = trackTex(createHighwaySignTexture());
 
-  // 0. Outer City Pursuit Street Loop (textured asphalt slab + lane lines + highway gantries)
+  // Fake Contact AO Shadow Material (grounds every wall, pillar, cover desk & barrier to floor)
+  const contactAOMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: contactAOTex,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    })
+  );
+  const addContactAO = (w: number, d: number, cx: number, cz: number, pad = 0.62): void => {
+    const ao = new THREE.Mesh(unitPlaneGeo, contactAOMat);
+    ao.rotation.x = -Math.PI / 2;
+    ao.scale.set(w + pad, d + pad, 1);
+    ao.position.set(cx, 0.011, cz);
+    root.add(ao);
+  };
+
+  // Shared Architectural Materials (steel, trim, glow strips)
+  const capMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.52, metalness: 0.3 })
+  );
+  const steelBaseboardMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x151d2b, roughness: 0.42, metalness: 0.55 })
+  );
+  const pilasterMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x2a3444, roughness: 0.62, metalness: 0.32 })
+  );
+  const doorFrameMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1a2232, roughness: 0.44, metalness: 0.58 })
+  );
+  const doorStatusMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      emissive: 0xf97316,
+      emissiveIntensity: 1.25,
+      roughness: 0.25,
+    })
+  );
+  const trussBeamMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.55, metalness: 0.45 })
+  );
+  const interiorLightBarMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: atmosphere.interiorLightColor,
+      emissive: atmosphere.interiorLightColor,
+      emissiveIntensity: atmosphere.id === 'neon_night' ? 1.7 : 1.3,
+      roughness: 0.18,
+    })
+  );
+  const lampPoleMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.62 })
+  );
+  const lampHeadMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: atmosphere.exteriorLampColor,
+      emissive: atmosphere.exteriorLampColor,
+      emissiveIntensity: 2.1,
+      roughness: 0.15,
+    })
+  );
+  const lampPoolGeo = trackGeo(new THREE.CircleGeometry(3.8, 18));
+  const lampPoolMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: atmosphere.exteriorLampColor,
+      transparent: true,
+      opacity: atmosphere.id === 'high_noon' ? 0.04 : 0.12,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  const hazardBandMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: hazardStripeTex,
+      roughness: 0.72,
+      metalness: 0.1,
+    })
+  );
+
+  // Helper to place an exterior streetlamp pole + glowing fixture + soft floor light pool
+  const addStreetLamp = (
+    parent: THREE.Object3D,
+    x: number,
+    z: number,
+    armDirX: number,
+    armDirZ: number,
+    height = 5.4
+  ): void => {
+    addScaledBox(parent, 0.24, 0.42, 0.24, x, 0.21, z, steelBaseboardMat, { edges: null });
+    addScaledBox(parent, 0.12, height, 0.12, x, height * 0.5, z, lampPoleMat, { edges: null });
+    const armLen = 1.45;
+    const armMidX = x + armDirX * (armLen * 0.5);
+    const armMidZ = z + armDirZ * (armLen * 0.5);
+    const armW = Math.abs(armDirX) > 0.5 ? armLen : 0.12;
+    const armD = Math.abs(armDirZ) > 0.5 ? armLen : 0.12;
+    addScaledBox(parent, armW, 0.1, armD, armMidX, height - 0.08, armMidZ, lampPoleMat, {
+      edges: null,
+      cast: false,
+    });
+    const headX = x + armDirX * armLen;
+    const headZ = z + armDirZ * armLen;
+    addScaledBox(parent, 0.48, 0.12, 0.34, headX, height - 0.16, headZ, lampHeadMat, {
+      edges: null,
+      cast: false,
+    });
+    const pool = new THREE.Mesh(lampPoolGeo, lampPoolMat);
+    pool.rotation.x = -Math.PI / 2;
+    pool.position.set(headX, 0.022, headZ);
+    parent.add(pool);
+  };
+
+  // Optional warm exterior yard/streetlamp fill lights (2 lights max; disabled on 'low' quality!)
+  const exteriorFillLights: THREE.PointLight[] = [];
+  const extLightBaseIntensity =
+    atmosphere.id === 'overcast_dawn'
+      ? 5.2
+      : atmosphere.id === 'neon_night'
+        ? 4.6
+        : atmosphere.id === 'dusk_metro'
+          ? 3.8
+          : 1.5;
+  const extLightPositions: Array<[number, number, number]> = [
+    [-12, 5.2, 16.5],
+    [13, 5.2, -16.5],
+  ];
+  for (const [lx, ly, lz] of extLightPositions) {
+    const pl = new THREE.PointLight(atmosphere.exteriorLampColor, extLightBaseIntensity, 28, 1.5);
+    pl.position.set(lx, ly, lz);
+    root.add(pl);
+    exteriorFillLights.push(pl);
+  }
+
+  // 0. Outer City Pursuit Street Loop (textured asphalt slab + lane lines + 4-Act Highway!)
   const rb = map.roadBounds;
   const roadW = rb.maxX - rb.minX;
   const roadD = rb.maxZ - rb.minZ;
@@ -425,8 +643,12 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   root.add(asphaltPlane);
 
   // Dashed highway lane markings stretching along the 850m NFS pursuit highway
-  const laneYellowMat = trackMat(new THREE.LineDashedMaterial({ color: 0xeab308, dashSize: 4.0, gapSize: 2.0 }));
-  const laneWhiteMat = trackMat(new THREE.LineDashedMaterial({ color: 0x94a3b8, dashSize: 3.0, gapSize: 4.5 }));
+  const laneYellowMat = trackMat(
+    new THREE.LineDashedMaterial({ color: 0xeab308, dashSize: 4.0, gapSize: 2.0 })
+  );
+  const laneWhiteMat = trackMat(
+    new THREE.LineDashedMaterial({ color: 0x94a3b8, dashSize: 3.0, gapSize: 4.5 })
+  );
   const makeLaneLine = (x: number, mat: THREE.LineDashedMaterial) => {
     const geo = trackGeo(
       new THREE.BufferGeometry().setFromPoints([
@@ -443,17 +665,42 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   makeLaneLine(-11.0, laneWhiteMat);
   makeLaneLine(11.0, laneWhiteMat);
 
-  // Overhead Highway Overpass Gantry Arches every 80m with emissive signs & light-strips
+  // ==================== 4-ACT HOT PURSUIT HIGHWAY ENVIRONMENT ====================
+  // Synced cleanly with `vehicles.ts` roadSegments:
+  //   ACT 1 CITY (-16..-220) -> ACT 2 HIGHWAY (-220..-460) -> ACT 3 TUNNEL (-460..-680) -> ACT 4 BRIDGE FINALE (-680..-858)
+  const skylineBodyMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x161f30,
+      roughness: 0.86,
+      metalness: 0.14,
+    })
+  );
+  const skylineWinWarmMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: atmosphere.windowGlowColor,
+      emissive: atmosphere.windowGlowColor,
+      emissiveIntensity: 1.1,
+      roughness: 0.25,
+    })
+  );
+  const skylineWinCoolMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: atmosphere.trimAccentColor,
+      emissive: atmosphere.trimAccentColor,
+      emissiveIntensity: 1.05,
+      roughness: 0.25,
+    })
+  );
   const archMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.72, metalness: 0.28 })
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.68, metalness: 0.34 })
   );
   const archSignMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x16a34a,
-      emissive: 0x22c55e,
-      emissiveIntensity: 1.15,
-      roughness: 0.35,
-      metalness: 0.1,
+      map: highwaySignTex,
+      emissiveMap: highwaySignTex,
+      emissive: 0x4ade80,
+      emissiveIntensity: 0.9,
+      roughness: 0.3,
     })
   );
   const archStripMat = trackMat(
@@ -464,20 +711,270 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       roughness: 0.2,
     })
   );
-  for (let z = -90; z >= -810; z -= 80) {
-    addScaledBox(root, 1.2, 8.2, 1.4, -22.8, 4.1, z, archMat);
-    addScaledBox(root, 1.2, 8.2, 1.4, 22.8, 4.1, z, archMat);
-    addScaledBox(root, 46.8, 1.1, 1.4, 0, 8.2, z, archMat);
-    // Glowing highway overhead exit sign & twin LED strips
-    addScaledBox(root, 11.5, 1.6, 0.25, 0, 7.6, z + 0.8, archSignMat, { edges: null });
-    addScaledBox(root, 14.0, 0.14, 0.16, -13.5, 7.62, z + 0.72, archStripMat, {
+  const roadMarkerMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 1.5,
+      roughness: 0.2,
+    })
+  );
+  const tunnelConcreteMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x252f3f,
+      map: concreteTex,
+      roughness: 0.88,
+      metalness: 0.1,
+    })
+  );
+  const sodiumLightMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xfef08a,
+      emissive: 0xf97316,
+      emissiveIntensity: 2.0,
+      roughness: 0.15,
+    })
+  );
+  const bridgeTowerMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x3b485c, roughness: 0.56, metalness: 0.48 })
+  );
+  const bridgeCableMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.38, metalness: 0.72 })
+  );
+  const bridgeBeaconMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xef4444,
+      emissiveIntensity: 2.4,
+      roughness: 0.15,
+    })
+  );
+
+  // ACT 1 — CITY (-36 to -216): Flanking lit city building silhouettes & urban streetlamps
+  let citySeed = (map.seed * 73 + 911) >>> 0;
+  const cityRand = () => {
+    citySeed = (citySeed * 1664525 + 1013904223) >>> 0;
+    return citySeed / 4294967296;
+  };
+  for (let z = -38; z >= -214; z -= 24) {
+    for (const side of [-1, 1]) {
+      const bw = 9 + cityRand() * 7;
+      const bd = 14 + cityRand() * 7;
+      const bh = 12 + cityRand() * 22;
+      const bx = side * (29.5 + bw * 0.5);
+      addScaledBox(root, bw, bh, bd, bx, bh * 0.5, z, skylineBodyMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
+      // Lit urban window bands facing the avenue
+      const winMat = cityRand() > 0.45 ? skylineWinWarmMat : skylineWinCoolMat;
+      const innerFaceX = bx - side * (bw * 0.5 + 0.06);
+      const bands = Math.min(4, Math.max(2, Math.floor(bh / 6)));
+      for (let b = 0; b < bands; b++) {
+        const wy = 4.2 + b * 4.8;
+        if (wy > bh - 1.8) break;
+        addScaledBox(root, 0.12, 0.75, bd * 0.74, innerFaceX, wy, z, winMat, {
+          edges: null,
+          cast: false,
+          receive: false,
+        });
+      }
+    }
+    if (Math.abs(z) % 48 === 38 || Math.abs(z) % 48 === 14) {
+      addStreetLamp(root, -21.8, z, 1, 0, 5.8);
+      addStreetLamp(root, 21.8, z, -1, 0, 5.8);
+    }
+  }
+
+  // ACT 2 — HIGHWAY (-220 to -460): Steel gantries, illuminated green highway signboards & reflective road markers
+  for (let z = -245; z >= -445; z -= 65) {
+    addScaledBox(root, 1.3, 8.6, 1.4, -22.8, 4.3, z, archMat);
+    addScaledBox(root, 1.3, 8.6, 1.4, 22.8, 4.3, z, archMat);
+    addScaledBox(root, 47.0, 1.15, 1.4, 0, 8.5, z, archMat);
+    // Illuminated highway signboard + under-arch LED speed strips
+    addScaledBox(root, 14.5, 2.2, 0.28, 0, 7.75, z + 0.82, archSignMat, {
       edges: null,
       cast: false,
     });
-    addScaledBox(root, 14.0, 0.14, 0.16, 13.5, 7.62, z + 0.72, archStripMat, {
+    addScaledBox(root, 13.0, 0.14, 0.16, -14.2, 7.82, z + 0.74, archStripMat, {
       edges: null,
       cast: false,
     });
+    addScaledBox(root, 13.0, 0.14, 0.16, 14.2, 7.82, z + 0.74, archStripMat, {
+      edges: null,
+      cast: false,
+    });
+  }
+  // Reflective amber highway cat's-eye marker posts along barriers
+  for (let z = -224; z >= -456; z -= 16) {
+    addScaledBox(root, 0.18, 0.45, 0.18, -22.2, 2.95, z, roadMarkerMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+    addScaledBox(root, 0.18, 0.45, 0.18, 22.2, 2.95, z, roadMarkerMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+  }
+
+  // ACT 3 — TUNNEL (-460 to -680): Concrete tunnel ribs + rhythmic glowing sodium tunnel light strips
+  for (let z = -464; z >= -676; z -= 18) {
+    const isPortal = z === -464 || z <= -662;
+    const ribDepth = isPortal ? 3.2 : 1.5;
+    // Heavy side tunnel walls + angled haunches + overhead roof rib
+    addScaledBox(root, 2.0, 9.2, ribDepth, -22.4, 4.6, z, tunnelConcreteMat, {
+      edges: null,
+      cast: false,
+    });
+    addScaledBox(root, 2.0, 9.2, ribDepth, 22.4, 4.6, z, tunnelConcreteMat, {
+      edges: null,
+      cast: false,
+    });
+    addScaledBox(root, 46.8, 1.5, ribDepth, 0, 9.4, z, tunnelConcreteMat, {
+      edges: null,
+      cast: false,
+    });
+    // Longitudinal roof side-slats framing the tunnel ceiling (leaves narrow center gap for Top-Down readability)
+    if (z > -668) {
+      addScaledBox(root, 11.0, 0.5, 16.5, -16.5, 9.4, z - 9, tunnelConcreteMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
+      addScaledBox(root, 11.0, 0.5, 16.5, 16.5, 9.4, z - 9, tunnelConcreteMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
+    }
+    // Rhythmic glowing warm sodium overhead tunnel light strips & curb markers
+    addScaledBox(root, 6.2, 0.18, 0.42, -9.5, 8.55, z, sodiumLightMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+    addScaledBox(root, 6.2, 0.18, 0.42, 9.5, 8.55, z, sodiumLightMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+    addScaledBox(root, 0.22, 0.22, 4.2, -21.2, 1.45, z, sodiumLightMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+    addScaledBox(root, 0.22, 0.22, 4.2, 21.2, 1.45, z, sodiumLightMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+  }
+
+  // ACT 4 — BRIDGE FINALE (-680 to -858): Twin suspension bridge towers + angled cable stays + lit rails
+  const bridgeTowerZs = [-724, -804];
+  for (const tz of bridgeTowerZs) {
+    const towerH = 38;
+    // Left & right monumental bridge pylons
+    addScaledBox(root, 2.4, towerH, 2.8, -23.6, towerH * 0.5, tz, bridgeTowerMat, {
+      edges: null,
+      cast: false,
+    });
+    addScaledBox(root, 2.4, towerH, 2.8, 23.6, towerH * 0.5, tz, bridgeTowerMat, {
+      edges: null,
+      cast: false,
+    });
+    // Cross-bracing portal beams high above the highway
+    addScaledBox(root, 49.6, 2.2, 2.2, 0, 15.5, tz, bridgeTowerMat, { edges: null, cast: false });
+    addScaledBox(root, 49.6, 2.4, 2.2, 0, 29.0, tz, bridgeTowerMat, { edges: null, cast: false });
+    // Glowing aviation beacons atop each tower
+    addScaledBox(root, 1.1, 0.75, 1.1, -23.6, towerH + 0.4, tz, bridgeBeaconMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+    addScaledBox(root, 1.1, 0.75, 1.1, 23.6, towerH + 0.4, tz, bridgeBeaconMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+
+    // Angled steel cable stays fanning from each pylon down to the bridge deck flanks
+    for (const side of [-1, 1]) {
+      const anchorX = side * 23.2;
+      for (const dz of [-34, -22, -12, 12, 22, 34]) {
+        const topY = towerH - 2.0 - Math.abs(dz) * 0.14;
+        const botY = 2.6;
+        const dy = topY - botY;
+        const cableLen = Math.hypot(dz, dy);
+        const cable = new THREE.Mesh(unitBoxGeo, bridgeCableMat);
+        cable.scale.set(0.16, 0.16, cableLen);
+        cable.position.set(anchorX, (topY + botY) * 0.5, tz + dz * 0.5);
+        cable.lookAt(anchorX, botY, tz + dz);
+        root.add(cable);
+      }
+    }
+  }
+  // Illuminated cyan bridge rail strips framing the final dash to the Escape Portal
+  for (let z = -690; z >= -852; z -= 18) {
+    addScaledBox(root, 0.18, 0.16, 12.0, -22.2, 3.05, z, archStripMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+    addScaledBox(root, 0.18, 0.16, 12.0, 22.2, 3.05, z, archStripMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+  }
+
+  // ==================== DISTANT 3D CITY SKYLINE SILHOUETTE RING ====================
+  // Embeds the tactical compound inside a real metropolitan skyline (leaves -Z highway open!)
+  const skylineRingGroup = new THREE.Group();
+  root.add(skylineRingGroup);
+  let ringSeed = (map.seed * 197 + 4099) >>> 0;
+  const ringRand = () => {
+    ringSeed = (ringSeed * 1664525 + 1013904223) >>> 0;
+    return ringSeed / 4294967296;
+  };
+  const skylineCount = 42;
+  for (let i = 0; i < skylineCount; i++) {
+    const ang = (i / skylineCount) * Math.PI * 2 + (ringRand() - 0.5) * 0.05;
+    const radius = 56 + ringRand() * 34;
+    const sx = Math.cos(ang) * radius;
+    const sz = Math.sin(ang) * radius;
+    // Leave the North (-Z) Hot Pursuit highway corridor clear!
+    if (sz < -14 && Math.abs(sx) < 32) continue;
+
+    const sw = 8 + ringRand() * 11;
+    const sd = 8 + ringRand() * 11;
+    const sh = 14 + ringRand() * 34;
+    addScaledBox(skylineRingGroup, sw, sh, sd, sx, sh * 0.5 - 0.5, sz, skylineBodyMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+
+    // Subtle lit window bands / rooftop accent strips on select towers
+    if (ringRand() > 0.35) {
+      const winMat = ringRand() > 0.5 ? skylineWinWarmMat : skylineWinCoolMat;
+      const bandY = sh * (0.45 + ringRand() * 0.35);
+      addScaledBox(skylineRingGroup, sw + 0.12, 0.65, sd + 0.12, sx, bandY, sz, winMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
+    }
+    if (sh > 34) {
+      addScaledBox(skylineRingGroup, 0.9, 0.6, 0.9, sx, sh + 0.1, sz, bridgeBeaconMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
+    }
   }
 
   // Dynamic Spike Strip Hazard Markers on Highway
@@ -530,12 +1027,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       metalness: 0.12,
     })
   );
-  const capMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.52, metalness: 0.28 })
-  );
-  const trimMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.65, metalness: 0.22 })
-  );
 
   for (const rc of map.roadColliders) {
     const w = rc.maxX - rc.minX;
@@ -547,7 +1038,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     const isBarricade = rc.id.startsWith('hwy_rb_') || rc.id.startsWith('hwy_ch_');
     addScaledBox(root, w, h, d, cx, cy, cz, isBarricade ? barricadeMat : roadBlockMat);
     if (isBarricade) {
-      // Crisp top warning trim on highway barricades
       addScaledBox(root, w + 0.06, 0.09, d + 0.06, cx, rc.maxY + 0.04, cz, capMat, {
         edges: null,
         cast: false,
@@ -619,10 +1109,8 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   addScaledBox(chopperVisual, 1.65, 0.75, 1.4, 0, 0.05, -2.0, windshieldMat, { edges: null });
   addScaledBox(chopperVisual, 0.45, 0.48, 3.8, 0, 0.12, 3.6, chopperBodyMat);
   addScaledBox(chopperVisual, 0.18, 1.15, 0.65, 0, 0.48, 5.4, chopperBodyMat);
-  // Skids
   addScaledBox(chopperVisual, 0.14, 0.14, 3.6, -1.05, -0.95, 0, chopperRotorMat, { edges: null });
   addScaledBox(chopperVisual, 0.14, 0.14, 3.6, 1.05, -0.95, 0, chopperRotorMat, { edges: null });
-  // Belly strobe beacon
   addScaledBox(chopperVisual, 0.42, 0.2, 0.42, 0, -0.78, -0.4, chopperSirenMat, {
     edges: null,
     cast: false,
@@ -710,7 +1198,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     const stripThick = 0.16;
     const stripH = 0.06;
 
-    // Emissive green border bars around the extraction pad
     addScaledBox(root, zw + stripThick, stripH, stripThick, cx, stripH / 2, minZ, extractionGlowMat, {
       edges: null,
       cast: false,
@@ -728,7 +1215,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       cast: false,
     });
 
-    // 4 Corner extraction beacon bollards
     for (const bx of [minX, maxX]) {
       for (const bz of [minZ, maxZ]) {
         addScaledBox(root, 0.22, 0.72, 0.22, bx, 0.36, bz, bollardBodyMat, { edges: null });
@@ -739,7 +1225,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
-    // Pulsing expanding emissive floor ring centered on the zone
     const radius = Math.min(zw, zd) * 0.42;
     const pulseRing = new THREE.Mesh(
       trackGeo(new THREE.RingGeometry(Math.max(0.6, radius * 0.84), Math.max(0.9, radius), 36)),
@@ -751,7 +1236,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     return pulseRing;
   };
 
-  // SW Highway Escape Zone (bright green striped extraction target for M2 Hot Pursuit)
+  // SW Highway Escape Zone (bright green striped extraction target + glowing Escape Portal arch!)
   const hwy = map.escapeHighwayZone;
   const hwyMesh = new THREE.Mesh(
     trackGeo(new THREE.PlaneGeometry(hwy.maxX - hwy.minX, hwy.maxZ - hwy.minZ)),
@@ -768,6 +1253,19 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   hwyMesh.position.set((hwy.minX + hwy.maxX) / 2, 0.025, (hwy.minZ + hwy.maxZ) / 2);
   root.add(hwyMesh);
   const hwyPulseRing = buildExtractionPerimeter(hwy.minX, hwy.maxX, hwy.minZ, hwy.maxZ);
+  // Glowing green Escape Portal frame at the end of Bridge Finale
+  const portalZ = hwy.maxZ;
+  const portalW = hwy.maxX - hwy.minX;
+  const portalCx = (hwy.minX + hwy.maxX) / 2;
+  addScaledBox(root, 1.4, 9.5, 1.4, hwy.minX, 4.75, portalZ, bridgeTowerMat, { edges: null });
+  addScaledBox(root, 1.4, 9.5, 1.4, hwy.maxX, 4.75, portalZ, bridgeTowerMat, { edges: null });
+  addScaledBox(root, portalW + 2.4, 1.2, 1.4, portalCx, 9.6, portalZ, bridgeTowerMat, {
+    edges: null,
+  });
+  addScaledBox(root, portalW, 0.35, 0.4, portalCx, 8.9, portalZ + 0.65, extractionGlowMat, {
+    edges: null,
+    cast: false,
+  });
 
   // 1. Floor with high-contrast 1m minor / 5m major grid + subtle concrete PBR specular
   const mapW = map.bounds.maxX - map.bounds.minX;
@@ -796,8 +1294,12 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
   // Subtle interior floor pad tint so building footprint reads immediately in Top-Down
   const bf = map.buildingFootprint;
+  const bfW = bf.maxX - bf.minX;
+  const bfD = bf.maxZ - bf.minZ;
+  const bfCx = (bf.minX + bf.maxX) / 2;
+  const bfCz = (bf.minZ + bf.maxZ) / 2;
   const interiorPad = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(bf.maxX - bf.minX, bf.maxZ - bf.minZ)),
+    trackGeo(new THREE.PlaneGeometry(bfW, bfD)),
     trackMat(
       new THREE.MeshStandardMaterial({
         color: 0x64748b,
@@ -810,9 +1312,59 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     )
   );
   interiorPad.rotation.x = -Math.PI / 2;
-  interiorPad.position.set((bf.minX + bf.maxX) / 2, 0.006, (bf.minZ + bf.maxZ) / 2);
+  interiorPad.position.set(bfCx, 0.006, bfCz);
   interiorPad.receiveShadow = true;
   root.add(interiorPad);
+
+  // Overhead Atrium Skylight Truss Beams & Emissive Ceiling Light Bars (casts crisp shadow stripes!)
+  const ceilingGroup = new THREE.Group();
+  root.add(ceilingGroup);
+  const beamSpanX = bfW - 0.6;
+  const beamStepZ = 5.4;
+  for (let bz = bf.minZ + 2.6; bz <= bf.maxZ - 2.2; bz += beamStepZ) {
+    // Structural steel roof rib spanning the interior atrium (thin so Top-Down stays 100% clear)
+    addScaledBox(ceilingGroup, beamSpanX, 0.2, 0.24, bfCx, 3.34, bz, trussBeamMat, {
+      edges: null,
+      cast: true,
+      receive: false,
+    });
+    // Twin overhead emissive ceiling light bars mounted cleanly beneath each truss rib
+    for (const side of [-0.26, 0.26]) {
+      addScaledBox(
+        ceilingGroup,
+        Math.min(4.2, bfW * 0.24),
+        0.07,
+        0.14,
+        bfCx + bfW * side,
+        3.21,
+        bz,
+        interiorLightBarMat,
+        { edges: null, cast: false, receive: false }
+      );
+    }
+  }
+  // Longitudinal skylight cross-purlins casting architectural shadow grid stripes across floor
+  for (const px of [bfCx - bfW * 0.28, bfCx, bfCx + bfW * 0.28]) {
+    addScaledBox(ceilingGroup, 0.16, 0.14, bfD - 0.8, px, 3.42, bfCz, trussBeamMat, {
+      edges: null,
+      cast: true,
+      receive: false,
+    });
+  }
+
+  // Exterior Compound Streetlamps positioned cleanly outside the compound perimeter (zero nav impact)
+  const bMinX = map.bounds.minX;
+  const bMaxX = map.bounds.maxX;
+  const bMinZ = map.bounds.minZ;
+  const bMaxZ = map.bounds.maxZ;
+  addStreetLamp(root, bMinX - 1.4, bMaxZ - 2.5, 1, 0, 5.4);
+  addStreetLamp(root, bMaxX + 1.4, bMaxZ - 2.5, -1, 0, 5.4);
+  addStreetLamp(root, bMinX - 1.4, 0, 1, 0, 5.4);
+  addStreetLamp(root, bMaxX + 1.4, 0, -1, 0, 5.4);
+  addStreetLamp(root, bMinX - 1.4, bMinZ + 3.0, 1, 0, 5.4);
+  addStreetLamp(root, bMaxX + 1.4, bMinZ + 3.0, -1, 0, 5.4);
+  addStreetLamp(root, -7.5, bMaxZ + 1.4, 0, -1, 5.4);
+  addStreetLamp(root, 7.5, bMaxZ + 1.4, 0, -1, 5.4);
 
   // 2. Materials matching Visual Language Contract (upgraded to PBR MeshStandardMaterial)
   const wallMat = trackMat(
@@ -854,25 +1406,24 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   const vanLightMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x475569 }));
   const vanBeaconMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x334155 }));
 
-  // Building exterior window & emissive light-strip accents (archetype-themed)
-  const accents = getArchetypeAccents(map.archetype);
+  // Building exterior window & emissive light-strip accents (atmosphere-matched!)
   const windowFrameMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.25, metalness: 0.75 })
   );
   const windowGlassMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: accents.windowHex,
-      emissive: accents.windowHex,
-      emissiveIntensity: 0.85,
+      color: atmosphere.windowGlowColor,
+      emissive: atmosphere.windowGlowColor,
+      emissiveIntensity: atmosphere.id === 'neon_night' ? 1.2 : 0.85,
       roughness: 0.12,
       metalness: 0.65,
     })
   );
   const extLightStripMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: accents.stripHex,
-      emissive: accents.stripHex,
-      emissiveIntensity: 1.45,
+      color: atmosphere.trimAccentColor,
+      emissive: atmosphere.trimAccentColor,
+      emissiveIntensity: atmosphere.id === 'neon_night' ? 1.95 : 1.4,
       roughness: 0.2,
     })
   );
@@ -906,15 +1457,15 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     let outwardSign = 0;
     if (isHorizontal) {
       if (Math.abs(cz - bf.minZ) < eps && cx >= bf.minX - 0.5 && cx <= bf.maxX + 0.5) {
-        outwardSign = -1; // North exterior face (-Z)
+        outwardSign = -1;
       } else if (Math.abs(cz - bf.maxZ) < eps && cx >= bf.minX - 0.5 && cx <= bf.maxX + 0.5) {
-        outwardSign = 1; // South exterior face (+Z)
+        outwardSign = 1;
       }
     } else {
       if (Math.abs(cx - bf.minX) < eps && cz >= bf.minZ - 0.5 && cz <= bf.maxZ + 0.5) {
-        outwardSign = -1; // West exterior face (-X)
+        outwardSign = -1;
       } else if (Math.abs(cx - bf.maxX) < eps && cz >= bf.minZ - 0.5 && cz <= bf.maxZ + 0.5) {
-        outwardSign = 1; // East exterior face (+X)
+        outwardSign = 1;
       }
     }
     if (outwardSign === 0) return;
@@ -928,13 +1479,11 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
     if (isHorizontal) {
       const faceZ = cz + outwardSign * (d / 2 + 0.025);
-      // Sleek architectural LED light-strip under exterior eaves
       addScaledBox(root, stripLen, 0.075, 0.05, cx, stripY, faceZ, extLightStripMat, {
         edges: null,
         cast: false,
         receive: false,
       });
-      // Recessed glowing exterior window bays
       for (let i = 0; i < winCount; i++) {
         const wx = cx - (span - 0.5) / 2 + winSlot * (i + 0.5);
         addScaledBox(root, winSpan + 0.14, 0.88, 0.06, wx, winY, faceZ, windowFrameMat, {
@@ -983,7 +1532,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     }
   };
 
-  // 3. Generate walls, cover, pillars, and getaway van directly from sim colliders
+  // 3. Generate walls, cover, pillars, perimeter barriers & getaway van directly from sim colliders
   for (const c of map.colliders) {
     const w = c.maxX - c.minX;
     const h = c.maxY - c.minY;
@@ -997,11 +1546,9 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       vanGroup.position.set(cx, cy, cz);
       const vanBody = addScaledBox(vanGroup, w, h, d, 0, 0, 0, vanBodyMat);
       staticVanMesh = vanBody;
-      // Windshield visor
       addScaledBox(vanGroup, w * 0.86, 0.55, 0.12, 0, 0.35, -d / 2 - 0.02, windshieldMat, {
         edges: null,
       });
-      // Headlights + rear extraction beacon (light up bright green when OnGetawayTriggered fires)
       addScaledBox(vanGroup, 0.45, 0.25, 0.12, -w * 0.32, -0.35, -d / 2 - 0.03, vanLightMat, {
         edges: null,
         cast: false,
@@ -1013,9 +1560,9 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       addScaledBox(vanGroup, 0.9, 0.22, 0.5, 0, h / 2 + 0.12, 0, vanBeaconMat, {
         edges: null,
       });
-      // Store group on staticVanMesh.userData so update hides the whole static van cleanly
       staticVanMesh.userData.vanGroup = vanGroup;
       root.add(vanGroup);
+      addContactAO(w, d, cx, cz, 0.8);
       continue;
     }
 
@@ -1031,7 +1578,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       const swGroup = new THREE.Group();
       swGroup.position.set(cx, cy, cz);
       const swMesh = addScaledBox(swGroup, w, h, d, 0, 0, 0, swMat, { edges: edgeMatSoftWall });
-      // Tactile breach-panel warning trim bars top & bottom
       addScaledBox(swGroup, w + 0.04, 0.1, d + 0.04, 0, h / 2 - 0.05, 0, softWallTrimMat, {
         edges: null,
         cast: false,
@@ -1056,14 +1602,18 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
             : perimMat;
     addScaledBox(root, w, h, d, cx, cy, cz, mat);
 
-    // Beveled / stepped architectural top coping cap + baseboard trim line
+    // Wall-to-floor & cover-to-floor contact AO shadow apron
+    if (c.minY <= 0.05) {
+      addContactAO(w, d, cx, cz, c.kind === 'cover' ? 0.52 : 0.68);
+    }
+
+    // Beveled / stepped architectural top coping cap
     const capOverhang = c.kind === 'cover' ? 0.06 : 0.08;
     const capH = c.kind === 'cover' ? 0.075 : 0.095;
     addScaledBox(root, w + capOverhang, capH, d + capOverhang, cx, c.maxY + capH * 0.5, cz, capMat, {
       edges: null,
     });
     if (w > 0.25 && d > 0.25) {
-      // Upper chamfered bevel crown step
       addScaledBox(
         root,
         Math.max(0.12, w - 0.06),
@@ -1077,22 +1627,71 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       );
     }
 
-    // Crisp baseboard / plinth trim grounding walls & pillars to the grid floor
+    // Steel baseboard plinth grounding walls, pillars & cover blocks
     if (c.minY <= 0.05) {
-      addScaledBox(root, w + 0.04, 0.13, d + 0.04, cx, 0.065, cz, trimMat, {
+      addScaledBox(root, w + 0.05, 0.15, d + 0.05, cx, 0.075, cz, steelBaseboardMat, {
         edges: null,
         cast: false,
       });
     }
 
-    // Subtle mid-height reveal trim band on pillars & full walls
-    if (c.kind === 'pillar' && h >= 2.4) {
-      addScaledBox(root, w + 0.06, 0.1, d + 0.06, cx, c.maxY - 0.36, cz, trimMat, {
+    // Architectural corner pilasters along wall & perimeter spans + hazard jersey-barrier bands
+    if (c.kind === 'wall' || c.kind === 'perimeter') {
+      const alongX = w >= d;
+      const span = alongX ? w : d;
+      const thick = alongX ? d : w;
+      if (span >= 1.4 && h >= 2.2) {
+        const pilSize = thick + 0.1;
+        // End-cap structural pilasters
+        for (const endSign of [-1, 1]) {
+          const px = alongX ? cx + endSign * (w * 0.5 - 0.12) : cx;
+          const pz = alongX ? cz : cz + endSign * (d * 0.5 - 0.12);
+          addScaledBox(root, pilSize, h + 0.06, pilSize, px, cy + 0.03, pz, pilasterMat, {
+            edges: null,
+            cast: false,
+          });
+        }
+        // Intermediate structural ribs on long walls (> 5.2m)
+        if (span >= 5.2) {
+          const segs = Math.floor(span / 4.8);
+          for (let s = 1; s < segs; s++) {
+            const frac = s / segs - 0.5;
+            const px = alongX ? cx + frac * w : cx;
+            const pz = alongX ? cz : cz + frac * d;
+            addScaledBox(root, pilSize, h + 0.04, pilSize, px, cy + 0.02, pz, pilasterMat, {
+              edges: null,
+              cast: false,
+            });
+          }
+        }
+      }
+
+      if (c.kind === 'perimeter') {
+        // Jersey barrier lower chamfered foot + subtle hazard stripe band along outer perimeter
+        addScaledBox(root, w + 0.14, 0.34, d + 0.14, cx, 0.17, cz, perimMat, {
+          edges: null,
+          cast: false,
+        });
+        addScaledBox(root, w + 0.06, 0.18, d + 0.06, cx, 0.56, cz, hazardBandMat, {
+          edges: null,
+          cast: false,
+        });
+      } else {
+        addExteriorAccentsIfBoundary(w, h, d, cx, cz, c.minY, c.maxY);
+      }
+    } else if (c.kind === 'pillar' && h >= 2.4) {
+      addScaledBox(root, w + 0.08, 0.14, d + 0.08, cx, c.maxY - 0.36, cz, steelBaseboardMat, {
         edges: null,
         cast: false,
       });
-    } else if (c.kind === 'wall') {
-      addExteriorAccentsIfBoundary(w, h, d, cx, cz, c.minY, c.maxY);
+    } else if (c.kind === 'cover') {
+      // Subtle jersey-barrier hazard accent strip on exterior staging cover blocks
+      if (cz > bf.maxZ + 0.5 || cz < bf.minZ - 0.5 || cx < bf.minX - 0.5 || cx > bf.maxX + 0.5) {
+        addScaledBox(root, w + 0.04, 0.14, d + 0.04, cx, c.maxY - 0.2, cz, hazardBandMat, {
+          edges: null,
+          cast: false,
+        });
+      }
     }
   }
 
@@ -1116,7 +1715,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   root.add(ezMesh);
   const ezPulseRing = buildExtractionPerimeter(ez.minX, ez.maxX, ez.minZ, ez.maxZ);
 
-  // 5. Orange Hinged Doors (#f97316) + Hover Stack-Up Anchor Markers
+  // 5. Orange Hinged Doors (#f97316) + Recessed Steel Door Frames/Lintels + Stack-Up Markers
   const doorVisuals = new Map<string, DoorVisual>();
   const doorHitMeshes: THREE.Object3D[] = [];
   const doorBaseMat = trackMat(
@@ -1170,6 +1769,45 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
     pivot.add(panel);
     root.add(pivot);
+
+    // Recessed architectural steel door frame jambs & overhead lintel header (pure visual, zero collision change)
+    const frameDepth = Math.max(0.46, d.thickness + 0.24);
+    const jambThick = 0.12;
+    const lintelH = Math.max(0.24, 3.2 - d.height);
+    const lintelY = d.height + lintelH * 0.5;
+    if (d.axis === 'horizontal') {
+      const leftX = d.centerPos.x - d.width * 0.5 - jambThick * 0.45;
+      const rightX = d.centerPos.x + d.width * 0.5 + jambThick * 0.45;
+      addScaledBox(root, jambThick, d.height + lintelH, frameDepth, leftX, (d.height + lintelH) * 0.5, d.centerPos.z, doorFrameMat, {
+        edges: null,
+      });
+      addScaledBox(root, jambThick, d.height + lintelH, frameDepth, rightX, (d.height + lintelH) * 0.5, d.centerPos.z, doorFrameMat, {
+        edges: null,
+      });
+      addScaledBox(root, d.width + jambThick * 2, lintelH, frameDepth, d.centerPos.x, lintelY, d.centerPos.z, doorFrameMat, {
+        edges: null,
+      });
+      addScaledBox(root, Math.min(0.85, d.width * 0.5), 0.055, frameDepth + 0.04, d.centerPos.x, d.height + 0.08, d.centerPos.z, doorStatusMat, {
+        edges: null,
+        cast: false,
+      });
+    } else {
+      const topZ = d.centerPos.z - d.width * 0.5 - jambThick * 0.45;
+      const botZ = d.centerPos.z + d.width * 0.5 + jambThick * 0.45;
+      addScaledBox(root, frameDepth, d.height + lintelH, jambThick, d.centerPos.x, (d.height + lintelH) * 0.5, topZ, doorFrameMat, {
+        edges: null,
+      });
+      addScaledBox(root, frameDepth, d.height + lintelH, jambThick, d.centerPos.x, (d.height + lintelH) * 0.5, botZ, doorFrameMat, {
+        edges: null,
+      });
+      addScaledBox(root, frameDepth, lintelH, d.width + jambThick * 2, d.centerPos.x, lintelY, d.centerPos.z, doorFrameMat, {
+        edges: null,
+      });
+      addScaledBox(root, frameDepth + 0.04, 0.055, Math.min(0.85, d.width * 0.5), d.centerPos.x, d.height + 0.08, d.centerPos.z, doorStatusMat, {
+        edges: null,
+        cast: false,
+      });
+    }
 
     // Invisible click/hover hit box centered on doorway for crisp Top-Down interaction
     const hitGeo = trackGeo(
@@ -1234,7 +1872,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       trackMat(new THREE.LineBasicMaterial({ color: 0xdcfce7 }))
     )
   );
-  // Tactical handle & glowing objective status bar
   addScaledBox(vaultBagGroup, 0.24, 0.08, 0.08, 0, 0.25, 0, capMat, { edges: null });
   addScaledBox(vaultBagGroup, 0.56, 0.06, 0.38, 0, 0.04, 0, bagStripMat, {
     edges: null,
@@ -1369,12 +2006,18 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     const bodyH = isVan ? 1.72 : 1.08;
     addScaledBox(chassis, v.width, bodyH, v.length, 0, bodyH / 2 + 0.25, 0, bodyMat);
 
-    // Glossy windshield facing -Z
-    addScaledBox(chassis, v.width * 0.84, 0.45, 0.14, 0, bodyH - 0.15, -v.length / 2 - 0.02, windshieldMat, {
-      edges: null,
-    });
+    addScaledBox(
+      chassis,
+      v.width * 0.84,
+      0.45,
+      0.14,
+      0,
+      bodyH - 0.15,
+      -v.length / 2 - 0.02,
+      windshieldMat,
+      { edges: null }
+    );
 
-    // Bloom-bright front headlights & red taillights
     for (const sx of [-v.width * 0.34, v.width * 0.34]) {
       addScaledBox(chassis, 0.36, 0.2, 0.1, sx, 0.72, -v.length / 2 - 0.03, vehHeadlightMat, {
         edges: null,
@@ -1386,7 +2029,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       });
     }
 
-    // 4 shadow-casting wheels (front 2 visibly steer with steerAngle)
     const frontWheels: THREE.Mesh[] = [];
     for (const sx of [-v.width * 0.5, v.width * 0.5]) {
       for (const sz of [-v.length * 0.32, v.length * 0.32]) {
@@ -1407,8 +2049,6 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       addScaledBox(chassis, 0.85, 0.22, 0.45, 0, bodyH + 0.36, 0.2, vehBeaconGreenMat, {
         edges: null,
       });
-
-      // Twin cyan/blue Nitrous exhaust flame cones (glow strongly with UnrealBloomPass!)
       for (const sx of [-0.55, 0.55]) {
         const fl = new THREE.Mesh(nosFlameGeo, nosFlameMat);
         fl.position.set(sx, 0.42, v.length / 2 + 0.7);
@@ -1460,10 +2100,15 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     return entry;
   };
 
+  // Scratch colors for smooth alarm ceiling light strobe modulation (zero per-frame allocations)
+  const baseInteriorLightColor = new THREE.Color(atmosphere.interiorLightColor);
+  const alarmStrobeRed = new THREE.Color(0xef4444);
+
   const update = (snapshot: MatchSnapshot, hoveredDoorId: string | null, time: number): void => {
-    // Active Spectator Blackout: coordinate with lighting.ts rig (or fallback lights)
     const blackout = snapshot.blackoutTimer > 0;
+    const alarmActive = snapshot.objective.alarmTriggered && !snapshot.objective.extracted;
     const graphicsRig = scene.userData?.graphicsRig as GraphicsSceneRig | undefined;
+    const isLowQuality = graphicsRig?.getQuality() === 'low';
 
     // Track active focus point for skybox centering & tight shadow frustum tracking
     const chaseVan = snapshot.chase.active
@@ -1477,14 +2122,42 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
     if (graphicsRig) {
       graphicsRig.setBlackout(blackout);
+      graphicsRig.setAlarm(alarmActive && !snapshot.chase.active);
       graphicsRig.setFocusTarget(focusX, focusZ);
     } else if (fallbackAmbient && fallbackSun) {
       fallbackAmbient.intensity = blackout ? 0.16 : 0.72;
-      fallbackSun.intensity = blackout ? 0.18 : 0.9;
+      fallbackSun.intensity = blackout ? 0.18 : 0.95;
+    }
+
+    // Exterior streetlamp fill lights stay lit during alarm (disabled on 'low' quality & during chase)
+    const extIntensity =
+      isLowQuality || snapshot.chase.active
+        ? 0
+        : blackout
+          ? extLightBaseIntensity * 0.25
+          : extLightBaseIntensity;
+    for (const pl of exteriorFillLights) {
+      pl.intensity = extIntensity;
+    }
+
+    // Interior ceiling light bars shift into pulsing crimson emergency strobes on Alarm!
+    if (blackout) {
+      interiorLightBarMat.color.setHex(0x1e293b);
+      interiorLightBarMat.emissive.setHex(0x000000);
+      interiorLightBarMat.emissiveIntensity = 0;
+    } else if (alarmActive) {
+      const pulse = 0.5 + 0.5 * Math.sin(time * 9.0);
+      interiorLightBarMat.color.copy(baseInteriorLightColor).lerp(alarmStrobeRed, 0.7 + pulse * 0.3);
+      interiorLightBarMat.emissive.copy(alarmStrobeRed);
+      interiorLightBarMat.emissiveIntensity = 0.6 + pulse * 2.1;
+    } else {
+      interiorLightBarMat.color.copy(baseInteriorLightColor);
+      interiorLightBarMat.emissive.copy(baseInteriorLightColor);
+      interiorLightBarMat.emissiveIntensity = atmosphere.id === 'neon_night' ? 1.7 : 1.3;
     }
 
     // Pulse extraction zone emissive borders & expanding floor halo rings
-    const urgency = snapshot.objective.alarmTriggered || snapshot.getawayEvent?.triggered ? 6.5 : 3.2;
+    const urgency = alarmActive || snapshot.getawayEvent?.triggered ? 6.5 : 3.2;
     extractionGlowMat.emissiveIntensity = 1.25 + Math.sin(time * urgency) * 0.55;
     const ezCycle = (time * (urgency * 0.16)) % 1;
     const ezScale = 0.78 + ezCycle * 0.42;
@@ -1521,13 +2194,17 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     chopperBeam.visible = snapshot.chase.active;
     chopperVisual.visible = chopperVisible;
     if (snapshot.chase.active) {
-      const sx = chopperState?.active ? chopperState.spotlightTarget.x : snapshot.chase.spotlightPos.x;
-      const sz = chopperState?.active ? chopperState.spotlightTarget.z : snapshot.chase.spotlightPos.z;
+      const sx = chopperState?.active
+        ? chopperState.spotlightTarget.x
+        : snapshot.chase.spotlightPos.x;
+      const sz = chopperState?.active
+        ? chopperState.spotlightTarget.z
+        : snapshot.chase.spotlightPos.z;
       chopperSpotRing.position.set(sx, 0.06, sz);
       chopperBeam.position.set(sx, 7.5, sz);
       chopperLight.position.set(sx, 14, sz);
       const isIntercept = snapshot.chase.sequenceBeat === 'CHOPPER_INTERCEPT' || chopperVisible;
-      chopperLight.intensity = isIntercept ? 7.5 : 4.2;
+      chopperLight.intensity = isLowQuality ? 0 : isIntercept ? 7.5 : 4.2;
       chopperBeamMat.opacity = isIntercept ? 0.12 : 0.07;
 
       if (chopperVisible && chopperState) {
@@ -1552,12 +2229,18 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         const slopeLen = Math.hypot(r.length, r.height);
         const deck = addScaledBox(rg, r.width, 0.22, slopeLen, 0, r.height * 0.5, 0, rampDeckMat);
         deck.rotation.x = slopeAngle;
-        // Glowing orange launch rails & chevron bars on the ramp incline
         for (const sx of [-r.width * 0.45, r.width * 0.45]) {
-          const rail = addScaledBox(rg, 0.24, 0.26, slopeLen, sx, r.height * 0.5 + 0.08, 0, rampChevronMat, {
-            edges: null,
-            cast: false,
-          });
+          const rail = addScaledBox(
+            rg,
+            0.24,
+            0.26,
+            slopeLen,
+            sx,
+            r.height * 0.5 + 0.08,
+            0,
+            rampChevronMat,
+            { edges: null, cast: false }
+          );
           rail.rotation.x = slopeAngle;
         }
         const tip = addScaledBox(
@@ -1581,8 +2264,8 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
     // Sync Heat 3+ Police Roadblocks & Spike Lanes (`snapshot.chase.roadblocks`)
     const activeRoadblocks = snapshot.chase.roadblocks ?? [];
-    for (const rb of activeRoadblocks) {
-      let rbv = roadblockVisuals.get(rb.id);
+    for (const rbEntry of activeRoadblocks) {
+      let rbv = roadblockVisuals.get(rbEntry.id);
       if (!rbv) {
         const grp = new THREE.Group();
         const sirenL = trackMat(
@@ -1601,7 +2284,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
             roughness: 0.15,
           })
         );
-        for (const cr of [rb.leftCruiser, rb.rightCruiser]) {
+        for (const cr of [rbEntry.leftCruiser, rbEntry.rightCruiser]) {
           const cg = new THREE.Group();
           cg.position.set(cr.x, 0, cr.z);
           cg.rotation.y = cr.yaw;
@@ -1617,7 +2300,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
           });
           grp.add(cg);
         }
-        const sl = rb.spikeLane;
+        const sl = rbEntry.spikeLane;
         const spikeMesh = addScaledBox(
           grp,
           sl.maxX - sl.minX,
@@ -1631,10 +2314,10 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         );
         roadblockGroup.add(grp);
         rbv = { group: grp, spikeMesh, sirenL, sirenR };
-        roadblockVisuals.set(rb.id, rbv);
+        roadblockVisuals.set(rbEntry.id, rbv);
       }
-      rbv.group.visible = snapshot.chase.active && rb.active;
-      rbv.spikeMesh.visible = snapshot.chase.active && rb.active && !rb.spikeLane.triggered;
+      rbv.group.visible = snapshot.chase.active && rbEntry.active;
+      rbv.spikeMesh.visible = snapshot.chase.active && rbEntry.active && !rbEntry.spikeLane.triggered;
       if (rbv.group.visible) {
         const phase = Math.sin(time * 18) > 0;
         rbv.sirenL.emissiveIntensity = phase ? 2.5 : 0.1;
@@ -1793,9 +2476,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       mat.emissiveIntensity = highlighted ? 0.65 : d.breached ? 0.2 : 0;
     }
 
-    // Update Vault Bag visibility and dual pulsing floor rings.
-    // Hide the ground vaultBagGroup when a unit is carrying it because unitRenderer renders
-    // the articulated carrier backpack (`vis.vaultBagMesh`), preventing duplicate overlapping bags.
+    // Hide ground Vault Bag while carried (unitRenderer renders carrier backpack)
     const showGroundBag =
       (snapshot.objective.type === 'vault_bag' ||
         snapshot.objective.type === 'vehicle_escape' ||
@@ -1827,8 +2508,8 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     }
 
     // Alarm red beacon pulse
-    if (snapshot.objective.alarmTriggered && !snapshot.objective.extracted) {
-      alarmLight.intensity = 4.2 + Math.sin(time * 9.0) * 3.5;
+    if (alarmActive && !isLowQuality) {
+      alarmLight.intensity = 4.5 + Math.sin(time * 9.0) * 3.8;
     } else {
       alarmLight.intensity = 0;
     }
@@ -1850,6 +2531,8 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       for (const mt of vm.ownedVehicleMats) mt.dispose();
     }
     vehicleMeshes.clear();
+    rampMeshes.clear();
+    roadblockVisuals.clear();
     for (const g of ownedGeometries) g.dispose();
     for (const m of ownedMaterials) m.dispose();
     for (const t of ownedTextures) t.dispose();
