@@ -1,0 +1,1164 @@
+import * as THREE from 'three';
+import type { MatchSnapshot, ProjectileEvent, SmokeGrenadeEvent } from '../sim/types';
+import type { WeaponId } from '../sim/weapons';
+
+interface ActiveTracer {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  createdAt: number;
+  duration: number;
+  baseOpacity: number;
+}
+
+interface ActiveMuzzleBurst {
+  group: THREE.Group;
+  mat: THREE.MeshBasicMaterial;
+  createdAt: number;
+  duration: number;
+  baseScale: number;
+}
+
+interface ActiveSpark {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  vx: number;
+  vy: number;
+  vz: number;
+  gravity: number;
+  baseScale: number;
+  createdAt: number;
+  duration: number;
+}
+
+interface ActiveShellCasing {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  rvx: number;
+  rvy: number;
+  rvz: number;
+  bounces: number;
+  createdAt: number;
+  duration: number;
+}
+
+interface ActiveDustPuff {
+  sprite: THREE.Sprite;
+  mat: THREE.SpriteMaterial;
+  vx: number;
+  vy: number;
+  vz: number;
+  startScale: number;
+  endScale: number;
+  baseOpacity: number;
+  rotSpeed: number;
+  createdAt: number;
+  duration: number;
+}
+
+interface SmokePuffDef {
+  sprite: THREE.Sprite;
+  ox: number;
+  oy: number;
+  oz: number;
+  scaleMult: number;
+  phase: number;
+  rotSpeed: number;
+}
+
+interface ActiveSmokeVisual {
+  group: THREE.Group;
+  canister: THREE.Mesh;
+  canisterMat: THREE.MeshStandardMaterial;
+  cloudGroup: THREE.Group;
+  puffs: SmokePuffDef[];
+  puffMats: THREE.SpriteMaterial[];
+}
+
+function createSoftPuffTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.clearRect(0, 0, size, size);
+
+  // Layered soft radial puffs for an organic volumetric smoke/dust look
+  const lobes = [
+    { x: 64, y: 64, r: 58, a: 0.72 },
+    { x: 48, y: 56, r: 38, a: 0.45 },
+    { x: 80, y: 60, r: 36, a: 0.42 },
+    { x: 62, y: 78, r: 36, a: 0.42 },
+    { x: 64, y: 46, r: 32, a: 0.38 },
+  ];
+  for (const l of lobes) {
+    const grad = ctx.createRadialGradient(l.x, l.y, l.r * 0.12, l.x, l.y, l.r);
+    grad.addColorStop(0, `rgba(255, 255, 255, ${l.a})`);
+    grad.addColorStop(0.5, `rgba(235, 242, 250, ${l.a * 0.55})`);
+    grad.addColorStop(1, 'rgba(200, 215, 230, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(l.x, l.y, l.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createMuzzleStarTexture(): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Bright core glow
+  const core = ctx.createRadialGradient(64, 64, 4, 64, 64, 60);
+  core.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
+  core.addColorStop(0.28, 'rgba(255, 240, 170, 0.92)');
+  core.addColorStop(0.65, 'rgba(251, 146, 60, 0.35)');
+  core.addColorStop(1, 'rgba(251, 146, 60, 0.0)');
+  ctx.fillStyle = core;
+  ctx.fillRect(0, 0, size, size);
+
+  // Crisp 4-point muzzle star flares
+  ctx.save();
+  ctx.translate(64, 64);
+  for (let i = 0; i < 4; i++) {
+    ctx.rotate(Math.PI / 4);
+    const spike = ctx.createLinearGradient(-56, 0, 56, 0);
+    spike.addColorStop(0, 'rgba(255, 220, 120, 0)');
+    spike.addColorStop(0.5, 'rgba(255, 255, 240, 0.95)');
+    spike.addColorStop(1, 'rgba(255, 220, 120, 0)');
+    ctx.fillStyle = spike;
+    ctx.fillRect(-56, -5, 112, 10);
+  }
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * High-impact tactical combat & pursuit VFX (60fps budgeted, shared geometries/textures):
+ * - Weapon-distinct & hit-zone-distinct volumetric hitscan tracers
+ * - 3D starburst muzzle flashes + smoothly decaying player & AI dynamic muzzle lights (bloom-ready)
+ * - Bouncing metallic brass / red shotgun shell-casing particles
+ * - Billboard impact dust puffs (wall hits, wall-bangs, and vehicle tire drift smoke)
+ * - Volumetric layered billboard-sprite smoke grenade clouds (`snapshot.smokes`)
+ * - Flashbang canisters/detonations + Hot Pursuit NOS trail & drift sparks
+ */
+export class EffectsRenderer {
+  private readonly scene: THREE.Scene;
+  private readonly group = new THREE.Group();
+  private readonly seenProjectileIds = new Set<string>();
+  private readonly tracers: ActiveTracer[] = [];
+  private readonly muzzleBursts: ActiveMuzzleBurst[] = [];
+  private readonly sparks: ActiveSpark[] = [];
+  private readonly casings: ActiveShellCasing[] = [];
+  private readonly dustPuffs: ActiveDustPuff[] = [];
+  private readonly flashMeshes = new Map<string, THREE.Mesh>();
+  private readonly smokeVisuals = new Map<string, ActiveSmokeVisual>();
+
+  private readonly muzzleLight = new THREE.PointLight(0xfef08a, 0, 12, 1.8);
+  private readonly aiMuzzleLight = new THREE.PointLight(0xfef08a, 0, 10, 1.8);
+  private readonly flashLight = new THREE.PointLight(0xffffff, 0, 20, 1.4);
+  private readonly nosLight = new THREE.PointLight(0x38bdf8, 0, 12, 1.8);
+
+  private muzzleTimer = 0;
+  private muzzleMaxDuration = 0.05;
+  private muzzlePeakIntensity = 0;
+  private aiMuzzleTimer = 0;
+  private aiMuzzleMaxDuration = 0.045;
+  private aiMuzzlePeakIntensity = 0;
+  private vehicleFxAccum = 0;
+
+  // Shared geometries & procedural textures
+  private readonly unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  private readonly sparkGeo = new THREE.BoxGeometry(0.09, 0.09, 0.09);
+  private readonly canisterGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.24, 8);
+  private readonly flashSphereGeo = new THREE.SphereGeometry(1.0, 14, 10);
+  private readonly casingGeo: THREE.CylinderGeometry;
+  private readonly muzzlePlaneGeo = new THREE.PlaneGeometry(1, 1);
+  private readonly puffTex: THREE.CanvasTexture;
+  private readonly muzzleStarTex: THREE.CanvasTexture;
+
+  // Shared shell casing materials
+  private readonly brassCasingMat = new THREE.MeshStandardMaterial({
+    color: 0xfbbf24,
+    roughness: 0.26,
+    metalness: 0.86,
+  });
+  private readonly shotgunShellMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    roughness: 0.42,
+    metalness: 0.25,
+  });
+
+  private readonly tmpStart = new THREE.Vector3();
+  private readonly tmpEnd = new THREE.Vector3();
+  private readonly tmpMid = new THREE.Vector3();
+  private readonly tmpDir = new THREE.Vector3();
+  private readonly tmpRight = new THREE.Vector3();
+  private readonly tmpUp = new THREE.Vector3(0, 1, 0);
+
+  constructor(scene: THREE.Scene) {
+    this.scene = scene;
+    this.casingGeo = new THREE.CylinderGeometry(0.013, 0.013, 0.052, 6);
+    this.casingGeo.rotateX(Math.PI / 2);
+    this.puffTex = createSoftPuffTexture();
+    this.muzzleStarTex = createMuzzleStarTexture();
+
+    scene.add(this.group);
+    scene.add(this.muzzleLight);
+    scene.add(this.aiMuzzleLight);
+    scene.add(this.flashLight);
+    scene.add(this.nosLight);
+  }
+
+  public update(snapshot: MatchSnapshot, dt: number): void {
+    const now = snapshot.timeSeconds;
+    const safeDt = Math.min(0.05, Math.max(0.001, dt));
+
+    // Build quick shooter weapon lookup for distinct tracer/muzzle/casing styling
+    const shooterWeapons = new Map<string, WeaponId>();
+    for (const u of snapshot.units) {
+      shooterWeapons.set(u.id, u.weaponId);
+    }
+
+    // Track per-frame shotgun pellet de-duplication so 1 shotgun blast spawns 1 muzzle flash & 1 shell
+    const shotBurstSeenThisFrame = new Set<string>();
+
+    // Spawn tracers, muzzle flashes, shell casings & impact bursts/dust for newly emitted hitscan events
+    for (const p of snapshot.recentProjectiles) {
+      if (this.seenProjectileIds.has(p.id)) continue;
+      this.seenProjectileIds.add(p.id);
+
+      const weaponId: WeaponId = shooterWeapons.get(p.shooterId) ?? 'carbine';
+      this.spawnTracer(p, weaponId, now);
+      this.spawnImpactBurst(p, weaponId, now);
+
+      const burstKey = `${p.shooterId}_${p.tick}`;
+      if (!shotBurstSeenThisFrame.has(burstKey)) {
+        shotBurstSeenThisFrame.add(burstKey);
+        this.spawnMuzzleBurst(p, weaponId, now);
+        this.spawnShellCasing(p, weaponId, now);
+
+        const isCmd = p.shooterId === snapshot.commanderId;
+        const targetLight = isCmd ? this.muzzleLight : this.aiMuzzleLight;
+        targetLight.position.set(p.origin.x, p.origin.y - 0.08, p.origin.z);
+
+        let peak = 5.4;
+        let dur = 0.05;
+        let hex = 0xfef08a;
+        if (weaponId === 'sniper' || weaponId === 'shotgun') {
+          hex = 0xfde047;
+          peak = isCmd ? 8.5 : 5.8;
+          dur = 0.068;
+        } else if (weaponId === 'smg') {
+          hex = 0xbae6fd;
+          peak = isCmd ? 3.2 : 2.2;
+          dur = 0.038;
+        } else {
+          hex = 0xfef08a;
+          peak = isCmd ? 5.8 : 3.8;
+          dur = 0.05;
+        }
+        targetLight.color.setHex(hex);
+        targetLight.intensity = peak;
+        if (isCmd) {
+          this.muzzlePeakIntensity = peak;
+          this.muzzleMaxDuration = dur;
+          this.muzzleTimer = dur;
+        } else {
+          this.aiMuzzlePeakIntensity = peak;
+          this.aiMuzzleMaxDuration = dur;
+          this.aiMuzzleTimer = dur;
+        }
+      }
+    }
+
+    // Keep seen set bounded
+    if (this.seenProjectileIds.size > 240) {
+      this.seenProjectileIds.clear();
+      for (const p of snapshot.recentProjectiles) this.seenProjectileIds.add(p.id);
+    }
+
+    // Smooth quadratic decay on player & AI muzzle flash dynamic lights
+    if (this.muzzleTimer > 0) {
+      this.muzzleTimer = Math.max(0, this.muzzleTimer - safeDt);
+      const frac = this.muzzleMaxDuration > 0 ? this.muzzleTimer / this.muzzleMaxDuration : 0;
+      this.muzzleLight.intensity = this.muzzlePeakIntensity * frac * frac;
+    } else {
+      this.muzzleLight.intensity = 0;
+    }
+
+    if (this.aiMuzzleTimer > 0) {
+      this.aiMuzzleTimer = Math.max(0, this.aiMuzzleTimer - safeDt);
+      const frac = this.aiMuzzleMaxDuration > 0 ? this.aiMuzzleTimer / this.aiMuzzleMaxDuration : 0;
+      this.aiMuzzleLight.intensity = this.aiMuzzlePeakIntensity * frac * frac;
+    } else {
+      this.aiMuzzleLight.intensity = 0;
+    }
+
+    // Update 3D starburst muzzle flash bursts
+    for (let i = this.muzzleBursts.length - 1; i >= 0; i--) {
+      const mb = this.muzzleBursts[i];
+      const age = now - mb.createdAt;
+      if (age >= mb.duration || age < 0) {
+        this.group.remove(mb.group);
+        mb.mat.dispose();
+        this.muzzleBursts.splice(i, 1);
+      } else {
+        const frac = 1 - age / mb.duration;
+        mb.mat.opacity = frac;
+        mb.group.scale.setScalar(mb.baseScale * (0.65 + (1 - frac) * 0.65));
+      }
+    }
+
+    // Update bouncing brass & shotgun shell casings
+    for (let i = this.casings.length - 1; i >= 0; i--) {
+      const c = this.casings[i];
+      const age = now - c.createdAt;
+      if (age >= c.duration || age < 0) {
+        this.group.remove(c.mesh);
+        this.casings.splice(i, 1);
+      } else {
+        c.vy -= 11.5 * safeDt;
+        c.mesh.position.x += c.vx * safeDt;
+        c.mesh.position.y += c.vy * safeDt;
+        c.mesh.position.z += c.vz * safeDt;
+
+        if (c.mesh.position.y <= 0.025) {
+          c.mesh.position.y = 0.025;
+          if (c.bounces < 2 && Math.abs(c.vy) > 0.6) {
+            c.vy = -c.vy * 0.42;
+            c.vx *= 0.62;
+            c.vz *= 0.62;
+            c.rvx *= 0.55;
+            c.rvy *= 0.55;
+            c.rvz *= 0.55;
+            c.bounces++;
+          } else {
+            c.vy = 0;
+            c.vx *= 0.85;
+            c.vz *= 0.85;
+            c.rvx *= 0.7;
+            c.rvy *= 0.7;
+            c.rvz *= 0.7;
+          }
+        }
+
+        c.mesh.rotation.x += c.rvx * safeDt;
+        c.mesh.rotation.y += c.rvy * safeDt;
+        c.mesh.rotation.z += c.rvz * safeDt;
+
+        // Shrink cleanly in the final 0.2s so casings disappear naturally
+        const rem = c.duration - age;
+        if (rem < 0.2) {
+          c.mesh.scale.setScalar(Math.max(0.05, rem / 0.2));
+        }
+      }
+    }
+
+    // Update billboard impact dust puffs & tire smoke
+    for (let i = this.dustPuffs.length - 1; i >= 0; i--) {
+      const dp = this.dustPuffs[i];
+      const age = now - dp.createdAt;
+      if (age >= dp.duration || age < 0) {
+        this.group.remove(dp.sprite);
+        dp.mat.dispose();
+        this.dustPuffs.splice(i, 1);
+      } else {
+        const t = age / dp.duration;
+        dp.vx *= 1 - Math.min(0.9, safeDt * 3.2);
+        dp.vz *= 1 - Math.min(0.9, safeDt * 3.2);
+        dp.sprite.position.x += dp.vx * safeDt;
+        dp.sprite.position.y = Math.max(0.08, dp.sprite.position.y + dp.vy * safeDt);
+        dp.sprite.position.z += dp.vz * safeDt;
+        const sc = dp.startScale + (dp.endScale - dp.startScale) * Math.sqrt(t);
+        dp.sprite.scale.set(sc, sc, 1);
+        dp.mat.rotation += dp.rotSpeed * safeDt;
+        dp.mat.opacity = dp.baseOpacity * (1 - t) * (1 - t * 0.35);
+      }
+    }
+
+    // Sync tactical smoke grenade canisters & volumetric billboard clouds (`snapshot.smokes`)
+    this.updateSmokeVolumes(snapshot.smokes ?? [], now);
+
+    // Subtle vehicle drift tire sparks, drift smoke & NOS trail glow during Hot Pursuit
+    this.updateVehicleChaseFx(snapshot, safeDt, now);
+
+    // Expire tracers with smooth opacity fade
+    for (let i = this.tracers.length - 1; i >= 0; i--) {
+      const tr = this.tracers[i];
+      const age = now - tr.createdAt;
+      if (age >= tr.duration || age < 0) {
+        this.group.remove(tr.mesh);
+        tr.mat.dispose();
+        this.tracers.splice(i, 1);
+      } else {
+        const frac = 1 - age / tr.duration;
+        tr.mat.opacity = tr.baseOpacity * frac;
+      }
+    }
+
+    // Sync tactical flashbang canisters & detonation flashes
+    const activeFbIds = new Set<string>();
+    let maxFlashIntensity = 0;
+    for (const fb of snapshot.flashbangs) {
+      activeFbIds.add(fb.id);
+      let m = this.flashMeshes.get(fb.id);
+      if (!m) {
+        m = new THREE.Mesh(
+          this.canisterGeo,
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 1 })
+        );
+        this.group.add(m);
+        this.flashMeshes.set(fb.id, m);
+      }
+      m.position.set(fb.position.x, fb.position.y, fb.position.z);
+      const mat = m.material as THREE.MeshBasicMaterial;
+      if (fb.detonated) {
+        if (m.geometry !== this.flashSphereGeo) m.geometry = this.flashSphereGeo;
+        const t = Math.min(1, fb.detonateAge / 0.45);
+        m.scale.setScalar(0.8 + t * fb.radius * 0.65);
+        mat.color.setHex(0xffffff);
+        mat.opacity = Math.max(0, (1 - t) * 0.85);
+        if (1 - t > maxFlashIntensity) {
+          maxFlashIntensity = 1 - t;
+          this.flashLight.position.set(fb.position.x, fb.position.y + 0.6, fb.position.z);
+        }
+      } else {
+        m.scale.setScalar(1);
+        mat.color.setHex(0x38bdf8);
+        mat.opacity = 1;
+      }
+    }
+    this.flashLight.intensity = maxFlashIntensity * 14;
+
+    for (const [id, m] of this.flashMeshes.entries()) {
+      if (!activeFbIds.has(id)) {
+        this.group.remove(m);
+        (m.material as THREE.Material).dispose();
+        this.flashMeshes.delete(id);
+      }
+    }
+
+    // Update & expire velocity-driven impact sparks & chase particles
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const sp = this.sparks[i];
+      const age = now - sp.createdAt;
+      if (age >= sp.duration || age < 0) {
+        this.group.remove(sp.mesh);
+        sp.mat.dispose();
+        this.sparks.splice(i, 1);
+      } else {
+        sp.vy -= sp.gravity * safeDt;
+        sp.mesh.position.x += sp.vx * safeDt;
+        sp.mesh.position.y = Math.max(0.03, sp.mesh.position.y + sp.vy * safeDt);
+        sp.mesh.position.z += sp.vz * safeDt;
+        const frac = 1 - age / sp.duration;
+        sp.mesh.scale.setScalar(Math.max(0.15, sp.baseScale * frac));
+        sp.mat.opacity = frac;
+      }
+    }
+  }
+
+  private updateSmokeVolumes(smokes: SmokeGrenadeEvent[], now: number): void {
+    const activeIds = new Set<string>();
+
+    for (const sm of smokes) {
+      activeIds.add(sm.id);
+      let vis = this.smokeVisuals.get(sm.id);
+      if (!vis) {
+        vis = this.createSmokeVisual(sm);
+        this.smokeVisuals.set(sm.id, vis);
+        this.group.add(vis.group);
+      }
+
+      vis.group.position.set(sm.position.x, sm.position.y, sm.position.z);
+
+      if (!sm.deployed) {
+        vis.canister.visible = true;
+        vis.canister.rotation.x = now * 11;
+        vis.canister.rotation.z = now * 8;
+        vis.cloudGroup.visible = false;
+      } else {
+        vis.canister.visible = false;
+        vis.cloudGroup.visible = true;
+
+        const dur = Math.max(1, sm.duration || 12);
+        const age = Math.max(0, sm.age || 0);
+        const expandT = Math.min(1, age / 0.55);
+        const smoothExpand = 1 - Math.pow(1 - expandT, 3);
+        const fadeOutStart = Math.max(0.6, dur - 2.2);
+        const fadeT = age > fadeOutStart ? Math.max(0, 1 - (age - fadeOutStart) / 2.2) : 1;
+        const r = Math.max(1.5, sm.radius || 3.6);
+
+        // Gently billow & rotate each volumetric billboard puff inside the smoke dome
+        for (let i = 0; i < vis.puffs.length; i++) {
+          const pf = vis.puffs[i];
+          const swirlX = Math.sin(now * 0.65 + pf.phase) * 0.22;
+          const swirlZ = Math.cos(now * 0.58 + pf.phase * 1.3) * 0.22;
+          const driftY = Math.sin(now * 0.8 + pf.phase) * 0.14;
+
+          pf.sprite.position.set(
+            (pf.ox * r + swirlX) * smoothExpand,
+            Math.max(0.35, (pf.oy * r * 0.62 + driftY) * smoothExpand + 0.25),
+            (pf.oz * r + swirlZ) * smoothExpand
+          );
+          const puffSize = r * pf.scaleMult * (0.42 + 0.58 * smoothExpand) * (1 + (1 - fadeT) * 0.25);
+          pf.sprite.scale.set(puffSize, puffSize, 1);
+          pf.sprite.material.rotation = pf.phase + now * pf.rotSpeed;
+        }
+
+        // Shade core denser than rim while fading smoothly on dissipation
+        vis.puffMats[0].opacity = 0.78 * expandT * fadeT;
+        vis.puffMats[1].opacity = 0.66 * expandT * fadeT;
+        vis.puffMats[2].opacity = 0.58 * expandT * fadeT;
+      }
+    }
+
+    for (const [id, vis] of this.smokeVisuals.entries()) {
+      if (!activeIds.has(id)) {
+        this.group.remove(vis.group);
+        vis.canisterMat.dispose();
+        for (const m of vis.puffMats) m.dispose();
+        this.smokeVisuals.delete(id);
+      }
+    }
+  }
+
+  private createSmokeVisual(sm: SmokeGrenadeEvent): ActiveSmokeVisual {
+    const group = new THREE.Group();
+
+    const canisterMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      emissive: 0x94a3b8,
+      emissiveIntensity: 0.35,
+      roughness: 0.45,
+      metalness: 0.5,
+    });
+    const canister = new THREE.Mesh(this.canisterGeo, canisterMat);
+    canister.castShadow = true;
+    group.add(canister);
+
+    const cloudGroup = new THREE.Group();
+    cloudGroup.visible = false;
+    group.add(cloudGroup);
+
+    // Three subtle tonal tiers (bright upper core, mid smoke, darker base) for volumetric depth
+    const tintUpper = sm.throwerFaction === 'order' ? 0xdbeafe : sm.throwerFaction === 'outlaw' ? 0xe5e7eb : 0xe2e8f0;
+    const puffMats = [
+      new THREE.SpriteMaterial({
+        map: this.puffTex,
+        color: tintUpper,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      }),
+      new THREE.SpriteMaterial({
+        map: this.puffTex,
+        color: 0xb8c4d4,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      }),
+      new THREE.SpriteMaterial({
+        map: this.puffTex,
+        color: 0x8b99ad,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      }),
+    ];
+
+    // Deterministic layered dome of 16 overlapping billboard puffs
+    let seed = 0;
+    for (let i = 0; i < sm.id.length; i++) seed = (seed * 31 + sm.id.charCodeAt(i)) >>> 0;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    const puffs: SmokePuffDef[] = [];
+    const totalPuffs = 16;
+    for (let i = 0; i < totalPuffs; i++) {
+      let ox = 0;
+      let oy = 0.45;
+      let oz = 0;
+      let scaleMult = 0.85;
+      let matIdx = 1;
+
+      if (i < 4) {
+        // Dense central core
+        const ang = (i / 4) * Math.PI * 2 + rand() * 0.5;
+        const dist = 0.14 + rand() * 0.16;
+        ox = Math.cos(ang) * dist;
+        oz = Math.sin(ang) * dist;
+        oy = 0.35 + rand() * 0.45;
+        scaleMult = 1.05 + rand() * 0.2;
+        matIdx = 0;
+      } else if (i < 12) {
+        // Outer ground-hugging perimeter ring blocking LOS
+        const ang = ((i - 4) / 8) * Math.PI * 2 + (rand() - 0.5) * 0.25;
+        const dist = 0.48 + rand() * 0.24;
+        ox = Math.cos(ang) * dist;
+        oz = Math.sin(ang) * dist;
+        oy = 0.2 + rand() * 0.32;
+        scaleMult = 0.86 + rand() * 0.24;
+        matIdx = i % 2 === 0 ? 1 : 2;
+      } else {
+        // Upper billowing crown puffs
+        const ang = ((i - 12) / 4) * Math.PI * 2 + rand() * 0.6;
+        const dist = 0.25 + rand() * 0.24;
+        ox = Math.cos(ang) * dist;
+        oz = Math.sin(ang) * dist;
+        oy = 0.72 + rand() * 0.28;
+        scaleMult = 0.8 + rand() * 0.22;
+        matIdx = 0;
+      }
+
+      const sprite = new THREE.Sprite(puffMats[matIdx]);
+      cloudGroup.add(sprite);
+      puffs.push({
+        sprite,
+        ox,
+        oy,
+        oz,
+        scaleMult,
+        phase: rand() * Math.PI * 2,
+        rotSpeed: (rand() > 0.5 ? 1 : -1) * (0.14 + rand() * 0.2),
+      });
+    }
+
+    return { group, canister, canisterMat, cloudGroup, puffs, puffMats };
+  }
+
+  private spawnMuzzleBurst(p: ProjectileEvent, weaponId: WeaponId, now: number): void {
+    if (this.muzzleBursts.length >= 24) return;
+
+    this.tmpDir
+      .set(p.end.x - p.origin.x, p.end.y - p.origin.y, p.end.z - p.origin.z)
+      .normalize();
+
+    let color = 0xfef08a;
+    let baseScale = 0.34;
+    let duration = 0.045;
+    if (weaponId === 'sniper') {
+      color = 0xfde047;
+      baseScale = 0.58;
+      duration = 0.06;
+    } else if (weaponId === 'shotgun') {
+      color = 0xfdba74;
+      baseScale = 0.52;
+      duration = 0.055;
+    } else if (weaponId === 'smg') {
+      color = 0xbae6fd;
+      baseScale = 0.22;
+      duration = 0.032;
+    } else if (weaponId === 'pistol') {
+      color = 0xfef08a;
+      baseScale = 0.26;
+      duration = 0.038;
+    }
+
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.muzzleStarTex,
+      color,
+      transparent: true,
+      opacity: 1,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    const grp = new THREE.Group();
+    const p1 = new THREE.Mesh(this.muzzlePlaneGeo, mat);
+    const p2 = new THREE.Mesh(this.muzzlePlaneGeo, mat);
+    p2.rotation.y = Math.PI / 2;
+    const p3 = new THREE.Mesh(this.muzzlePlaneGeo, mat);
+    p3.rotation.x = Math.PI / 2;
+    grp.add(p1, p2, p3);
+
+    // Place slightly ahead of muzzle origin
+    grp.position.set(
+      p.origin.x + this.tmpDir.x * 0.28,
+      p.origin.y - 0.08 + this.tmpDir.y * 0.28,
+      p.origin.z + this.tmpDir.z * 0.28
+    );
+    grp.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+    grp.scale.setScalar(baseScale);
+
+    this.group.add(grp);
+    this.muzzleBursts.push({ group: grp, mat, createdAt: now, duration, baseScale });
+  }
+
+  private spawnShellCasing(p: ProjectileEvent, weaponId: WeaponId, now: number): void {
+    if (this.casings.length >= 64) {
+      const oldest = this.casings.shift();
+      if (oldest) this.group.remove(oldest.mesh);
+    }
+
+    this.tmpDir
+      .set(p.end.x - p.origin.x, 0, p.end.z - p.origin.z)
+      .normalize();
+    if (this.tmpDir.lengthSq() < 0.01) this.tmpDir.set(0, 0, -1);
+    this.tmpRight.crossVectors(this.tmpDir, this.tmpUp).normalize();
+
+    const mat = weaponId === 'shotgun' ? this.shotgunShellMat : this.brassCasingMat;
+    const mesh = new THREE.Mesh(this.casingGeo, mat);
+    mesh.position.set(
+      p.origin.x + this.tmpRight.x * 0.16,
+      Math.max(0.4, p.origin.y - 0.14),
+      p.origin.z + this.tmpRight.z * 0.16
+    );
+    const scale = weaponId === 'shotgun' ? 1.45 : weaponId === 'sniper' ? 1.35 : 1.0;
+    mesh.scale.setScalar(scale);
+
+    const sideSpd = 1.45 + Math.random() * 1.1;
+    const backSpd = 0.35 + Math.random() * 0.45;
+    const vx = this.tmpRight.x * sideSpd - this.tmpDir.x * backSpd + (Math.random() - 0.5) * 0.45;
+    const vy = 1.25 + Math.random() * 0.95;
+    const vz = this.tmpRight.z * sideSpd - this.tmpDir.z * backSpd + (Math.random() - 0.5) * 0.45;
+
+    this.group.add(mesh);
+    this.casings.push({
+      mesh,
+      vx,
+      vy,
+      vz,
+      rvx: (Math.random() - 0.5) * 24,
+      rvy: (Math.random() - 0.5) * 24,
+      rvz: (Math.random() - 0.5) * 24,
+      bounces: 0,
+      createdAt: now,
+      duration: 0.85 + Math.random() * 0.35,
+    });
+  }
+
+  private spawnDustPuff(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    color: number,
+    startScale: number,
+    endScale: number,
+    baseOpacity: number,
+    duration: number,
+    now: number
+  ): void {
+    if (this.dustPuffs.length >= 64) {
+      const oldest = this.dustPuffs.shift();
+      if (oldest) {
+        this.group.remove(oldest.sprite);
+        oldest.mat.dispose();
+      }
+    }
+
+    const mat = new THREE.SpriteMaterial({
+      map: this.puffTex,
+      color,
+      transparent: true,
+      opacity: baseOpacity,
+      depthWrite: false,
+      rotation: Math.random() * Math.PI * 2,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.set(x, y, z);
+    sprite.scale.set(startScale, startScale, 1);
+
+    this.group.add(sprite);
+    this.dustPuffs.push({
+      sprite,
+      mat,
+      vx,
+      vy,
+      vz,
+      startScale,
+      endScale,
+      baseOpacity,
+      rotSpeed: (Math.random() - 0.5) * 2.2,
+      createdAt: now,
+      duration,
+    });
+  }
+
+  private spawnTracer(p: ProjectileEvent, weaponId: WeaponId, now: number): void {
+    this.tmpStart.set(p.origin.x, p.origin.y - 0.08, p.origin.z);
+    this.tmpEnd.set(p.end.x, p.end.y, p.end.z);
+    const length = this.tmpStart.distanceTo(this.tmpEnd);
+    if (length < 0.05) return;
+
+    const isHeadshot = p.hitZone === 'head';
+    let color: number;
+    let thickness: number;
+    let duration: number;
+    let opacity = 0.94;
+
+    if (weaponId === 'sniper') {
+      color = isHeadshot ? 0xfef08a : p.shooterFaction === 'order' ? 0xe0f2fe : 0xfde047;
+      thickness = isHeadshot ? 0.058 : 0.046;
+      duration = 0.21;
+      opacity = 0.98;
+    } else if (isHeadshot) {
+      color = 0xfef08a;
+      thickness = 0.034;
+      duration = 0.13;
+    } else if (weaponId === 'shotgun') {
+      color = p.shooterFaction === 'order' ? 0xfdba74 : 0xfb923c;
+      thickness = 0.022;
+      duration = 0.075;
+      opacity = 0.86;
+    } else if (weaponId === 'smg') {
+      color = p.shooterFaction === 'order' ? 0x93c5fd : 0xfca5a5;
+      thickness = 0.013;
+      duration = 0.065;
+      opacity = 0.82;
+    } else if (weaponId === 'pistol') {
+      color = p.shooterFaction === 'order' ? 0x7dd3fc : 0xfca5a5;
+      thickness = 0.016;
+      duration = 0.08;
+    } else {
+      color = p.shooterFaction === 'order' ? 0x7dd3fc : 0xfca5a5;
+      thickness = 0.02;
+      duration = 0.095;
+    }
+
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity,
+      depthWrite: false,
+    });
+
+    const mesh = new THREE.Mesh(this.unitBoxGeo, mat);
+    this.tmpMid.addVectors(this.tmpStart, this.tmpEnd).multiplyScalar(0.5);
+    mesh.position.copy(this.tmpMid);
+    mesh.lookAt(this.tmpEnd);
+    mesh.scale.set(thickness, thickness, length);
+
+    this.group.add(mesh);
+    this.tracers.push({ mesh, mat, createdAt: now, duration, baseOpacity: opacity });
+  }
+
+  private spawnImpactBurst(p: ProjectileEvent, weaponId: WeaponId, now: number): void {
+    // Incoming direction reversed for ricochet kickback & dust blowback
+    this.tmpDir
+      .set(p.origin.x - p.end.x, p.origin.y - p.end.y, p.origin.z - p.end.z)
+      .normalize();
+
+    if (p.hitZone === 'head') {
+      // Unmistakable 2-frame white-gold headshot core flash + 4 crisp starburst chips
+      this.spawnSparkChip(p.end.x, p.end.y, p.end.z, 0, 0.3, 0, 0, 0xffffff, 2.1, 0.045, now);
+      for (let i = 0; i < 4; i++) {
+        const ang = (i / 4) * Math.PI * 2 + Math.random() * 0.6;
+        const spd = 2.6 + Math.random() * 2.2;
+        this.spawnSparkChip(
+          p.end.x,
+          p.end.y,
+          p.end.z,
+          Math.cos(ang) * spd,
+          1.4 + Math.random() * 1.8,
+          Math.sin(ang) * spd,
+          9.0,
+          i % 2 === 0 ? 0xfacc15 : 0xfef08a,
+          1.25,
+          0.085,
+          now
+        );
+      }
+      return;
+    }
+
+    if (p.hitZone === 'body') {
+      const count = p.killed ? 4 : 2;
+      const coreScale = p.killed ? 1.55 : 1.15;
+      this.spawnSparkChip(p.end.x, p.end.y, p.end.z, 0, 0.2, 0, 0, 0xef4444, coreScale, 0.04, now);
+      for (let i = 0; i < count; i++) {
+        const spd = 1.6 + Math.random() * 1.9;
+        this.spawnSparkChip(
+          p.end.x,
+          p.end.y,
+          p.end.z,
+          this.tmpDir.x * spd + (Math.random() - 0.5) * 2.4,
+          0.6 + Math.random() * 1.5,
+          this.tmpDir.z * spd + (Math.random() - 0.5) * 2.4,
+          10.0,
+          p.killed && i === 0 ? 0xfca5a5 : 0xef4444,
+          0.95,
+          0.075,
+          now
+        );
+      }
+      // Subtle drywall/wood dust puff on wall-banged body hits
+      if (p.wallBanged) {
+        this.spawnDustPuff(
+          p.end.x,
+          p.end.y,
+          p.end.z,
+          this.tmpDir.x * 0.7,
+          0.45,
+          this.tmpDir.z * 0.7,
+          0xcbd5e1,
+          0.22,
+          0.78,
+          0.42,
+          0.36,
+          now
+        );
+      }
+      return;
+    }
+
+    // World/wall impact: crisp flash + ricochet sparks + billowing concrete dust puffs
+    const ricochetCount = weaponId === 'shotgun' ? 1 : weaponId === 'sniper' ? 4 : 2;
+    this.spawnSparkChip(
+      p.end.x,
+      p.end.y,
+      p.end.z,
+      0,
+      0,
+      0,
+      0,
+      weaponId === 'sniper' ? 0xffffff : 0xfde68a,
+      weaponId === 'sniper' ? 1.6 : 1.05,
+      0.04,
+      now
+    );
+    for (let i = 0; i < ricochetCount; i++) {
+      const spd = 2.0 + Math.random() * 2.4;
+      this.spawnSparkChip(
+        p.end.x,
+        p.end.y,
+        p.end.z,
+        this.tmpDir.x * spd + (Math.random() - 0.5) * 2.0,
+        0.9 + Math.random() * 1.6,
+        this.tmpDir.z * spd + (Math.random() - 0.5) * 2.0,
+        12.0,
+        0xfde68a,
+        0.75,
+        0.075,
+        now
+      );
+    }
+
+    // Concrete/plaster impact dust puffs (1 per shotgun pellet, 2-3 for rifles/snipers)
+    const puffCount = weaponId === 'shotgun' ? 1 : weaponId === 'sniper' ? 3 : 2;
+    const dustBaseSize = weaponId === 'sniper' ? 0.34 : 0.22;
+    const dustEndSize = weaponId === 'sniper' ? 1.25 : 0.82;
+    for (let i = 0; i < puffCount; i++) {
+      const kick = 0.55 + Math.random() * 0.9;
+      this.spawnDustPuff(
+        p.end.x + this.tmpDir.x * 0.08 + (Math.random() - 0.5) * 0.08,
+        Math.max(0.1, p.end.y + (Math.random() - 0.5) * 0.08),
+        p.end.z + this.tmpDir.z * 0.08 + (Math.random() - 0.5) * 0.08,
+        this.tmpDir.x * kick + (Math.random() - 0.5) * 0.65,
+        0.35 + Math.random() * 0.55,
+        this.tmpDir.z * kick + (Math.random() - 0.5) * 0.65,
+        i === 0 ? 0xcbd5e1 : 0x94a3b8,
+        dustBaseSize,
+        dustEndSize + Math.random() * 0.25,
+        0.48,
+        0.34 + Math.random() * 0.2,
+        now
+      );
+    }
+  }
+
+  private updateVehicleChaseFx(snapshot: MatchSnapshot, dt: number, now: number): void {
+    if (!snapshot.chase.active || snapshot.roundOver) {
+      this.nosLight.intensity = 0;
+      return;
+    }
+
+    this.vehicleFxAccum += dt;
+    const shouldEmit = this.vehicleFxAccum >= 0.032;
+    if (shouldEmit) {
+      this.vehicleFxAccum = 0;
+    }
+
+    let anyBoosting = false;
+
+    for (const v of snapshot.chase.vehicles) {
+      if (!v.alive) continue;
+      if (v.kind !== 'getaway_van' && v.kind !== 'interceptor') continue;
+
+      const fwdX = -Math.sin(v.yaw);
+      const fwdZ = -Math.cos(v.yaw);
+      const rightX = Math.cos(v.yaw);
+      const rightZ = -Math.sin(v.yaw);
+      const rearDist = v.length * 0.48;
+      const halfTrack = v.width * 0.36;
+
+      if (v.boosting && v.kind === 'getaway_van') {
+        anyBoosting = true;
+        const rearX = v.position.x - fwdX * (rearDist + 0.35);
+        const rearZ = v.position.z - fwdZ * (rearDist + 0.35);
+        this.nosLight.position.set(rearX, Math.max(0.75, v.position.y + 0.75), rearZ);
+        this.nosLight.intensity = 7.2;
+
+        if (shouldEmit && this.sparks.length < 140) {
+          for (const side of [-1, 1]) {
+            const ex = v.position.x - fwdX * rearDist + rightX * (halfTrack * 0.55 * side);
+            const ez = v.position.z - fwdZ * rearDist + rightZ * (halfTrack * 0.55 * side);
+            this.spawnSparkChip(
+              ex,
+              Math.max(0.38, v.position.y + 0.38),
+              ez,
+              -fwdX * 5.5 + (Math.random() - 0.5) * 0.7,
+              0.2 + Math.random() * 0.4,
+              -fwdZ * 5.5 + (Math.random() - 0.5) * 0.7,
+              0,
+              Math.random() > 0.35 ? 0x38bdf8 : 0xe0f2fe,
+              2.3,
+              0.14,
+              now
+            );
+          }
+        }
+      }
+
+      if (shouldEmit && v.drifting && Math.abs(v.speed) > 6 && this.sparks.length < 140) {
+        for (const side of [-1, 1]) {
+          const wx = v.position.x - fwdX * (rearDist * 0.85) + rightX * (halfTrack * side);
+          const wz = v.position.z - fwdZ * (rearDist * 0.85) + rightZ * (halfTrack * side);
+          this.spawnSparkChip(
+            wx,
+            0.12,
+            wz,
+            -fwdX * 2.5 + rightX * side * 1.4 + (Math.random() - 0.5) * 1.2,
+            0.8 + Math.random() * 1.3,
+            -fwdZ * 2.5 + rightZ * side * 1.4 + (Math.random() - 0.5) * 1.2,
+            9.5,
+            Math.random() > 0.4 ? 0xfbbf24 : 0xf97316,
+            1.1,
+            0.12,
+            now
+          );
+        }
+        // Subtle billowing tire-smoke puff during hard drifts
+        if (Math.random() < 0.55) {
+          const side = Math.random() > 0.5 ? 1 : -1;
+          const wx = v.position.x - fwdX * (rearDist * 0.9) + rightX * (halfTrack * side);
+          const wz = v.position.z - fwdZ * (rearDist * 0.9) + rightZ * (halfTrack * side);
+          this.spawnDustPuff(
+            wx,
+            0.22,
+            wz,
+            -fwdX * 1.2 + rightX * side * 0.8,
+            0.55,
+            -fwdZ * 1.2 + rightZ * side * 0.8,
+            0xdbeafe,
+            0.45,
+            1.65,
+            0.34,
+            0.42,
+            now
+          );
+        }
+      }
+    }
+
+    if (!anyBoosting) {
+      this.nosLight.intensity = 0;
+    }
+  }
+
+  private spawnSparkChip(
+    x: number,
+    y: number,
+    z: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    gravity: number,
+    color: number,
+    baseScale: number,
+    duration: number,
+    now: number
+  ): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.sparkGeo, mat);
+    mesh.position.set(x, y, z);
+    mesh.scale.setScalar(baseScale);
+    this.group.add(mesh);
+    this.sparks.push({ mesh, mat, vx, vy, vz, gravity, baseScale, createdAt: now, duration });
+  }
+
+  public dispose(): void {
+    for (const tr of this.tracers) {
+      this.group.remove(tr.mesh);
+      tr.mat.dispose();
+    }
+    this.tracers.length = 0;
+
+    for (const mb of this.muzzleBursts) {
+      this.group.remove(mb.group);
+      mb.mat.dispose();
+    }
+    this.muzzleBursts.length = 0;
+
+    for (const sp of this.sparks) {
+      this.group.remove(sp.mesh);
+      sp.mat.dispose();
+    }
+    this.sparks.length = 0;
+
+    for (const c of this.casings) {
+      this.group.remove(c.mesh);
+    }
+    this.casings.length = 0;
+
+    for (const dp of this.dustPuffs) {
+      this.group.remove(dp.sprite);
+      dp.mat.dispose();
+    }
+    this.dustPuffs.length = 0;
+
+    for (const m of this.flashMeshes.values()) {
+      this.group.remove(m);
+      (m.material as THREE.Material).dispose();
+    }
+    this.flashMeshes.clear();
+
+    for (const vis of this.smokeVisuals.values()) {
+      this.group.remove(vis.group);
+      vis.canisterMat.dispose();
+      for (const m of vis.puffMats) m.dispose();
+    }
+    this.smokeVisuals.clear();
+
+    this.scene.remove(this.group);
+    this.scene.remove(this.muzzleLight);
+    this.scene.remove(this.aiMuzzleLight);
+    this.scene.remove(this.flashLight);
+    this.scene.remove(this.nosLight);
+
+    this.unitBoxGeo.dispose();
+    this.sparkGeo.dispose();
+    this.canisterGeo.dispose();
+    this.flashSphereGeo.dispose();
+    this.casingGeo.dispose();
+    this.muzzlePlaneGeo.dispose();
+    this.puffTex.dispose();
+    this.muzzleStarTex.dispose();
+    this.brassCasingMat.dispose();
+    this.shotgunShellMat.dispose();
+  }
+}

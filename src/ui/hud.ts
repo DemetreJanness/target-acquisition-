@@ -1,0 +1,2125 @@
+import * as THREE from 'three';
+import type { NetClientState } from '../net/netClient';
+import type { CreateRoomRequest, ServerListing } from '../net/protocol';
+import {
+  ACHIEVEMENTS,
+  ACHIEVEMENT_CATEGORIES,
+  ACHIEVEMENT_CATEGORY_LABELS,
+  computeAchievementPoints,
+  getRankTier,
+  RARITY_COLORS,
+  type AchievementCategory,
+} from '../sim/achievements';
+import { getRecentRadioCallouts } from '../sim/ai';
+import type { TacticalSimulation } from '../sim/gameLoop';
+import { MAP_CATALOG } from '../sim/modularMap';
+import { getScenario } from '../sim/scenarios';
+import type { CameraMode, MatchSnapshot, ScenarioId } from '../sim/types';
+import { getWeapon, WEAPON_LIST, type WeaponId } from '../sim/weapons';
+
+export interface HudCallbacks {
+  onToggleMode: () => void;
+  onResetRound: () => void;
+  onLaunchScenario: (id: ScenarioId) => void;
+  onToggleTournament: () => void;
+  onCycleMapSeed: () => void;
+  onSetMapSeed: (seed: number) => void;
+  onToggleServerBrowser: () => void;
+  onRefreshServers: () => void;
+  onJoinServer: (roomId: string, playerName: string) => void;
+  onHostServer: (cfg: CreateRoomRequest) => void;
+  onDisconnectServer: () => void;
+  onSetHostAddress: (addr: string) => void;
+  onSpectatorPower: (power: 'blackout' | 'toggle_door') => void;
+  onGhostRehearsal: () => void;
+  onDoubleOrNothing: () => void;
+  onToggleBuyMenu: () => void;
+  onToggleCreator: () => void;
+  onToggleRanks: () => void;
+  onToggleGuide: () => void;
+  onToggleInstall: () => void;
+  onOpenMenu: () => void;
+  onTriggerPwaInstall: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
+  onSignInGoogle: (tokenOrName: string) => void;
+  onPlayAsGuest: () => void;
+  onRefreshLeaderboard: () => void;
+  onGetInviteLink: (roomId?: string | null) => string;
+  onBuyWeapon: (id: WeaponId) => void;
+  onBuyGear: (kind: 'armor' | 'flashbang' | 'smoke') => void;
+  onSelectUnits: (mode: 'all' | 'mate1' | 'mate2' | 'unit', unitId?: string) => void;
+  onGoCode: () => void;
+  onRegroup: () => void;
+  onClearPaths: () => void;
+  onSwapFaction: () => void;
+  onAdjustMoral: (delta: number, reason: string) => void;
+  onTournamentVote: (scenarioId: ScenarioId) => void;
+  onCompleteRound: () => void;
+  onPointerLockRequest: () => void;
+}
+
+/**
+ * Minimal, razor-sharp tactical HUD & overlays:
+ * - Top-Down Planning Overlay (squad selector 1/2/3/All, Go-Code indicator, clickable callsign labels, room tags, numbered waypoint badges)
+ * - First-Person HUD (CS-style dynamic crosshair, hit-marker X, ammo/mag, HP, stance, Vault Bag status, contextual door prompt)
+ * - Collapsible Debug & Match Telemetry Strip (MoralStanding score/tier, Faction, Scenario, Heat/Alarm, OnGetawayTriggered log, timer)
+ * - Simulated Tournament Queue & Mode Vote Overlay (FIFO queue, no-back-to-back rotation, dynamic squadsPerFaction, 3 clickable vote cards)
+ */
+export class TacticalHUD {
+  private readonly root: HTMLElement;
+  private debugCollapsed = false;
+  private tournamentVisible = false;
+  private serverBrowserVisible = false;
+  private buyMenuVisible = false;
+  private ranksVisible = false;
+  private installVisible = false;
+  private lastBuyMenuSig = '';
+  private lastRanksSig = '';
+  private lastInstallSig = '';
+  private pwaCanPrompt = false;
+  private pwaInstalled = false;
+  private pwaFeedback = '';
+  private gameLinkCopiedText = '';
+  private ranksTab: 'leaderboard' | 'achievements' = 'leaderboard';
+  private achFilterCat: 'ALL' | AchievementCategory = 'ALL';
+  private achFilterStatus: 'all' | 'unlocked' | 'locked' = 'all';
+  private achSearch = '';
+  private inviteCopiedText = '';
+  private gsiScriptRequested = false;
+  private browserTab: 'servers' | 'host' = 'servers';
+  private browserFilterMode: 'all' | ScenarioId = 'all';
+  private browserSearch = '';
+  private browserSort: 'players' | 'name' | 'mode' = 'players';
+  private browserSelectedRoomId: string | null = null;
+  private lastTournamentSig = '';
+  private lastRoundOverSig = '';
+  private lastBrowserSig = '';
+  private lastTopStripSig = '';
+  private lastTopDownBarSig = '';
+  private lastKillFeedSig = '';
+
+  // Cached structural elements
+  private readonly worldLabelsEl: HTMLDivElement;
+  private readonly topStripEl: HTMLDivElement;
+  private readonly fpsLayerEl: HTMLDivElement;
+  private readonly topDownBarEl: HTMLDivElement;
+  private readonly killFeedEl: HTMLDivElement;
+  private readonly chaseBannerEl: HTMLDivElement;
+  private readonly roundEndEl: HTMLDivElement;
+  private readonly tournamentEl: HTMLDivElement;
+  private readonly serverBrowserEl: HTMLDivElement;
+  private readonly buyMenuEl: HTMLDivElement;
+  private readonly ranksEl: HTMLDivElement;
+  private readonly installEl: HTMLDivElement;
+  private readonly nfsSpeedoEl: HTMLDivElement;
+  private readonly flashOverlayEl: HTMLDivElement;
+
+  // Dynamic FPS sub-elements
+  private readonly crossTop: HTMLDivElement;
+  private readonly crossBot: HTMLDivElement;
+  private readonly crossLeft: HTMLDivElement;
+  private readonly crossRight: HTMLDivElement;
+  private readonly hitMarkerEl: HTMLDivElement;
+  private readonly lockHintEl: HTMLDivElement;
+  private readonly promptEl: HTMLDivElement;
+  private readonly hpFillEl: HTMLDivElement;
+  private readonly hpValEl: HTMLSpanElement;
+  private readonly stanceEl: HTMLSpanElement;
+  private readonly leanEl: HTMLSpanElement;
+  private readonly adrenalineEl: HTMLDivElement;
+  private readonly bagBadgeEl: HTMLDivElement;
+  private readonly ammoValEl: HTMLSpanElement;
+  private readonly ammoResEl: HTMLSpanElement;
+  private readonly reloadBarEl: HTMLDivElement;
+  private readonly reloadFillEl: HTMLDivElement;
+
+  private readonly tempVec = new THREE.Vector3();
+
+  constructor(
+    container: HTMLElement,
+    private readonly sim: TacticalSimulation,
+    private readonly callbacks: HudCallbacks
+  ) {
+    this.root = container;
+    this.root.innerHTML = '';
+
+    // 1. Projected 3D->2D world labels (callsigns, rooms, waypoints, floating damage)
+    this.worldLabelsEl = document.createElement('div');
+    this.worldLabelsEl.className = 'world-labels-layer';
+    this.root.appendChild(this.worldLabelsEl);
+
+    // 2. Top-left collapsible Debug & Match strip
+    this.topStripEl = document.createElement('div');
+    this.topStripEl.className = 'match-strip';
+    this.root.appendChild(this.topStripEl);
+
+    // 3. Top-right Kill Feed
+    this.killFeedEl = document.createElement('div');
+    this.killFeedEl.className = 'kill-feed';
+    this.root.appendChild(this.killFeedEl);
+
+    // 4. FPS HUD Layer
+    this.fpsLayerEl = document.createElement('div');
+    this.fpsLayerEl.className = 'fps-hud-layer';
+    this.fpsLayerEl.innerHTML = `
+      <div class="crosshair-wrap">
+        <div class="ch-line ch-top"></div>
+        <div class="ch-line ch-bot"></div>
+        <div class="ch-line ch-left"></div>
+        <div class="ch-line ch-right"></div>
+        <div class="ch-dot"></div>
+        <div class="hit-marker"></div>
+      </div>
+      <div class="adrenaline-banner hidden">⚡ ADRENALINE RUSH ⚡</div>
+      <div class="lock-hint">CLICK VIEWPORT TO LOCK MOUSE AIM &nbsp;•&nbsp; [TAB] TOP-DOWN PLAN</div>
+      <div class="context-prompt"></div>
+      <div class="fps-bottom-left">
+        <div class="bag-badge hidden">VAULT BAG EQUIPPED &nbsp;(-15% SPD) — EXTRACT NE</div>
+        <div class="vitals-card">
+          <div class="vitals-row">
+            <span class="vitals-label">HP</span>
+            <span class="hp-val">100</span>
+            <span class="stance-tag">STANDING</span>
+            <span class="lean-pill hidden">LEAN</span>
+          </div>
+          <div class="hp-bar"><div class="hp-fill"></div></div>
+        </div>
+      </div>
+      <div class="fps-bottom-right">
+        <div class="ammo-card">
+          <div class="ammo-nums"><span class="ammo-val">30</span><span class="ammo-sep">/</span><span class="ammo-res">120</span></div>
+          <div class="ammo-sub">CARBINE 5.56 &nbsp;•&nbsp; [R] RELOAD</div>
+          <div class="reload-bar hidden"><div class="reload-fill"></div></div>
+        </div>
+      </div>
+    `;
+    this.root.appendChild(this.fpsLayerEl);
+
+    this.crossTop = this.fpsLayerEl.querySelector('.ch-top')!;
+    this.crossBot = this.fpsLayerEl.querySelector('.ch-bot')!;
+    this.crossLeft = this.fpsLayerEl.querySelector('.ch-left')!;
+    this.crossRight = this.fpsLayerEl.querySelector('.ch-right')!;
+    this.hitMarkerEl = this.fpsLayerEl.querySelector('.hit-marker')!;
+    this.lockHintEl = this.fpsLayerEl.querySelector('.lock-hint')!;
+    this.promptEl = this.fpsLayerEl.querySelector('.context-prompt')!;
+    this.hpFillEl = this.fpsLayerEl.querySelector('.hp-fill')!;
+    this.hpValEl = this.fpsLayerEl.querySelector('.hp-val')!;
+    this.stanceEl = this.fpsLayerEl.querySelector('.stance-tag')!;
+    this.leanEl = this.fpsLayerEl.querySelector('.lean-pill')!;
+    this.adrenalineEl = this.fpsLayerEl.querySelector('.adrenaline-banner')!;
+    this.bagBadgeEl = this.fpsLayerEl.querySelector('.bag-badge')!;
+    this.ammoValEl = this.fpsLayerEl.querySelector('.ammo-val')!;
+    this.ammoResEl = this.fpsLayerEl.querySelector('.ammo-res')!;
+    this.reloadBarEl = this.fpsLayerEl.querySelector('.reload-bar')!;
+    this.reloadFillEl = this.fpsLayerEl.querySelector('.reload-fill')!;
+
+    this.lockHintEl.addEventListener('click', () => this.callbacks.onPointerLockRequest());
+
+    // 5. Top-Down Planning Bottom Bar
+    this.topDownBarEl = document.createElement('div');
+    this.topDownBarEl.className = 'topdown-bar';
+    this.root.appendChild(this.topDownBarEl);
+
+    // 5b. M2 Hot Pursuit Telemetry Bar (visible during live Getaway Chase)
+    this.chaseBannerEl = document.createElement('div');
+    this.chaseBannerEl.className = 'chase-hud hidden';
+    this.root.appendChild(this.chaseBannerEl);
+
+    // 6. Round End Banner
+    this.roundEndEl = document.createElement('div');
+    this.roundEndEl.className = 'round-end-overlay hidden';
+    this.root.appendChild(this.roundEndEl);
+
+    // 7. Tournament Queue & Mode Vote Overlay
+    this.tournamentEl = document.createElement('div');
+    this.tournamentEl.className = 'tournament-overlay hidden';
+    this.root.appendChild(this.tournamentEl);
+
+    // 8. Old-School Matchmaking Server Browser & Host Overlay ([B])
+    this.serverBrowserEl = document.createElement('div');
+    this.serverBrowserEl.className = 'server-browser-overlay hidden';
+    this.root.appendChild(this.serverBrowserEl);
+
+    // 8b. Counter-Strike Style Buy Menu Overlay ([U])
+    this.buyMenuEl = document.createElement('div');
+    this.buyMenuEl.className = 'tournament-overlay hidden';
+    this.root.appendChild(this.buyMenuEl);
+
+    // 8b2. Profile, Ranked Leaderboard & 420+ Achievements Overlay ([L])
+    this.ranksEl = document.createElement('div');
+    this.ranksEl.className = 'server-browser-overlay hidden';
+    this.root.appendChild(this.ranksEl);
+
+    // 8b3. Home Page Installer & PWA Modal ([INSTALL])
+    this.installEl = document.createElement('div');
+    this.installEl.className = 'server-browser-overlay hidden';
+    this.root.appendChild(this.installEl);
+
+    // 8c. NFS Speedometer / Tachometer / Gear / NOS Card
+    this.nfsSpeedoEl = document.createElement('div');
+    this.nfsSpeedoEl.className = 'nfs-speedo hidden';
+    this.root.appendChild(this.nfsSpeedoEl);
+
+    // 9. Flashbang Whiteout Overlay
+    this.flashOverlayEl = document.createElement('div');
+    this.flashOverlayEl.className = 'flash-blind-overlay';
+    this.root.appendChild(this.flashOverlayEl);
+  }
+
+  public setTournamentVisible(visible: boolean): void {
+    this.tournamentVisible = visible;
+    this.tournamentEl.classList.toggle('hidden', !visible);
+    this.lastTournamentSig = '';
+  }
+
+  public isTournamentVisible(): boolean {
+    return this.tournamentVisible;
+  }
+
+  public setServerBrowserVisible(visible: boolean): void {
+    this.serverBrowserVisible = visible;
+    this.serverBrowserEl.classList.toggle('hidden', !visible);
+    this.lastBrowserSig = '';
+  }
+
+  public isServerBrowserVisible(): boolean {
+    return this.serverBrowserVisible;
+  }
+
+  public setBuyMenuVisible(visible: boolean): void {
+    this.buyMenuVisible = visible;
+    this.buyMenuEl.classList.toggle('hidden', !visible);
+    this.lastBuyMenuSig = '';
+  }
+
+  public isBuyMenuVisible(): boolean {
+    return this.buyMenuVisible;
+  }
+
+  public setRanksVisible(visible: boolean): void {
+    this.ranksVisible = visible;
+    this.ranksEl.classList.toggle('hidden', !visible);
+    this.lastRanksSig = '';
+  }
+
+  public isRanksVisible(): boolean {
+    return this.ranksVisible;
+  }
+
+  public forceRanksRefresh(): void {
+    this.lastRanksSig = '';
+  }
+
+  public setInstallVisible(visible: boolean): void {
+    this.installVisible = visible;
+    this.installEl.classList.toggle('hidden', !visible);
+    this.lastInstallSig = '';
+  }
+
+  public isInstallVisible(): boolean {
+    return this.installVisible;
+  }
+
+  public setInstallState(state: { canPrompt: boolean; installed: boolean }): void {
+    this.pwaCanPrompt = state.canPrompt;
+    this.pwaInstalled = state.installed;
+    this.lastInstallSig = '';
+    this.lastTopStripSig = '';
+  }
+
+  public setMenuOpen(open: boolean): void {
+    this.root.classList.toggle('hidden', open);
+  }
+
+  public forceBrowserRefresh(): void {
+    this.lastBrowserSig = '';
+  }
+
+  public update(
+    snapshot: MatchSnapshot,
+    mode: CameraMode,
+    camera: THREE.Camera,
+    pointerLocked: boolean,
+    viewportW: number,
+    viewportH: number,
+    netState: NetClientState
+  ): void {
+    this.renderTopStrip(snapshot, mode, netState);
+    this.renderKillFeed(snapshot);
+    this.renderWorldLabels(snapshot, mode, camera, viewportW, viewportH);
+
+    if (mode === 'fps') {
+      this.fpsLayerEl.classList.remove('hidden');
+      this.topDownBarEl.classList.add('hidden');
+      this.renderFpsHud(snapshot, pointerLocked);
+    } else {
+      this.fpsLayerEl.classList.add('hidden');
+      // Hide foot-squad waypoint bar during active Highway Vehicle Chase (zero HUD overlap!)
+      this.topDownBarEl.classList.toggle('hidden', snapshot.chase.active);
+      if (!snapshot.chase.active) {
+        this.renderTopDownBar(snapshot);
+      }
+    }
+
+    this.renderRoundEnd(snapshot);
+    this.renderChaseHud(snapshot);
+
+    // Flashbang blind whiteout screen
+    const blindAlpha = Math.min(0.94, snapshot.playerBlindedTimer / 1.8);
+    this.flashOverlayEl.style.opacity = blindAlpha > 0.01 ? blindAlpha.toFixed(2) : '0';
+
+    if (this.tournamentVisible) {
+      this.renderTournamentOverlay(snapshot);
+    }
+    if (this.serverBrowserVisible) {
+      this.renderServerBrowser(netState);
+    }
+    if (this.buyMenuVisible) {
+      this.renderBuyMenu(snapshot);
+    }
+    if (this.ranksVisible) {
+      this.renderRanksOverlay(netState);
+    }
+    if (this.installVisible) {
+      this.renderInstallModal(netState);
+    }
+  }
+
+  private renderTopStrip(snapshot: MatchSnapshot, mode: CameraMode, netState: NetClientState): void {
+    const mins = Math.floor(snapshot.roundTimeRemaining / 60);
+    const secs = Math.floor(snapshot.roundTimeRemaining % 60);
+    const timeStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    const ms = snapshot.moralStanding;
+    const tierClass = ms.tier === 'Enforcer' ? 'tier-enforcer' : ms.tier === 'Rat' ? 'tier-rat' : 'tier-normie';
+    const facClass = snapshot.playerFaction === 'order' ? 'fac-order' : 'fac-outlaw';
+    const alarmActive = snapshot.objective.alarmTriggered && !snapshot.objective.extracted;
+    const getaway = snapshot.getawayEvent;
+
+    const heatStr = alarmActive
+      ? snapshot.objective.reinforcementsSpawned
+        ? `HEAT ${snapshot.objective.heatLevel} • QRF ACTIVE`
+        : `ALARM ON • QRF ${Math.ceil(snapshot.objective.reinforcementCountdown)}s`
+      : snapshot.objective.extracted
+        ? 'EXTRACTED'
+        : 'HEAT 0 • STEALTH';
+
+    // Never clobber topStripEl while the user is actively interacting with the 25-map dropdown
+    const activeMapSelect = this.topStripEl.querySelector('#hud-map-select');
+    if (activeMapSelect && document.activeElement === activeMapSelect) return;
+
+    const ns = snapshot.normieStats;
+    const hs = snapshot.hostageStats;
+    const blackoutActive = snapshot.blackoutTimer > 0;
+    const specCd = Math.ceil(snapshot.spectatorCooldown);
+    const sig = `${mode}|${snapshot.scenario.id}|${timeStr}|${this.debugCollapsed}|${snapshot.mapSeed}|${snapshot.playerFaction}|${snapshot.tournament.squadsPerFaction}|${ms.score}|${ms.tier}|${ms.probationActive ? Math.ceil(ms.probationTimer) : 0}|${heatStr}|${getaway?.triggered}|${netState.status}|${netState.roomName}|${netState.playerCount}|${netState.rttMs}|${netState.isSpectator}|${ns.alive}/${ns.total}/${ns.panicked}/${ns.escaped}/${ns.casualties}|${hs.rescued}/${hs.following}/${hs.alive}|${blackoutActive ? Math.ceil(snapshot.blackoutTimer) : 0}|${specCd}|${snapshot.playerCash}|${snapshot.doubleOrNothingStreak}`;
+    if (sig === this.lastTopStripSig) return;
+    this.lastTopStripSig = sig;
+    const hasCatalogSeed = MAP_CATALOG.some((m) => m.seed === snapshot.mapSeed);
+
+    this.topStripEl.innerHTML = `
+      <div class="strip-header">
+        <button class="strip-btn" data-act="menu">≡ MENU</button>
+        <span class="mode-pill ${mode === 'topdown' ? 'mode-td' : 'mode-fps'}">${mode === 'topdown' ? 'TOP-DOWN PLAN' : 'FPS COMMANDER'}</span>
+        <span class="scenario-title">${snapshot.scenario.name}</span>
+        <span class="timer-pill">${timeStr}</span>
+        <button class="strip-btn" data-act="mode">[TAB]</button>
+        <button class="strip-btn" data-act="buy">[U] BUY $${snapshot.playerCash}</button>
+        <button class="strip-btn" data-act="creator">[K] CREATOR</button>
+        <button class="strip-btn" data-act="ranks">[L] RANKS</button>
+        <button class="strip-btn" data-act="servers">[B] SERVERS</button>
+        <button class="strip-btn" data-act="tourney">[T] QUEUE</button>
+        <button class="strip-btn" data-act="guide">[?] GUIDE</button>
+        <button class="strip-btn install-strip-btn" data-act="install">[INSTALL]</button>
+        <button class="strip-btn" data-act="reset">[F5] RESET</button>
+        <button class="strip-btn" data-act="collapse">${this.debugCollapsed ? '▼' : '▲'}</button>
+      </div>
+      ${
+        this.debugCollapsed
+          ? ''
+          : `
+      <div class="strip-body">
+        <div class="tele-row">
+          <span class="tele-key">NET</span>
+          <span class="badge ${netState.status === 'connected' ? 'fac-order' : netState.status === 'error' ? 'fac-outlaw' : 'badge-calm'}">
+            ${
+              netState.status === 'connected'
+                ? `${netState.roomName ?? 'ONLINE'} • ${netState.playerCount}P • ${netState.rttMs}ms${netState.isSpectator ? ' (SPEC)' : ''}`
+                : netState.status === 'connecting'
+                  ? 'CONNECTING...'
+                  : netState.status === 'error'
+                    ? 'HOST OFFLINE'
+                    : 'SOLO LOCAL (60Hz)'
+            }
+          </span>
+          <button class="mini-btn ${netState.status === 'connected' ? 'active' : ''}" data-act="servers">
+            [B] BROWSER
+          </button>
+        </div>
+        <div class="tele-row">
+          <span class="tele-key">MAP</span>
+          <select id="hud-map-select" class="sb-select" title="Jump to any of the 25 CQB locations" style="padding:1px 4px;font-size:10px;max-width:205px;height:20px;">
+            ${
+              !hasCatalogSeed
+                ? `<option value="${snapshot.mapSeed}" selected>CUSTOM #${snapshot.mapSeed} — ${snapshot.mapName}</option>`
+                : ''
+            }
+            ${MAP_CATALOG.map(
+              (m) =>
+                `<option value="${m.seed}" ${m.seed === snapshot.mapSeed ? 'selected' : ''}>${m.code} ${m.name} (#${m.seed})</option>`
+            ).join('')}
+          </select>
+          <button class="mini-btn" data-act="new-seed">[M] NEXT</button>
+        </div>
+        <div class="tele-row">
+          <span class="tele-key">FACTION</span>
+          <span class="badge ${facClass}">${snapshot.playerFaction === 'order' ? 'ENFORCERS' : 'RATS'}</span>
+          <button class="mini-btn" data-act="swap-fac">[P] SWAP</button>
+          <span class="tele-key" style="margin-left:8px;">SCALE</span>
+          <span class="tele-val">${snapshot.tournament.squadsPerFaction}v${snapshot.tournament.squadsPerFaction}</span>
+          ${snapshot.doubleOrNothingStreak > 0 ? `<span class="badge badge-alarm">STREAK x${snapshot.doubleOrNothingStreak + 1}</span>` : ''}
+        </div>
+        <div class="tele-row">
+          <span class="tele-key">NORMIES</span>
+          <span class="badge tier-normie">ALIVE ${ns.alive}/${ns.total}${ns.panicked > 0 ? ` • PANIC ${ns.panicked}` : ''}${ns.escaped > 0 ? ` • ESC ${ns.escaped}` : ''}</span>
+          ${ns.casualties > 0 ? `<span class="badge badge-alarm">CASUALTIES ${ns.casualties}</span>` : ''}
+          ${blackoutActive ? `<span class="badge badge-alarm">BLACKOUT ${Math.ceil(snapshot.blackoutTimer)}s</span>` : ''}
+        </div>
+        ${
+          snapshot.scenario.id === 'hostage_rescue'
+            ? `<div class="tele-row">
+                <span class="tele-key">HOSTAGES</span>
+                <span class="badge fac-order">RESCUED ${hs.rescued}/${hs.total} • ESCORTING ${hs.following} • ALIVE ${hs.alive}</span>
+              </div>`
+            : ''
+        }
+        <div class="tele-row">
+          <span class="tele-key">TACTICAL</span>
+          <button class="mini-btn" data-act="spec-blackout" ${specCd > 0 ? 'disabled' : ''}>BLACKOUT 5s${specCd > 0 ? ` (${specCd}s)` : ''}</button>
+          <button class="mini-btn" data-act="spec-door" ${specCd > 0 ? 'disabled' : ''}>POP DOOR</button>
+        </div>
+        <div class="tele-row">
+          <span class="tele-key">MORAL</span>
+          <span class="badge ${tierClass}">${ms.tier.toUpperCase()} (${ms.score >= 0 ? '+' : ''}${ms.score})</span>
+          <button class="mini-btn" data-act="moral-down">[ -15</button>
+          <button class="mini-btn" data-act="moral-up">+15 ]</button>
+          ${ms.probationActive ? `<span class="prob-tag">PROB ${ms.probationTimer.toFixed(0)}s</span>` : ''}
+        </div>
+        <div class="tele-row">
+          <span class="tele-key">HEAT</span>
+          <span class="badge ${alarmActive ? 'badge-alarm' : 'badge-calm'}">${heatStr}</span>
+        </div>
+        <div class="tele-row">
+          <span class="tele-key">GETAWAY</span>
+          <span class="tele-val ${getaway?.triggered ? 'getaway-fired' : 'muted'}">
+            ${
+              getaway?.triggered
+                ? `OnGetawayTriggered FIRED (${getaway.carrierCallsign} -> ${getaway.nextScenarioId ?? 'DONE'})`
+                : 'STANDBY (Extract Bag in NE Bay)'
+            }
+          </span>
+        </div>
+      </div>`
+      }
+    `;
+
+    this.topStripEl.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const act = (btn as HTMLButtonElement).dataset.act;
+        if (act === 'menu') this.callbacks.onOpenMenu();
+        else if (act === 'mode') this.callbacks.onToggleMode();
+        else if (act === 'buy') this.callbacks.onToggleBuyMenu();
+        else if (act === 'creator') this.callbacks.onToggleCreator();
+        else if (act === 'ranks') this.callbacks.onToggleRanks();
+        else if (act === 'guide') this.callbacks.onToggleGuide();
+        else if (act === 'install') this.callbacks.onToggleInstall();
+        else if (act === 'servers') this.callbacks.onToggleServerBrowser();
+        else if (act === 'tourney') this.callbacks.onToggleTournament();
+        else if (act === 'reset') this.callbacks.onResetRound();
+        else if (act === 'collapse') {
+          this.debugCollapsed = !this.debugCollapsed;
+          this.lastTopStripSig = '';
+        }
+        else if (act === 'swap-fac') this.callbacks.onSwapFaction();
+        else if (act === 'moral-down') this.callbacks.onAdjustMoral(-15, 'HUD Moral Adjust (-15)');
+        else if (act === 'moral-up') this.callbacks.onAdjustMoral(+15, 'HUD Moral Adjust (+15)');
+        else if (act === 'new-seed') this.callbacks.onCycleMapSeed();
+        else if (act === 'spec-blackout') this.callbacks.onSpectatorPower('blackout');
+        else if (act === 'spec-door') this.callbacks.onSpectatorPower('toggle_door');
+      });
+    });
+
+    const mapSelectEl = this.topStripEl.querySelector('#hud-map-select') as HTMLSelectElement | null;
+    if (mapSelectEl) {
+      mapSelectEl.addEventListener('mousedown', (e) => e.stopPropagation());
+      mapSelectEl.addEventListener('click', (e) => e.stopPropagation());
+      mapSelectEl.addEventListener('change', (e) => {
+        e.stopPropagation();
+        const nextSeed = Number(mapSelectEl.value);
+        mapSelectEl.blur();
+        if (!Number.isNaN(nextSeed)) {
+          this.lastTopStripSig = '';
+          this.callbacks.onSetMapSeed(nextSeed);
+        }
+      });
+    }
+  }
+
+  private renderFpsHud(snapshot: MatchSnapshot, pointerLocked: boolean): void {
+    const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
+    if (!cmd) return;
+
+    // Dynamic CS crosshair gap scaled cleanly by spreadRad
+    const gap = Math.round(5 + cmd.spreadRad * 460);
+    const len = 10;
+    this.crossTop.style.transform = `translate(-50%, ${-(gap + len)}px)`;
+    this.crossBot.style.transform = `translate(-50%, ${gap}px)`;
+    this.crossLeft.style.transform = `translate(${-(gap + len)}px, -50%)`;
+    this.crossRight.style.transform = `translate(${gap}px, -50%)`;
+
+    // Hit marker X
+    const hm = snapshot.playerHitMarker;
+    this.hitMarkerEl.classList.toggle('active', hm.active);
+    this.hitMarkerEl.classList.toggle('kill', hm.killed);
+    this.hitMarkerEl.classList.toggle('headshot', hm.headshot && !hm.killed);
+
+    this.lockHintEl.classList.toggle('hidden', pointerLocked || snapshot.roundOver);
+
+    if (snapshot.contextualPrompt) {
+      this.promptEl.textContent = snapshot.contextualPrompt;
+      this.promptEl.classList.remove('hidden');
+    } else {
+      this.promptEl.classList.add('hidden');
+    }
+
+    // Vitals, Kevlar armor & stance
+    this.hpValEl.textContent = `${Math.ceil(cmd.health)}${cmd.armor > 0 ? ` +${Math.ceil(cmd.armor)}AP` : ''}`;
+    this.hpFillEl.style.width = `${Math.max(0, (cmd.health / cmd.maxHealth) * 100)}%`;
+    this.hpFillEl.style.background =
+      cmd.health > 60 ? '#22c55e' : cmd.health > 30 ? '#eab308' : '#ef4444';
+    this.stanceEl.textContent = cmd.stance.toUpperCase();
+    const leanVal = snapshot.playerLean ?? 0;
+    if (Math.abs(leanVal) > 0.15) {
+      this.leanEl.textContent = leanVal < 0 ? '◀ LEAN L' : 'LEAN R ▶';
+      this.leanEl.classList.remove('hidden');
+    } else {
+      this.leanEl.classList.add('hidden');
+    }
+
+    const adr = snapshot.playerAdrenalineTimer ?? 0;
+    if (adr > 0.05) {
+      this.adrenalineEl.textContent = `⚡ ADRENALINE RUSH (${adr.toFixed(1)}s) — 2x RELOAD & SPEED ⚡`;
+      this.adrenalineEl.classList.remove('hidden');
+    } else {
+      this.adrenalineEl.classList.add('hidden');
+    }
+
+    this.bagBadgeEl.classList.toggle('hidden', !cmd.carryingObjective);
+
+    // Ammo, weapon name, flashbangs, smokes & reload
+    const wSpec = getWeapon(cmd.weaponId);
+    this.ammoValEl.textContent = `${cmd.ammo}`;
+    this.ammoResEl.textContent = `${cmd.reserveAmmo} • [X] FB:${cmd.flashbangs} • [H] SMK:${snapshot.playerSmokes}`;
+    this.ammoValEl.style.color = cmd.ammo <= Math.max(2, Math.floor(cmd.magSize * 0.2)) ? '#f87171' : '#f8fafc';
+    const subEl = this.fpsLayerEl.querySelector('.ammo-sub');
+    if (subEl) subEl.textContent = `${wSpec.name} • [R] RELOAD • [U] BUY $${snapshot.playerCash}`;
+
+    if (cmd.reloading) {
+      this.reloadBarEl.classList.remove('hidden');
+      const pct = Math.min(100, ((cmd.reloadDuration - cmd.reloadTimer) / cmd.reloadDuration) * 100);
+      this.reloadFillEl.style.width = `${pct}%`;
+    } else {
+      this.reloadBarEl.classList.add('hidden');
+    }
+  }
+
+  private renderTopDownBar(snapshot: MatchSnapshot): void {
+    const sq = snapshot.squads[0];
+    const mates = sq
+      ? sq.memberIds
+          .filter((id) => id !== snapshot.commanderId)
+          .map((id) => snapshot.units.find((u) => u.id === id))
+          .filter((u): u is NonNullable<typeof u> => Boolean(u))
+      : [];
+
+    const allSelected =
+      mates.length > 0 && mates.every((m) => snapshot.selectedUnitIds.includes(m.id));
+    const stackedCount = snapshot.units.filter(
+      (u) => u.alive && u.faction === snapshot.playerFaction && u.aiState === 'STACK_UP_DOOR'
+    ).length;
+    const goReady = stackedCount > 0 || sq?.goCodePending;
+    const tdSig = `${snapshot.selectedUnitIds.join(',')}|${stackedCount}|${Boolean(goReady)}|${snapshot.goCodePulseTimer > 0}|${mates.map((m) => `${m.id}:${m.alive}:${m.aiState}`).join('|')}`;
+    if (tdSig === this.lastTopDownBarSig) return;
+    this.lastTopDownBarSig = tdSig;
+
+    this.topDownBarEl.innerHTML = `
+      <div class="td-section">
+        <button class="td-btn ${allSelected ? 'selected' : ''}" data-sel="all">[1] ALL SQUAD</button>
+        ${mates
+          .map(
+            (m, i) => `
+          <button class="td-btn ${!allSelected && snapshot.selectedUnitIds.includes(m.id) ? 'selected' : ''} ${!m.alive ? 'dead' : ''}" data-sel="mate${i + 1}">
+            [${i + 2}] ${m.callsign} <span class="ai-chip">${m.alive ? m.aiState.replace('_', ' ') : 'KIA'}</span>
+          </button>`
+          )
+          .join('')}
+      </div>
+      <div class="td-section">
+        <button class="td-btn go-btn ${goReady ? 'go-armed' : ''} ${snapshot.goCodePulseTimer > 0 ? 'go-fired' : ''}" data-cmd="gocode">
+          [G] GO-CODE ${stackedCount > 0 ? `(${stackedCount} STACKED)` : ''}
+        </button>
+        <button class="td-btn" data-cmd="rehearse">[H] GHOST REHEARSE</button>
+        <button class="td-btn" data-cmd="regroup">[Q] REGROUP</button>
+        <button class="td-btn" data-cmd="clear">[C] CLEAR PATH</button>
+      </div>
+      <div class="td-hint">
+        LMB: Select Unit &nbsp;|&nbsp; RMB Floor: Move &nbsp;|&nbsp; RMB Orange Door: Stack Up &nbsp;|&nbsp; Shift+RMB: Chain Path &nbsp;|&nbsp; WASD/Wheel: Pan/Zoom &nbsp;|&nbsp; TAB: FPS
+      </div>
+    `;
+
+    this.topDownBarEl.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const el = btn as HTMLButtonElement;
+        if (el.dataset.sel === 'all') this.callbacks.onSelectUnits('all');
+        else if (el.dataset.sel === 'mate1') this.callbacks.onSelectUnits('mate1');
+        else if (el.dataset.sel === 'mate2') this.callbacks.onSelectUnits('mate2');
+        else if (el.dataset.cmd === 'gocode') this.callbacks.onGoCode();
+        else if (el.dataset.cmd === 'rehearse') this.callbacks.onGhostRehearsal();
+        else if (el.dataset.cmd === 'regroup') this.callbacks.onRegroup();
+        else if (el.dataset.cmd === 'clear') this.callbacks.onClearPaths();
+      });
+    });
+  }
+
+  private renderWorldLabels(
+    snapshot: MatchSnapshot,
+    mode: CameraMode,
+    camera: THREE.Camera,
+    w: number,
+    h: number
+  ): void {
+    const fragments: string[] = [];
+
+    const project = (x: number, y: number, z: number): { sx: number; sy: number; visible: boolean } => {
+      this.tempVec.set(x, y, z).project(camera);
+      const visible = this.tempVec.z >= -1 && this.tempVec.z <= 1;
+      return {
+        sx: (this.tempVec.x * 0.5 + 0.5) * w,
+        sy: (-this.tempVec.y * 0.5 + 0.5) * h,
+        visible,
+      };
+    };
+
+    // Room blueprint labels & numbered waypoint badges in Top-Down mode
+    if (mode === 'topdown') {
+      for (const room of this.sim.map.roomLabels) {
+        const p = project(room.x, 0.1, room.z);
+        if (!p.visible) continue;
+        fragments.push(
+          `<div class="room-label" style="left:${p.sx.toFixed(1)}px;top:${p.sy.toFixed(1)}px">${room.name}</div>`
+        );
+      }
+
+      // Extraction Bay & Highway Escape Zone tags
+      const ez = snapshot.extractionZone;
+      const ezP = project((ez.minX + ez.maxX) / 2, 0.2, (ez.minZ + ez.maxZ) / 2);
+      if (ezP.visible) {
+        fragments.push(
+          `<div class="extract-label" style="left:${ezP.sx.toFixed(1)}px;top:${ezP.sy.toFixed(1)}px">EXTRACTION BAY</div>`
+        );
+      }
+
+      const hwy = snapshot.chase.escapeZone;
+      const hwyP = project((hwy.minX + hwy.maxX) / 2, 0.3, (hwy.minZ + hwy.maxZ) / 2);
+      if (hwyP.visible) {
+        fragments.push(
+          `<div class="extract-label" style="left:${hwyP.sx.toFixed(1)}px;top:${hwyP.sy.toFixed(1)}px">HIGHWAY ESCAPE EXIT</div>`
+        );
+      }
+
+      // Clickable callsign tags for all living friendly units (and VIP) + waypoint node numbers
+      for (const u of snapshot.units) {
+        if (!u.alive) continue;
+        const isFriendly = u.faction === snapshot.playerFaction;
+        const isSelected = snapshot.selectedUnitIds.includes(u.id);
+        const p = project(u.position.x, 2.05, u.position.z);
+        if (p.visible) {
+          const cls =
+            u.faction === 'order'
+              ? 'tag-order'
+              : u.faction === 'outlaw'
+                ? 'tag-outlaw'
+                : 'tag-vip';
+          const traitStr = u.aiTrait !== 'STANDARD' ? `•${u.aiTrait}` : '';
+          const skillTag =
+            !u.isPlayerControlled && u.role !== 'vip' && u.role !== 'normie'
+              ? `[${u.aiSkillTier}${traitStr}]`
+              : '';
+          const stateStr = u.blindedTimer > 0
+            ? 'BLINDED!'
+            : u.isPlayerControlled
+              ? 'CMDR'
+              : u.aiState === 'STACK_UP_DOOR'
+                ? 'STACKED [G]'
+                : u.aiState === 'BREACH_CLEAR'
+                  ? 'BREACH'
+                  : u.aiState === 'PROTECT_CARRIER'
+                    ? 'PROTECT'
+                    : u.aiState === 'CARRY_OBJECTIVE'
+                      ? 'CARRIER'
+                      : u.aiState === 'ENGAGE'
+                        ? 'ENGAGE'
+                        : '';
+          fragments.push(
+            `<button class="callsign-tag ${cls} ${isSelected ? 'selected' : ''}" data-uid="${u.id}" style="left:${p.sx.toFixed(1)}px;top:${p.sy.toFixed(1)}px">
+              ${u.callsign} ${skillTag}${stateStr ? ` <em>${stateStr}</em>` : ''}
+              <span class="mini-hp"><i style="width:${Math.max(0, u.health)}%"></i></span>
+            </button>`
+          );
+        }
+
+        if (isFriendly && !u.isPlayerControlled) {
+          for (let wi = 0; wi < u.waypoints.length; wi++) {
+            const wp = u.waypoints[wi];
+            const wpP = project(wp.x, 0.25, wp.z);
+            if (!wpP.visible) continue;
+            const icon = wp.kind === 'stack_door' ? '◇' : `${wi + 1}`;
+            fragments.push(
+              `<div class="wp-badge ${wp.kind === 'stack_door' ? 'wp-breach' : ''}" style="left:${wpP.sx.toFixed(1)}px;top:${wpP.sy.toFixed(1)}px">${icon}</div>`
+            );
+          }
+        }
+      }
+    }
+
+    // Floating damage numbers in BOTH modes
+    for (const dmg of snapshot.recentDamage) {
+      const age = snapshot.timeSeconds - dmg.timestamp;
+      const p = project(dmg.position.x, dmg.position.y + age * 0.9, dmg.position.z);
+      if (!p.visible) continue;
+      const alpha = Math.max(0, 1 - age / 0.85);
+      fragments.push(
+        `<div class="dmg-tag ${dmg.headshot ? 'dmg-hs' : ''} ${dmg.killed ? 'dmg-kill' : ''}" style="left:${p.sx.toFixed(1)}px;top:${p.sy.toFixed(1)}px;opacity:${alpha.toFixed(2)}">
+          ${dmg.headshot ? 'HS ' : ''}-${dmg.amount}
+        </div>`
+      );
+    }
+
+    this.worldLabelsEl.innerHTML = fragments.join('');
+
+    if (mode === 'topdown') {
+      this.worldLabelsEl.querySelectorAll('.callsign-tag').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const uid = (btn as HTMLElement).dataset.uid;
+          if (uid) this.callbacks.onSelectUnits('unit', uid);
+        });
+      });
+    }
+  }
+
+  private renderKillFeed(snapshot: MatchSnapshot): void {
+    const recentCallouts = getRecentRadioCallouts()
+      .filter((c) => snapshot.tick >= c.tick && snapshot.tick - c.tick <= 360)
+      .slice(-3);
+
+    const kfSig = `${snapshot.killFeed.map((k) => `${k.killerCallsign}:${k.victimCallsign}:${k.headshot}`).join('|')}##${recentCallouts.map((c) => c.id).join(',')}`;
+    if (kfSig === this.lastKillFeedSig) return;
+    this.lastKillFeedSig = kfSig;
+
+    if (snapshot.killFeed.length === 0 && recentCallouts.length === 0) {
+      this.killFeedEl.innerHTML = '';
+      return;
+    }
+
+    const killsHtml = snapshot.killFeed
+      .map(
+        (k) => `
+      <div class="kf-item">
+        <span class="${k.killerFaction === 'order' ? 'c-order' : 'c-outlaw'}">${this.escapeHtml(k.killerCallsign)}</span>
+        <span class="kf-icon">${k.headshot ? '[HS ✕]' : '[✕]'}</span>
+        <span class="${k.victimFaction === 'order' ? 'c-order' : k.victimFaction === 'outlaw' ? 'c-outlaw' : 'c-vip'}">${this.escapeHtml(k.victimCallsign)}</span>
+      </div>`
+      )
+      .join('');
+
+    const calloutsHtml = recentCallouts
+      .map(
+        (c) => `
+      <div class="kf-item kf-callout">
+        <span class="kf-radio-tag">RADIO</span>
+        <span class="${c.faction === 'order' ? 'c-order' : 'c-outlaw'}">${this.escapeHtml(c.callsign)}</span>
+        <span>"${this.escapeHtml(c.text)}"</span>
+      </div>`
+      )
+      .join('');
+
+    this.killFeedEl.innerHTML = killsHtml + calloutsHtml;
+  }
+
+  private renderChaseHud(snapshot: MatchSnapshot): void {
+    if (!snapshot.chase.active || snapshot.roundOver) {
+      this.chaseBannerEl.classList.add('hidden');
+      this.nfsSpeedoEl.classList.add('hidden');
+      return;
+    }
+    this.chaseBannerEl.classList.remove('hidden');
+    this.nfsSpeedoEl.classList.remove('hidden');
+    const van = snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van');
+    const speedKmh = van ? Math.round(Math.abs(van.speed) * 3.6) : 0;
+    const vanHpPct = van ? Math.max(0, Math.round((van.health / van.maxHealth) * 100)) : 0;
+    const activeInterceptors = snapshot.chase.vehicles.filter(
+      (v) => v.kind === 'interceptor' && v.alive
+    ).length;
+    const heatStars = '★'.repeat(snapshot.chase.heatLevel) + '☆'.repeat(Math.max(0, 5 - snapshot.chase.heatLevel));
+    const actName = snapshot.chase.actName ?? snapshot.chase.sequenceBeat.replace('_', ' ');
+    const comboScore = Math.round(snapshot.chase.comboScore ?? 0);
+    const comboMult = snapshot.chase.comboMult ?? 1;
+    const comboLabel = snapshot.chase.comboLabel ?? 'COMBO';
+    const comboCash = Math.round(snapshot.chase.comboCashBonus ?? 0);
+    const showChopperAlert = Boolean(snapshot.chase.chopperWarning || snapshot.chase.chopper?.active);
+    const showRoadblockAlert = Boolean(snapshot.chase.roadblockWarning);
+    const airtime = van?.airtime ?? 0;
+
+    this.chaseBannerEl.innerHTML = `
+      ${snapshot.chase.eventToast ? `<div class="nfs-toast">${snapshot.chase.eventToast}</div>` : ''}
+      <div class="chase-row">
+        <span class="badge badge-alarm">HEAT ${snapshot.chase.heatLevel} ${heatStars}</span>
+        <span class="chase-pill ${snapshot.chase.seat === 'driver' ? 'seat-drv' : 'seat-gun'}">
+          [V] ${snapshot.chase.seat.toUpperCase()} ${snapshot.chase.seat === 'gunner' ? '(AI WHEELMAN)' : ''}
+        </span>
+        <span class="chase-stat">ARMOR ${vanHpPct}%</span>
+        <span class="chase-stat">PURSUERS: ${activeInterceptors}</span>
+        <span class="chase-stat">TD: ${snapshot.chase.takedowns} • NM: ${snapshot.chase.nearMisses}</span>
+        <span class="chase-stat accent">EXIT: ${Math.round(snapshot.chase.distanceToEscape)}m</span>
+      </div>
+      ${
+        showRoadblockAlert || showChopperAlert || airtime > 0.12
+          ? `<div class="chase-alerts-row">
+              ${showRoadblockAlert ? `<span class="chase-alert-pill">⚠ ROADBLOCK &amp; SPIKES AHEAD!</span>` : ''}
+              ${showChopperAlert ? `<span class="chase-alert-pill chopper">🚁 POLICE CHOPPER SPOTLIGHT</span>` : ''}
+              ${airtime > 0.12 ? `<span class="chase-alert-pill chopper">🚀 BIG AIR ${airtime.toFixed(1)}s</span>` : ''}
+            </div>`
+          : ''
+      }
+      ${
+        comboScore > 0
+          ? `<div class="chase-combo-strip">
+              <span>${this.escapeHtml(comboLabel)}</span>
+              <strong>${comboScore} PTS</strong>
+              <span class="chase-combo-mult">x${comboMult}</span>
+              ${comboCash > 0 ? `<span style="color:#4ade80;">+$${comboCash}</span>` : ''}
+            </div>`
+          : ''
+      }
+      <div class="busted-wrap" style="color:#4ade80;">
+        <span>ACT: ${this.escapeHtml(actName)} — HIGHWAY ESCAPE (${Math.round(snapshot.chase.progressPercent)}%)</span>
+        <div class="busted-bar"><div class="busted-fill" style="width:${snapshot.chase.progressPercent.toFixed(1)}%;background:#22c55e;"></div></div>
+      </div>
+      ${
+        snapshot.chase.empLockProgress > 2
+          ? `<div class="busted-wrap" style="color:#38bdf8;">
+              <span>EMP LOCK-ON WARNING (${Math.round(snapshot.chase.empLockProgress)}%) — HIT [SHIFT] NOS!</span>
+              <div class="busted-bar"><div class="busted-fill" style="width:${snapshot.chase.empLockProgress.toFixed(1)}%;background:#38bdf8;"></div></div>
+            </div>`
+          : ''
+      }
+      ${
+        snapshot.chase.bustedProgress > 1
+          ? `<div class="busted-wrap">
+              <span>BUSTED WARNING (${Math.round(snapshot.chase.bustedProgress)}%)</span>
+              <div class="busted-bar"><div class="busted-fill" style="width:${snapshot.chase.bustedProgress.toFixed(1)}%"></div></div>
+            </div>`
+          : ''
+      }
+    `;
+
+    // NFS-style Speedometer / Gear / RPM / NOS Boost Card
+    if (van) {
+      this.nfsSpeedoEl.innerHTML = `
+        <div class="nfs-spd-top">
+          <div class="nfs-kmh">${speedKmh}<span>KM/H</span></div>
+          <div class="nfs-gear">G${van.gear}</div>
+        </div>
+        <div class="nfs-bar-label">RPM ${van.drifting ? '<strong style="color:#facc15;">• DRIFTING!</strong>' : ''}</div>
+        <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(van.rpm * 100)}%;background:${van.rpm > 0.85 ? '#ef4444' : '#facc15'};"></div></div>
+        <div class="nfs-bar-label" style="margin-top:6px;color:#38bdf8;">[SHIFT] NOS ${Math.round(van.nitro)}% ${van.boosting ? '⚡ BOOST!' : ''}</div>
+        <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(van.nitro)}%;background:#38bdf8;"></div></div>
+      `;
+    }
+  }
+
+  private renderBuyMenu(snapshot: MatchSnapshot): void {
+    const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
+    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.ownedWeapons.join(',')}`;
+    if (sig === this.lastBuyMenuSig) return;
+    this.lastBuyMenuSig = sig;
+
+    this.buyMenuEl.innerHTML = `
+      <div class="tourney-panel" style="width:740px;">
+        <div class="tourney-header">
+          <div>
+            <div class="tourney-kicker">COUNTER-STRIKE STYLE ARMORY &amp; TACTICAL ECONOMY</div>
+            <h2>BUY MENU — CASH: <span style="color:#4ade80;">$${snapshot.playerCash}</span></h2>
+          </div>
+          <button class="re-btn" data-buy-close>CLOSE [U]</button>
+        </div>
+
+        <div class="buy-grid">
+          ${WEAPON_LIST.map((w) => {
+            const owned = snapshot.ownedWeapons.includes(w.id);
+            const equipped = cmd?.weaponId === w.id;
+            const canAfford = owned || snapshot.playerCash >= w.price;
+            return `
+            <button class="buy-card ${equipped ? 'equipped' : ''} ${!canAfford ? 'locked' : ''}" data-buy-weapon="${w.id}">
+              <div class="bc-top">
+                <span class="bc-cat">${w.category}</span>
+                <span class="bc-price">${equipped ? 'EQUIPPED' : owned ? 'OWNED' : `$${w.price}`}</span>
+              </div>
+              <div class="bc-name">${w.name}</div>
+              <div class="bc-desc">${w.description}</div>
+              <div class="bc-stats">DMG: ${w.bodyDamage}/${w.headDamage} • MAG: ${w.magSize}${w.pellets > 1 ? ` (${w.pellets}x)` : ''}</div>
+            </button>`;
+          }).join('')}
+        </div>
+
+        <div class="buy-gear-row">
+          <button class="re-btn primary" data-buy-gear="armor">BUY KEVLAR ARMOR (+50 AP) — $650 (Cur: ${cmd ? Math.ceil(cmd.armor) : 0})</button>
+          <button class="re-btn emerald" data-buy-gear="flashbang">BUY FLASHBANG x2 — $300 (Cur: ${cmd?.flashbangs ?? 0}/4)</button>
+          <button class="re-btn" data-buy-gear="smoke">BUY SMOKE x2 — $250 (Cur: ${snapshot.playerSmokes}/4)</button>
+        </div>
+        <div class="t-log" style="margin-top:10px;">
+          EARN CASH: Kill +$300 (+$150 HS) • Vault Bag +$500 • Takedown +$400 • Near Miss +$100 • Secure Normie +$250 • Camera/Laser +$150 • Round Win +$1,500 • Fine for shooting Normies -$500
+        </div>
+      </div>
+    `;
+
+    this.buyMenuEl.querySelector('[data-buy-close]')?.addEventListener('click', () => {
+      this.callbacks.onToggleBuyMenu();
+    });
+    this.buyMenuEl.querySelectorAll('[data-buy-weapon]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const wid = (el as HTMLElement).dataset.buyWeapon as WeaponId;
+        this.callbacks.onBuyWeapon(wid);
+        this.lastBuyMenuSig = '';
+      })
+    );
+    this.buyMenuEl.querySelectorAll('[data-buy-gear]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const g = (el as HTMLElement).dataset.buyGear as 'armor' | 'flashbang' | 'smoke';
+        this.callbacks.onBuyGear(g);
+        this.lastBuyMenuSig = '';
+      })
+    );
+  }
+
+  private renderRoundEnd(snapshot: MatchSnapshot): void {
+    if (!snapshot.roundOver) {
+      this.roundEndEl.classList.add('hidden');
+      this.lastRoundOverSig = '';
+      return;
+    }
+
+    const sig = `${snapshot.winnerFaction}|${snapshot.winReason}|${snapshot.getawayEvent?.triggered}|${snapshot.roundSummary?.mvpName}|${snapshot.roundSummary?.cashEarned}`;
+    if (sig === this.lastRoundOverSig) return;
+    this.lastRoundOverSig = sig;
+    this.roundEndEl.classList.remove('hidden');
+
+    const winCls = snapshot.winnerFaction === 'order' ? 'c-order' : 'c-outlaw';
+    const winLabel =
+      snapshot.winnerFaction === 'order'
+        ? 'ENFORCERS'
+        : snapshot.winnerFaction === 'outlaw'
+          ? 'RATS'
+          : 'DRAW';
+    const gw = snapshot.getawayEvent;
+    const rs = snapshot.roundSummary;
+
+    this.roundEndEl.innerHTML = `
+      <div class="round-end-card">
+        <div class="re-kicker">ROUND COMPLETE — MATCH SUMMARY</div>
+        <h2 class="${winCls}">${winLabel} VICTORY</h2>
+        <p class="re-reason">${this.escapeHtml(rs?.reason ?? snapshot.winReason)}</p>
+        ${
+          rs
+            ? `<div class="re-summary-grid">
+                <div class="re-stat-box">
+                  <div class="re-stat-label">ROUND MVP</div>
+                  <div class="re-stat-val">
+                    ${this.escapeHtml(rs.mvpName)} <span style="font-size:11px;color:#94a3b8;">(${rs.mvpKills}K)</span>
+                    ${rs.clutch ? '<span class="re-clutch-pill">CLUTCH!</span>' : ''}
+                  </div>
+                </div>
+                <div class="re-stat-box">
+                  <div class="re-stat-label">TOP DAMAGE</div>
+                  <div class="re-stat-val">${rs.topDamage} <span style="font-size:11px;color:#94a3b8;">(${this.escapeHtml(rs.topDamageName)})</span></div>
+                </div>
+                <div class="re-stat-box">
+                  <div class="re-stat-label">HEADSHOT ACCURACY</div>
+                  <div class="re-stat-val" style="color:#facc15;">${rs.headshotPct}%</div>
+                </div>
+                <div class="re-stat-box">
+                  <div class="re-stat-label">CASH EARNED</div>
+                  <div class="re-stat-val" style="color:#4ade80;">+$${rs.cashEarned}</div>
+                </div>
+              </div>`
+            : ''
+        }
+        ${
+          gw?.triggered
+            ? `<div class="re-getaway-box">
+                <strong>OnGetawayTriggered() PAYLOAD:</strong><br/>
+                Carrier: ${gw.carrierCallsign} | Survivors: ${gw.survivors.join(', ')} | Heat: ${gw.heatLevel} | Time: ${gw.roundElapsedSeconds}s
+              </div>`
+            : ''
+        }
+        <div class="re-actions">
+          ${
+            snapshot.winnerFaction === snapshot.playerFaction
+              ? `<button class="re-btn emerald" data-re="double-nothing">DOUBLE OR NOTHING → NEXT LOCATION (x${snapshot.doubleOrNothingStreak + 2} STAKES)</button>`
+              : ''
+          }
+          <button class="re-btn primary" data-re="next-queue">NEXT ROUND / QUEUE</button>
+          ${
+            gw?.nextScenarioId
+              ? `<button class="re-btn emerald" data-re="hot-pursuit">CHAIN → M2 HOT PURSUIT</button>`
+              : ''
+          }
+          <button class="re-btn" data-re="reset">INSTANT REPLAY [F5]</button>
+          <button class="re-btn" data-re="menu">MAIN MENU [ESC]</button>
+        </div>
+      </div>
+    `;
+
+    this.roundEndEl.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = (btn as HTMLButtonElement).dataset.re;
+        if (act === 'reset') {
+          this.callbacks.onResetRound();
+        } else if (act === 'double-nothing') {
+          this.callbacks.onDoubleOrNothing();
+        } else if (act === 'hot-pursuit') {
+          this.callbacks.onLaunchScenario('hot_pursuit');
+        } else if (act === 'menu') {
+          this.callbacks.onOpenMenu();
+        } else if (act === 'next-queue') {
+          this.callbacks.onCompleteRound();
+          this.callbacks.onToggleTournament();
+        }
+      });
+    });
+  }
+
+  private renderTournamentOverlay(snapshot: MatchSnapshot): void {
+    const t = snapshot.tournament;
+    const sc = getScenario(t.activeScenarioId);
+    const sig = JSON.stringify({
+      phase: t.phase,
+      round: t.roundNumber,
+      cycle: t.cycleNumber,
+      sc: t.activeScenarioId,
+      spf: t.squadsPerFaction,
+      q: t.waitingQueue,
+      played: t.playedThisCycle,
+      last: t.lastRoundPlayers,
+      cd: Math.ceil(t.voteCountdown),
+      hv: t.humanVote,
+      votes: t.voteOptions.map((o) => o.votes),
+      log: t.rotationLog[0],
+    });
+    if (sig === this.lastTournamentSig) return;
+    this.lastTournamentSig = sig;
+
+    const findPlayer = (id: string) => t.connectedPlayers.find((p) => p.id === id);
+
+    this.tournamentEl.innerHTML = `
+      <div class="tourney-panel">
+        <div class="tourney-header">
+          <div>
+            <div class="tourney-kicker">SERVER-READY LOBBY ROTATION & TOURNAMENT QUEUE</div>
+            <h2>CYCLE ${t.cycleNumber} • ROUND ${t.roundNumber} — <span class="accent">${t.phase.replace(/_/g, ' ')}</span></h2>
+          </div>
+          <button class="re-btn" data-tact="close">CLOSE [T]</button>
+        </div>
+
+        <div class="tourney-grid">
+          <div class="t-card">
+            <div class="t-card-title">ACTIVE MATCH ROSTER (${t.squadsPerFaction}v${t.squadsPerFaction} DYNAMIC SCALE)</div>
+            <div class="scale-controls">
+              <span>Squads / Faction (${sc.minSquadsPerFaction}..${sc.maxSquadsPerFaction}):</span>
+              ${[1, 2, 3, 4, 5, 6]
+                .map(
+                  (n) => `
+                <button class="mini-btn ${t.squadsPerFaction === n ? 'active' : ''}" data-scale="${n}" ${
+                  n < sc.minSquadsPerFaction || n > sc.maxSquadsPerFaction ? 'disabled' : ''
+                }>${n}v${n}</button>`
+                )
+                .join('')}
+            </div>
+            <div class="roster-list">
+              ${t.activeRoster
+                .map(
+                  (s) => `
+                <div class="roster-slot ${s.faction === 'order' ? 'slot-order' : 'slot-outlaw'}">
+                  <span class="slot-sq">${s.squadName} (${s.faction === 'order' ? 'ENFORCERS' : 'RATS'})</span>
+                  <span class="slot-player ${s.isAI ? 'slot-ai' : ''}">${s.playerName}</span>
+                </div>`
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <div class="t-card">
+            <div class="t-card-title">
+              FIFO WAITING QUEUE (${t.playedThisCycle.length}/${t.connectedPlayers.length} PLAYED CYCLE)
+            </div>
+            <div class="queue-list">
+              ${t.waitingQueue
+                .map((pid, idx) => {
+                  const p = findPlayer(pid);
+                  if (!p) return '';
+                  const playedLast = t.lastRoundPlayers.includes(pid);
+                  const playedCycle = t.playedThisCycle.includes(pid);
+                  return `
+                  <div class="queue-item">
+                    <span class="q-pos">#${idx + 1}</span>
+                    <span class="q-name ${p.isHuman ? 'accent' : ''}">${p.name}</span>
+                    <span class="q-tags">
+                      ${playedLast ? '<em class="q-lock">LAST ROUND (NO B2B)</em>' : '<em class="q-elig">ELIGIBLE</em>'}
+                      ${playedCycle ? '<em class="q-done">PLAYED</em>' : ''}
+                    </span>
+                  </div>`;
+                })
+                .join('')}
+            </div>
+            <div class="queue-actions">
+              <button class="mini-btn" data-tact="add-p">+ ADD PLAYER</button>
+              <button class="mini-btn" data-tact="rem-p">- REMOVE PLAYER</button>
+              <button class="mini-btn active" data-tact="sim-round">SIMULATE ROUND END → ROTATE</button>
+              <button class="mini-btn" data-tact="force-vote">START MODE VOTE (15s)</button>
+            </div>
+          </div>
+        </div>
+
+        ${
+          t.phase === 'TOURNAMENT_VOTE'
+            ? `
+        <div class="vote-section">
+          <div class="vote-header">
+            <span>TOURNAMENT MODE VOTE — EVERYONE PLAYED CYCLE ${t.cycleNumber}!</span>
+            <span class="vote-timer">${Math.ceil(t.voteCountdown)}s</span>
+          </div>
+          <div class="vote-cards">
+            ${t.voteOptions
+              .map(
+                (opt) => `
+              <button class="vote-card ${t.humanVote === opt.scenarioId ? 'voted' : ''}" data-vote="${opt.scenarioId}">
+                <div class="vc-name">${opt.name}</div>
+                <div class="vc-sub">${opt.subtitle}</div>
+                <div class="vc-meta">Scale: ${opt.squadsPerFaction}v${opt.squadsPerFaction} &nbsp;•&nbsp; Votes: <strong>${opt.votes}</strong></div>
+              </button>`
+              )
+              .join('')}
+          </div>
+          <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+            <button class="re-btn primary" data-tact="finalize-vote">LOCK VOTE & LAUNCH WINNER NOW</button>
+          </div>
+        </div>`
+            : `
+        <div class="scenario-quick-row">
+          <span class="tele-key">QUICK LAUNCH SCENARIO:</span>
+          <button class="mini-btn ${t.activeScenarioId === 'heist_extract' ? 'active' : ''}" data-launch="heist_extract">HEIST EXTRACT</button>
+          <button class="mini-btn ${t.activeScenarioId === 'hostage_rescue' ? 'active' : ''}" data-launch="hostage_rescue">HOSTAGE RESCUE</button>
+          <button class="mini-btn ${t.activeScenarioId === 'vip_escort' ? 'active' : ''}" data-launch="vip_escort">VIP ESCORT</button>
+          <button class="mini-btn ${t.activeScenarioId === 'tactical_raid' ? 'active' : ''}" data-launch="tactical_raid">TACTICAL RAID</button>
+          <button class="mini-btn ${t.activeScenarioId === 'hot_pursuit' ? 'active' : ''}" data-launch="hot_pursuit">HOT PURSUIT</button>
+          <button class="re-btn primary" style="margin-left:auto;" data-tact="apply-play">APPLY ROSTER & PLAY ROUND</button>
+        </div>`
+        }
+
+        <div class="t-log">
+          ${t.rotationLog.map((line) => `<div>› ${line}</div>`).join('')}
+        </div>
+      </div>
+    `;
+
+    this.tournamentEl.querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const el = btn as HTMLButtonElement;
+        if (el.dataset.tact === 'close') {
+          this.callbacks.onToggleTournament();
+        } else if (el.dataset.tact === 'add-p') {
+          this.sim.tournament.addSimulatedPlayer();
+        } else if (el.dataset.tact === 'rem-p') {
+          this.sim.tournament.removeLastSimulatedPlayer();
+        } else if (el.dataset.tact === 'sim-round') {
+          this.callbacks.onCompleteRound();
+        } else if (el.dataset.tact === 'force-vote') {
+          this.sim.tournament.startTournamentVote();
+        } else if (el.dataset.tact === 'finalize-vote') {
+          const winner = this.sim.tournament.finalizeVote();
+          this.callbacks.onLaunchScenario(winner);
+          this.callbacks.onToggleTournament();
+        } else if (el.dataset.tact === 'apply-play') {
+          this.sim.tournament.startActiveMatch();
+          this.callbacks.onResetRound();
+          this.callbacks.onToggleTournament();
+        } else if (el.dataset.scale) {
+          this.sim.tournament.setSquadsPerFaction(Number(el.dataset.scale));
+        } else if (el.dataset.vote) {
+          this.callbacks.onTournamentVote(el.dataset.vote as ScenarioId);
+        } else if (el.dataset.launch) {
+          this.callbacks.onLaunchScenario(el.dataset.launch as ScenarioId);
+          this.callbacks.onToggleTournament();
+        }
+        this.lastTournamentSig = '';
+      });
+    });
+  }
+
+  /**
+   * Old-School Server Browser & Host Panel (classic CS 1.6 / Rainbow Six / BF1942 style).
+   * Lists every active authoritative room on the host with live player/spectator counts,
+   * scenario mode, modular map seed, ping, sorting/filtering, 1-click Join, and Host New Server.
+   */
+  private renderServerBrowser(net: NetClientState): void {
+    // Never clobber DOM while user is typing in Server Browser search or host address inputs
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (
+      activeEl &&
+      (activeEl.id === 'sb-search' || activeEl.id === 'sb-host-addr')
+    ) {
+      return;
+    }
+
+    const sig = JSON.stringify({
+      tab: this.browserTab,
+      f: this.browserFilterMode,
+      sort: this.browserSort,
+      sel: this.browserSelectedRoomId,
+      st: net.status,
+      rid: net.roomId,
+      err: net.lastError,
+      fetch: net.fetchingServers,
+      host: net.hostAddress,
+      rtt: net.rttMs,
+      inv: this.inviteCopiedText,
+      rooms: net.availableServers.map((r) => [
+        r.id,
+        r.name,
+        r.scenarioId,
+        r.mapSeed,
+        r.totalConnected,
+        r.activePlayers,
+        r.spectators,
+        r.chaseActive,
+      ]),
+    });
+    if (sig === this.lastBrowserSig) return;
+    this.lastBrowserSig = sig;
+
+    const totalPlayers = net.availableServers.reduce((sum, r) => sum + r.totalConnected, 0);
+    let filtered: ServerListing[] = net.availableServers.filter((r) => {
+      if (this.browserFilterMode !== 'all' && r.scenarioId !== this.browserFilterMode) return false;
+      if (this.browserSearch.trim()) {
+        const q = this.browserSearch.trim().toLowerCase();
+        if (
+          !r.name.toLowerCase().includes(q) &&
+          !r.mapName.toLowerCase().includes(q) &&
+          !r.scenarioName.toLowerCase().includes(q) &&
+          !r.hostName.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    filtered = [...filtered].sort((a, b) => {
+      if (this.browserSort === 'name') return a.name.localeCompare(b.name);
+      if (this.browserSort === 'mode') return a.scenarioName.localeCompare(b.scenarioName);
+      return b.totalConnected - a.totalConnected || Number(b.isOfficial) - Number(a.isOfficial);
+    });
+
+    if (!this.browserSelectedRoomId && filtered.length > 0) {
+      this.browserSelectedRoomId = filtered[0].id;
+    }
+
+    const pingMs = net.rttMs || 2;
+    const pingCls = pingMs < 45 ? 'ping-good' : pingMs < 110 ? 'ping-mid' : 'ping-bad';
+
+    this.serverBrowserEl.innerHTML = `
+      <div class="sb-window">
+        <div class="sb-titlebar">
+          <div class="sb-title">
+            <span class="sb-dot"></span>
+            TARGET ACQUISITION // SERVER BROWSER &amp; DEDICATED HOST
+          </div>
+          <button class="sb-close" data-sb="close">✕ CLOSE [B]</button>
+        </div>
+
+        <div class="sb-tabs">
+          <button class="sb-tab ${this.browserTab === 'servers' ? 'active' : ''}" data-sb-tab="servers">
+            INTERNET / ACTIVE SERVERS (${net.availableServers.length})
+          </button>
+          <button class="sb-tab ${this.browserTab === 'host' ? 'active' : ''}" data-sb-tab="host">
+            + HOST NEW SERVER
+          </button>
+          <div class="sb-host-bar">
+            <label>MASTER HOST:</label>
+            <input class="sb-input sb-host-input" id="sb-host-addr" value="${net.hostAddress}" />
+            <button class="mini-btn" data-sb="refresh">${net.fetchingServers ? 'SCANNING...' : 'REFRESH'}</button>
+          </div>
+        </div>
+
+        ${
+          net.lastError
+            ? `<div class="sb-error">${net.lastError}</div>`
+            : ''
+        }
+
+        ${
+          this.browserTab === 'servers'
+            ? `
+          <div class="sb-filters">
+            <input class="sb-input" id="sb-search" placeholder="Filter by server name, host, or map seed..." value="${this.browserSearch}" />
+            <select class="sb-select" id="sb-mode-filter">
+              <option value="all" ${this.browserFilterMode === 'all' ? 'selected' : ''}>ALL MODES</option>
+              <option value="heist_extract" ${this.browserFilterMode === 'heist_extract' ? 'selected' : ''}>HEIST &amp; EXTRACT</option>
+              <option value="hostage_rescue" ${this.browserFilterMode === 'hostage_rescue' ? 'selected' : ''}>HOSTAGE RESCUE</option>
+              <option value="hot_pursuit" ${this.browserFilterMode === 'hot_pursuit' ? 'selected' : ''}>HOT PURSUIT</option>
+              <option value="tactical_raid" ${this.browserFilterMode === 'tactical_raid' ? 'selected' : ''}>TACTICAL RAID</option>
+              <option value="vip_escort" ${this.browserFilterMode === 'vip_escort' ? 'selected' : ''}>VIP ESCORT</option>
+            </select>
+            <span class="sb-summary" id="sb-count-summary">${filtered.length} Active Servers &nbsp;•&nbsp; ${totalPlayers} Online</span>
+          </div>
+
+          <div class="sb-table-wrap">
+            <table class="sb-table">
+              <thead>
+                <tr>
+                  <th style="width:34px;">TAG</th>
+                  <th class="sortable" data-sort="name">SERVER NAME ${this.browserSort === 'name' ? '▾' : ''}</th>
+                  <th class="sortable" data-sort="mode">MODE ${this.browserSort === 'mode' ? '▾' : ''}</th>
+                  <th>MAP / SEED</th>
+                  <th>SCALE</th>
+                  <th class="sortable" data-sort="players">PLAYERS ${this.browserSort === 'players' ? '▾' : ''}</th>
+                  <th>STATUS</th>
+                  <th>PING</th>
+                  <th style="width:82px;">ACTION</th>
+                </tr>
+              </thead>
+              <tbody id="sb-server-tbody">
+                ${
+                  filtered.length === 0
+                    ? `<tr><td colspan="9" class="sb-empty">No active servers found. Click REFRESH or open the "+ HOST NEW SERVER" tab!</td></tr>`
+                    : filtered
+                        .map((r) => {
+                          const isCurrent = net.status === 'connected' && net.roomId === r.id;
+                          const isSel = this.browserSelectedRoomId === r.id;
+                          return `
+                          <tr class="sb-row ${isSel ? 'selected' : ''} ${isCurrent ? 'current' : ''}" data-room-row="${r.id}">
+                            <td>${r.isOfficial ? '<span class="sb-tag-off">OFF</span>' : '<span class="sb-tag-usr">USR</span>'}</td>
+                            <td class="sb-srv-name">${r.name} <span class="sb-host-sub">by ${r.hostName}</span></td>
+                            <td>${r.scenarioName}</td>
+                            <td>#${r.mapSeed} <span class="sb-host-sub">${r.mapName.split('//')[1]?.trim() ?? ''}</span></td>
+                            <td>${r.squadsPerFaction}v${r.squadsPerFaction}</td>
+                            <td><strong>${r.activePlayers}/${r.maxActivePlayers}</strong>${r.spectators > 0 ? ` <span class="sb-spec">+${r.spectators}S</span>` : ''}</td>
+                            <td>${r.chaseActive ? '<span class="sb-chase">CHASE</span>' : '<span class="sb-live">LIVE</span>'}</td>
+                            <td class="${pingCls}">${pingMs}ms</td>
+                            <td>
+                              ${
+                                isCurrent
+                                  ? `<button class="mini-btn" data-sb="disconnect">LEAVE</button>`
+                                  : `<button class="mini-btn active" data-join-room="${r.id}">JOIN</button>`
+                              }
+                            </td>
+                          </tr>`;
+                        })
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+          `
+            : `
+          <div class="sb-host-form">
+            <div class="sb-form-grid">
+              <div class="sb-field">
+                <label>SERVER NAME</label>
+                <input class="sb-input" id="host-srv-name" value="TAC-OPS // CQB SERVER" maxlength="36" />
+              </div>
+              <div class="sb-field">
+                <label>HOST CALLSIGN</label>
+                <input class="sb-input" id="host-player-name" value="ALPHA_HOST" maxlength="20" />
+              </div>
+              <div class="sb-field">
+                <label>SCENARIO / MODE</label>
+                <select class="sb-select" id="host-scenario">
+                  <option value="heist_extract">HEIST &amp; EXTRACT (CQB → Hot Pursuit Chain)</option>
+                  <option value="hostage_rescue">HOSTAGE RESCUE (Escort 3 Hostages)</option>
+                  <option value="hot_pursuit">HOT PURSUIT (Vehicle Chase • up to 6v6)</option>
+                  <option value="tactical_raid">TACTICAL RAID (CQB Elimination)</option>
+                  <option value="vip_escort">VIP ESCORT (Protect HVT)</option>
+                </select>
+              </div>
+              <div class="sb-field">
+                <label>DYNAMIC SQUAD SCALE (squadsPerFaction)</label>
+                <select class="sb-select" id="host-scale">
+                  <option value="1">1v1 Squads (Compact)</option>
+                  <option value="2">2v2 Squads (Standard)</option>
+                  <option value="3">3v3 Squads (Full Compound)</option>
+                  <option value="4">4v4 Squads (Pursuit Convoy)</option>
+                  <option value="6">6v6 Squads (Max Scale)</option>
+                </select>
+              </div>
+              <div class="sb-field">
+                <label>MODULAR MAP SEED (25 LOCATIONS)</label>
+                <select class="sb-select" id="host-seed">
+                  ${MAP_CATALOG.map(
+                    (m) => `<option value="${m.seed}">${m.code} #${m.seed} — ${m.name} (${m.subtitle})</option>`
+                  ).join('')}
+                  <option value="random">RANDOMIZE LOCATION &amp; SEED</option>
+                </select>
+              </div>
+            </div>
+            <div class="sb-host-actions">
+              <button class="re-btn emerald" data-sb="launch-host">LAUNCH &amp; PUBLISH TO SERVER LIST</button>
+            </div>
+          </div>
+          `
+        }
+
+        <div class="sb-footer">
+          <div class="sb-foot-status">
+            STATUS:
+            <strong>${
+              net.status === 'connected'
+                ? `CONNECTED TO "${net.roomName}" (${net.playerCount}P • ${net.isSpectator ? 'TOP-DOWN SPECTATOR' : 'ACTIVE COMMANDER'})`
+                : 'SOLO OFFLINE (LOCAL 60Hz)'
+            }</strong>
+          </div>
+          <div class="sb-foot-actions">
+            <button class="re-btn" data-sb="install-app">INSTALL DESKTOP APP</button>
+            <button class="re-btn" data-sb="copy-invite">
+              ${this.inviteCopiedText || 'COPY INVITE LINK'}
+            </button>
+            ${
+              net.status === 'connected'
+                ? `<button class="re-btn" data-sb="disconnect">DISCONNECT TO SOLO</button>`
+                : this.browserSelectedRoomId && this.browserTab === 'servers'
+                  ? `<button class="re-btn primary" data-join-room="${this.browserSelectedRoomId}">CONNECT TO SELECTED</button>`
+                  : ''
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind interactive controls
+    this.serverBrowserEl.querySelectorAll('[data-sb="close"]').forEach((el) =>
+      el.addEventListener('click', () => this.callbacks.onToggleServerBrowser())
+    );
+    this.serverBrowserEl.querySelectorAll('[data-sb-tab]').forEach((el) =>
+      el.addEventListener('click', () => {
+        this.browserTab = (el as HTMLElement).dataset.sbTab as 'servers' | 'host';
+        this.lastBrowserSig = '';
+      })
+    );
+    this.serverBrowserEl.querySelectorAll('[data-sb="refresh"]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const addrInput = this.serverBrowserEl.querySelector('#sb-host-addr') as HTMLInputElement | null;
+        if (addrInput) this.callbacks.onSetHostAddress(addrInput.value);
+        this.callbacks.onRefreshServers();
+      })
+    );
+    this.serverBrowserEl.querySelectorAll('[data-sb="disconnect"]').forEach((el) =>
+      el.addEventListener('click', () => this.callbacks.onDisconnectServer())
+    );
+    this.serverBrowserEl.querySelector('[data-sb="install-app"]')?.addEventListener('click', () => {
+      this.callbacks.onToggleInstall();
+    });
+    this.serverBrowserEl.querySelector('[data-sb="copy-invite"]')?.addEventListener('click', () => {
+      const targetRoom = net.roomId ?? this.browserSelectedRoomId;
+      const link = this.callbacks.onGetInviteLink(targetRoom);
+      if (link && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(link).catch(() => {});
+      }
+      this.inviteCopiedText = targetRoom ? '✓ INVITE COPIED!' : '✓ URL COPIED!';
+      this.lastBrowserSig = '';
+      window.setTimeout(() => {
+        this.inviteCopiedText = '';
+        this.lastBrowserSig = '';
+      }, 2200);
+    });
+
+    const searchEl = this.serverBrowserEl.querySelector('#sb-search') as HTMLInputElement | null;
+    searchEl?.addEventListener('input', () => {
+      this.browserSearch = searchEl.value;
+      const tbody = this.serverBrowserEl.querySelector('#sb-server-tbody');
+      const summary = this.serverBrowserEl.querySelector('#sb-count-summary');
+      const q = this.browserSearch.trim().toLowerCase();
+      const nextFiltered = net.availableServers
+        .filter((r) => {
+          if (this.browserFilterMode !== 'all' && r.scenarioId !== this.browserFilterMode) return false;
+          if (!q) return true;
+          return (
+            r.name.toLowerCase().includes(q) ||
+            r.mapName.toLowerCase().includes(q) ||
+            r.scenarioName.toLowerCase().includes(q) ||
+            r.hostName.toLowerCase().includes(q)
+          );
+        })
+        .sort((a, b) => {
+          if (this.browserSort === 'name') return a.name.localeCompare(b.name);
+          if (this.browserSort === 'mode') return a.scenarioName.localeCompare(b.scenarioName);
+          return b.totalConnected - a.totalConnected || Number(b.isOfficial) - Number(a.isOfficial);
+        });
+      if (summary) {
+        summary.innerHTML = `${nextFiltered.length} Active Servers &nbsp;•&nbsp; ${totalPlayers} Online`;
+      }
+      if (tbody) {
+        tbody.innerHTML =
+          nextFiltered.length === 0
+            ? `<tr><td colspan="9" class="sb-empty">No active servers match "${this.escapeHtml(this.browserSearch)}".</td></tr>`
+            : nextFiltered
+                .map((r) => {
+                  const isCurrent = net.status === 'connected' && net.roomId === r.id;
+                  const isSel = this.browserSelectedRoomId === r.id;
+                  return `
+                  <tr class="sb-row ${isSel ? 'selected' : ''} ${isCurrent ? 'current' : ''}" data-room-row="${r.id}">
+                    <td>${r.isOfficial ? '<span class="sb-tag-off">OFF</span>' : '<span class="sb-tag-usr">USR</span>'}</td>
+                    <td class="sb-srv-name">${r.name} <span class="sb-host-sub">by ${r.hostName}</span></td>
+                    <td>${r.scenarioName}</td>
+                    <td>#${r.mapSeed} <span class="sb-host-sub">${r.mapName.split('//')[1]?.trim() ?? ''}</span></td>
+                    <td>${r.squadsPerFaction}v${r.squadsPerFaction}</td>
+                    <td><strong>${r.activePlayers}/${r.maxActivePlayers}</strong>${r.spectators > 0 ? ` <span class="sb-spec">+${r.spectators}S</span>` : ''}</td>
+                    <td>${r.chaseActive ? '<span class="sb-chase">CHASE</span>' : '<span class="sb-live">LIVE</span>'}</td>
+                    <td class="${pingCls}">${pingMs}ms</td>
+                    <td>
+                      ${
+                        isCurrent
+                          ? `<button class="mini-btn" data-sb="disconnect">LEAVE</button>`
+                          : `<button class="mini-btn active" data-join-room="${r.id}">JOIN</button>`
+                      }
+                    </td>
+                  </tr>`;
+                })
+                .join('');
+        tbody.querySelectorAll('[data-join-room]').forEach((btn) =>
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const rid = (btn as HTMLElement).dataset.joinRoom;
+            if (rid) {
+              this.callbacks.onJoinServer(rid, 'YOU');
+              this.callbacks.onToggleServerBrowser();
+            }
+          })
+        );
+      }
+    });
+
+    const modeEl = this.serverBrowserEl.querySelector('#sb-mode-filter') as HTMLSelectElement | null;
+    modeEl?.addEventListener('change', () => {
+      this.browserFilterMode = modeEl.value as 'all' | ScenarioId;
+      this.lastBrowserSig = '';
+    });
+
+    this.serverBrowserEl.querySelectorAll('[data-sort]').forEach((th) =>
+      th.addEventListener('click', () => {
+        this.browserSort = (th as HTMLElement).dataset.sort as 'players' | 'name' | 'mode';
+        this.lastBrowserSig = '';
+      })
+    );
+
+    this.serverBrowserEl.querySelectorAll('[data-room-row]').forEach((tr) => {
+      tr.addEventListener('click', () => {
+        this.browserSelectedRoomId = (tr as HTMLElement).dataset.roomRow ?? null;
+        this.lastBrowserSig = '';
+      });
+      tr.addEventListener('dblclick', () => {
+        const rid = (tr as HTMLElement).dataset.roomRow;
+        if (rid) {
+          this.callbacks.onJoinServer(rid, 'YOU');
+          this.callbacks.onToggleServerBrowser();
+        }
+      });
+    });
+
+    this.serverBrowserEl.querySelectorAll('[data-join-room]').forEach((btn) =>
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const rid = (btn as HTMLElement).dataset.joinRoom;
+        if (rid) {
+          this.callbacks.onJoinServer(rid, 'YOU');
+          this.callbacks.onToggleServerBrowser();
+        }
+      })
+    );
+
+    this.serverBrowserEl.querySelector('[data-sb="launch-host"]')?.addEventListener('click', () => {
+      const addrInput = this.serverBrowserEl.querySelector('#sb-host-addr') as HTMLInputElement | null;
+      if (addrInput) this.callbacks.onSetHostAddress(addrInput.value);
+
+      const name =
+        (this.serverBrowserEl.querySelector('#host-srv-name') as HTMLInputElement | null)?.value ||
+        'CUSTOM TAC SERVER';
+      const hostName =
+        (this.serverBrowserEl.querySelector('#host-player-name') as HTMLInputElement | null)?.value ||
+        'HOST';
+      const scenarioId = ((
+        this.serverBrowserEl.querySelector('#host-scenario') as HTMLSelectElement | null
+      )?.value || 'heist_extract') as ScenarioId;
+      const squadsPerFaction = Number(
+        (this.serverBrowserEl.querySelector('#host-scale') as HTMLSelectElement | null)?.value || 1
+      );
+      const seedRaw =
+        (this.serverBrowserEl.querySelector('#host-seed') as HTMLSelectElement | null)?.value || '404';
+      const mapSeed =
+        seedRaw === 'random'
+          ? MAP_CATALOG[Math.floor(Math.random() * MAP_CATALOG.length)].seed
+          : Number(seedRaw) || 404;
+
+      this.callbacks.onHostServer({
+        name,
+        hostName,
+        scenarioId,
+        squadsPerFaction,
+        mapSeed,
+      });
+      this.browserTab = 'servers';
+      this.callbacks.onToggleServerBrowser();
+    });
+  }
+
+  /**
+   * [L] Profile, Ranked Leaderboard & 420+ Achievements Overlay.
+   * - Signed-in Google accounts persist ELO, stats & achievements and appear on the Ranked Leaderboard.
+   * - Guest mode saves NOTHING and is clearly excluded from the leaderboard.
+   */
+  private renderRanksOverlay(net: NetClientState): void {
+    const profile = net.accountProfile;
+    const isSignedIn = !net.isGuest && Boolean(profile);
+    const unlockedIds = profile?.unlockedAchievements ?? [];
+    const sig = JSON.stringify({
+      tab: this.ranksTab,
+      cat: this.achFilterCat,
+      st: this.achFilterStatus,
+      signed: isSignedIn,
+      sub: profile?.sub ?? '',
+      elo: profile?.elo ?? 0,
+      pts: profile?.achievementPoints ?? 0,
+      uLen: unlockedIds.length,
+      cid: net.googleClientId,
+      err: net.authError,
+      fetch: net.fetchingLeaderboard,
+      lb: net.leaderboard.map((e) => [e.sub, e.elo, e.wins, e.achievementPoints, e.unlockedCount]),
+    });
+    if (sig === this.lastRanksSig) return;
+    this.lastRanksSig = sig;
+
+    const unlockedSet = new Set<string>(unlockedIds);
+    const totalAch = ACHIEVEMENTS.length;
+    const totalPts = profile?.achievementPoints ?? computeAchievementPoints(unlockedIds);
+    const tierInfo = profile ? getRankTier(profile.elo) : null;
+
+    this.ranksEl.innerHTML = `
+      <div class="sb-window" style="width:min(980px,95vw);">
+        <div class="sb-titlebar">
+          <div class="sb-title">
+            <span class="sb-dot"></span>
+            PROFILE, RANKED LADDER &amp; ${totalAch} ACHIEVEMENTS
+          </div>
+          <button class="sb-close" data-rk="close">✕ CLOSE [L]</button>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:10px 14px;background:rgba(15,23,42,0.92);border-bottom:1px solid #334155;">
+          ${
+            isSignedIn && profile && tierInfo
+              ? `
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span class="badge" style="background:${tierInfo.color};color:#020617;font-weight:800;">${tierInfo.tier}</span>
+              <strong style="color:#f8fafc;font-size:13px;">${this.escapeHtml(profile.name)}</strong>
+              <span style="color:#94a3b8;font-size:11px;">${this.escapeHtml(profile.email)}</span>
+              <span class="badge fac-order">ELO ${profile.elo}</span>
+              <span class="badge badge-calm">W/L ${profile.stats.wins}/${profile.stats.losses}</span>
+              <span class="badge" style="background:#166534;color:#bbf7d0;">ACHIEVEMENTS ${unlockedSet.size}/${totalAch} (${totalPts} PTS)</span>
+            </div>
+            <button class="mini-btn" data-rk="guest">SWITCH TO GUEST (NOTHING SAVED)</button>
+            `
+              : `
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="badge badge-alarm">PLAYING AS GUEST — NOTHING SAVED</span>
+              <span style="color:#94a3b8;font-size:11px;">Sign in with Google to save ELO, stats, rank &amp; ${totalAch} achievements. Guests are excluded from leaderboards.</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              ${
+                net.googleClientId
+                  ? `<div id="gsi-btn-slot"></div>`
+                  : `
+                <input class="sb-input" id="dev-google-name" placeholder="Google Display Name" value="OPERATIVE" maxlength="24" style="width:165px;padding:4px 8px;" />
+                <button class="re-btn emerald" data-rk="dev-google" style="padding:5px 10px;">SIGN IN WITH GOOGLE (LOCAL DEV)</button>
+                `
+              }
+            </div>
+            `
+          }
+        </div>
+
+        ${net.authError ? `<div class="sb-error">${this.escapeHtml(net.authError)}</div>` : ''}
+
+        <div class="sb-tabs">
+          <button class="sb-tab ${this.ranksTab === 'leaderboard' ? 'active' : ''}" data-rk-tab="leaderboard">
+            RANKED LEADERBOARD (${net.leaderboard.length})
+          </button>
+          <button class="sb-tab ${this.ranksTab === 'achievements' ? 'active' : ''}" data-rk-tab="achievements">
+            ACHIEVEMENTS (${unlockedSet.size} / ${totalAch} • ${totalPts} PTS)
+          </button>
+          <div class="sb-host-bar">
+            <button class="mini-btn" data-rk="refresh">${net.fetchingLeaderboard ? 'LOADING...' : 'REFRESH'}</button>
+          </div>
+        </div>
+
+        ${
+          this.ranksTab === 'leaderboard'
+            ? `
+          <div class="sb-table-wrap" style="max-height:52vh;overflow-y:auto;">
+            <table class="sb-table">
+              <thead>
+                <tr>
+                  <th style="width:44px;">#</th>
+                  <th>PLAYER (GOOGLE ACCOUNTS ONLY)</th>
+                  <th>RANK TIER</th>
+                  <th>ELO</th>
+                  <th>W / L</th>
+                  <th>K / D</th>
+                  <th>ACHIEVEMENT PTS</th>
+                  <th>UNLOCKED</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  net.leaderboard.length === 0
+                    ? `<tr><td colspan="8" class="sb-empty">No signed-in accounts on the Ranked Leaderboard yet. Sign in with Google above and finish a round — Guests are never saved!</td></tr>`
+                    : net.leaderboard
+                        .map((entry) => {
+                          const t = getRankTier(entry.elo);
+                          const isMe = profile?.sub === entry.sub;
+                          return `
+                          <tr class="sb-row ${isMe ? 'current' : ''}">
+                            <td><strong>#${entry.rank}</strong></td>
+                            <td class="sb-srv-name">${this.escapeHtml(entry.name)}${isMe ? ' <span class="sb-tag-off">YOU</span>' : ''}</td>
+                            <td><span class="badge" style="background:${t.color};color:#020617;font-weight:800;">${t.tier}</span></td>
+                            <td><strong>${entry.elo}</strong></td>
+                            <td>${entry.wins}W / ${entry.losses}L</td>
+                            <td>${entry.kd.toFixed(2)} <span class="sb-host-sub">(${entry.kills}/${entry.deaths})</span></td>
+                            <td style="color:#facc15;font-weight:700;">${entry.achievementPoints} PTS</td>
+                            <td>${entry.unlockedCount} / ${totalAch}</td>
+                          </tr>`;
+                        })
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+          `
+            : `
+          <div class="sb-filters">
+            <input class="sb-input" id="ach-search" placeholder="Search ${totalAch} achievements by title or description..." value="${this.escapeHtml(this.achSearch)}" />
+            <select class="sb-select" id="ach-cat-filter">
+              <option value="ALL" ${this.achFilterCat === 'ALL' ? 'selected' : ''}>ALL CATEGORIES (${totalAch})</option>
+              ${ACHIEVEMENT_CATEGORIES.map(
+                (cat) =>
+                  `<option value="${cat}" ${this.achFilterCat === cat ? 'selected' : ''}>${ACHIEVEMENT_CATEGORY_LABELS[cat]}</option>`
+              ).join('')}
+            </select>
+            <select class="sb-select" id="ach-status-filter">
+              <option value="all" ${this.achFilterStatus === 'all' ? 'selected' : ''}>ALL STATUS</option>
+              <option value="unlocked" ${this.achFilterStatus === 'unlocked' ? 'selected' : ''}>UNLOCKED (${unlockedSet.size})</option>
+              <option value="locked" ${this.achFilterStatus === 'locked' ? 'selected' : ''}>LOCKED (${totalAch - unlockedSet.size})</option>
+            </select>
+            <span class="sb-summary" id="ach-count-summary">UNLOCKED ${unlockedSet.size}/${totalAch} • ${totalPts} PTS</span>
+          </div>
+          <div id="ach-list-body" style="max-height:48vh;overflow-y:auto;padding:8px 12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:8px;">
+            ${this.renderAchievementCardsHtml(unlockedSet)}
+          </div>
+          `
+        }
+
+        <div class="sb-footer">
+          <div class="sb-foot-status">
+            ACCOUNT: <strong>${isSignedIn && profile ? `${this.escapeHtml(profile.name)} (GOOGLE SAVED)` : 'EPHEMERAL GUEST (NO PROGRESS SAVED)'}</strong>
+          </div>
+          <div class="sb-foot-actions">
+            <button class="re-btn" data-rk="close">CLOSE [L]</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind events
+    this.ranksEl.querySelectorAll('[data-rk="close"]').forEach((el) =>
+      el.addEventListener('click', () => this.callbacks.onToggleRanks())
+    );
+    this.ranksEl.querySelectorAll('[data-rk-tab]').forEach((el) =>
+      el.addEventListener('click', () => {
+        this.ranksTab = (el as HTMLElement).dataset.rkTab as 'leaderboard' | 'achievements';
+        this.lastRanksSig = '';
+      })
+    );
+    this.ranksEl.querySelector('[data-rk="refresh"]')?.addEventListener('click', () => {
+      this.callbacks.onRefreshLeaderboard();
+    });
+    this.ranksEl.querySelector('[data-rk="guest"]')?.addEventListener('click', () => {
+      this.callbacks.onPlayAsGuest();
+      this.lastRanksSig = '';
+    });
+    this.ranksEl.querySelector('[data-rk="dev-google"]')?.addEventListener('click', () => {
+      const nameInput = this.ranksEl.querySelector('#dev-google-name') as HTMLInputElement | null;
+      const devName = nameInput?.value.trim() || 'OPERATIVE';
+      this.callbacks.onSignInGoogle(devName);
+    });
+
+    if (!isSignedIn && net.googleClientId) {
+      this.mountGoogleSignInButton(net.googleClientId);
+    }
+
+    const achSearchEl = this.ranksEl.querySelector('#ach-search') as HTMLInputElement | null;
+    achSearchEl?.addEventListener('input', () => {
+      this.achSearch = achSearchEl.value;
+      const listEl = this.ranksEl.querySelector('#ach-list-body');
+      if (listEl) {
+        listEl.innerHTML = this.renderAchievementCardsHtml(unlockedSet);
+      }
+    });
+
+    const achCatEl = this.ranksEl.querySelector('#ach-cat-filter') as HTMLSelectElement | null;
+    achCatEl?.addEventListener('change', () => {
+      this.achFilterCat = achCatEl.value as 'ALL' | AchievementCategory;
+      this.lastRanksSig = '';
+    });
+
+    const achStatusEl = this.ranksEl.querySelector('#ach-status-filter') as HTMLSelectElement | null;
+    achStatusEl?.addEventListener('change', () => {
+      this.achFilterStatus = achStatusEl.value as 'all' | 'unlocked' | 'locked';
+      this.lastRanksSig = '';
+    });
+  }
+
+  private renderAchievementCardsHtml(unlockedSet: Set<string>): string {
+    const q = this.achSearch.trim().toLowerCase();
+    const filtered = ACHIEVEMENTS.filter((a) => {
+      if (this.achFilterCat !== 'ALL' && a.category !== this.achFilterCat) return false;
+      const isUnlocked = unlockedSet.has(a.id);
+      if (this.achFilterStatus === 'unlocked' && !isUnlocked) return false;
+      if (this.achFilterStatus === 'locked' && isUnlocked) return false;
+      if (q) {
+        if (
+          !a.title.toLowerCase().includes(q) &&
+          !a.description.toLowerCase().includes(q) &&
+          !ACHIEVEMENT_CATEGORY_LABELS[a.category].toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      return `<div style="grid-column:1/-1;text-align:center;color:#94a3b8;padding:24px;font-size:12px;">No achievements match your current filter.</div>`;
+    }
+
+    return filtered
+      .map((a) => {
+        const unlocked = unlockedSet.has(a.id);
+        const rarityColor = RARITY_COLORS[a.rarity];
+        return `
+        <div style="background:${unlocked ? 'rgba(22,101,52,0.28)' : 'rgba(15,23,42,0.75)'};border:1px solid ${unlocked ? '#4ade80' : '#334155'};border-left:3px solid ${rarityColor};border-radius:4px;padding:8px 10px;opacity:${unlocked ? '1' : '0.76'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px;">
+            <span style="font-size:9px;font-weight:800;color:${rarityColor};letter-spacing:0.06em;">${a.rarity} • ${ACHIEVEMENT_CATEGORY_LABELS[a.category].toUpperCase()}</span>
+            <span style="font-size:10px;font-weight:800;color:${unlocked ? '#4ade80' : '#facc15'};">${unlocked ? '✓ UNLOCKED' : `+${a.points} PTS`}</span>
+          </div>
+          <div style="font-size:12px;font-weight:800;color:#f8fafc;margin-bottom:2px;">${this.escapeHtml(a.title)}</div>
+          <div style="font-size:10px;color:#cbd5e1;">${this.escapeHtml(a.description)}</div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  private mountGoogleSignInButton(clientId: string): void {
+    const slot = this.ranksEl.querySelector('#gsi-btn-slot') as HTMLElement | null;
+    if (!slot || !clientId) return;
+
+    type GsiWindow = Window & {
+      google?: {
+        accounts?: {
+          id?: {
+            initialize: (cfg: { client_id: string; callback: (resp: { credential?: string }) => void }) => void;
+            renderButton: (el: HTMLElement, opts: Record<string, unknown>) => void;
+          };
+        };
+      };
+    };
+
+    const tryRender = (): boolean => {
+      const gsi = (window as GsiWindow).google?.accounts?.id;
+      if (!gsi) return false;
+      slot.innerHTML = '';
+      gsi.initialize({
+        client_id: clientId,
+        callback: (resp) => {
+          if (resp.credential) {
+            this.callbacks.onSignInGoogle(resp.credential);
+          }
+        },
+      });
+      gsi.renderButton(slot, { theme: 'filled_black', size: 'medium', text: 'signin_with' });
+      return true;
+    };
+
+    if (tryRender()) return;
+
+    if (!this.gsiScriptRequested && typeof document !== 'undefined') {
+      this.gsiScriptRequested = true;
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => {
+        this.lastRanksSig = '';
+      };
+      document.head.appendChild(script);
+    }
+  }
+
+  private renderInstallModal(net: NetClientState): void {
+    const sig = JSON.stringify({
+      canPrompt: this.pwaCanPrompt,
+      installed: this.pwaInstalled,
+      fb: this.pwaFeedback,
+      copied: this.gameLinkCopiedText,
+      host: net.hostAddress,
+    });
+    if (sig === this.lastInstallSig) return;
+    this.lastInstallSig = sig;
+
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : `http://${net.hostAddress}`;
+    const apiBase =
+      typeof window !== 'undefined' && window.location?.port === '5173'
+        ? `http://${net.hostAddress}`
+        : '';
+
+    this.installEl.innerHTML = `
+      <div class="sb-window install-modal">
+        <div class="sb-titlebar">
+          <div class="sb-title">
+            <span class="sb-dot"></span>
+            INSTALL TARGET ACQUISITION
+          </div>
+          <button class="sb-close" data-inst="close">✕ CLOSE</button>
+        </div>
+
+        <div class="install-body">
+          <div class="install-lead">
+            Launch Target Acquisition as a standalone desktop app (zero admin rights, always up to date) or share the live online game link with friends.
+            ${this.pwaInstalled ? '<span class="badge fac-order" style="margin-left:6px;">✓ INSTALLED AS APP</span>' : ''}
+          </div>
+
+          <div class="install-actions">
+            <button class="re-btn primary install-link-btn" data-inst="pwa">
+              ${
+                this.pwaInstalled
+                  ? '✓ WEB APP ALREADY INSTALLED'
+                  : this.pwaCanPrompt
+                    ? '⚡ 1-CLICK WEB APP INSTALL'
+                    : '⚡ 1-CLICK WEB APP INSTALL (PWA)'
+              }
+            </button>
+            ${
+              this.pwaFeedback
+                ? `<div class="install-tip">${this.escapeHtml(this.pwaFeedback)}</div>`
+                : !this.pwaCanPrompt && !this.pwaInstalled
+                  ? `<div class="install-tip">Tip: Click the browser address-bar Install icon (⊕) or use the 1-click Windows Desktop Installer below.</div>`
+                  : ''
+            }
+
+            <a
+              class="re-btn emerald install-link-btn"
+              href="${apiBase}/api/download-installer"
+              download="Install-Target-Acquisition.cmd"
+            >
+              ⬇ DOWNLOAD WINDOWS DESKTOP INSTALLER (.CMD)
+            </a>
+
+            <a
+              class="re-btn install-link-btn"
+              href="${apiBase}/api/download-installer-mac"
+              download="Install-Target-Acquisition.command"
+            >
+              ⬇ DOWNLOAD macOS / LINUX LAUNCHER (.COMMAND)
+            </a>
+          </div>
+
+          <div class="install-share">
+            <div class="install-share-label">ONLINE GAME LINK (SEND TO FRIENDS)</div>
+            <div class="install-url-row">
+              <input class="sb-input install-url-input" readonly value="${this.escapeHtml(origin)}" />
+              <button class="re-btn" data-inst="copy-url">
+                ${this.gameLinkCopiedText || 'COPY ONLINE GAME LINK'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="sb-footer">
+          <div class="sb-foot-status">MODE: <strong>STANDALONE PWA / DESKTOP SHORTCUT</strong></div>
+          <div class="sb-foot-actions">
+            <button class="re-btn" data-inst="close">CLOSE</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.installEl.querySelectorAll('[data-inst="close"]').forEach((el) =>
+      el.addEventListener('click', () => this.callbacks.onToggleInstall())
+    );
+
+    this.installEl.querySelector('[data-inst="pwa"]')?.addEventListener('click', () => {
+      void this.callbacks.onTriggerPwaInstall().then((outcome) => {
+        if (outcome === 'accepted') {
+          this.pwaFeedback = 'App install accepted! Target Acquisition is being added to your desktop.';
+        } else if (outcome === 'dismissed') {
+          this.pwaFeedback = 'Install dismissed — you can retry anytime or use the Windows Desktop Installer below.';
+        } else {
+          this.pwaFeedback =
+            'Native prompt unavailable in this browser state — use the address-bar Install icon (⊕) or the Windows Desktop Installer below.';
+        }
+        this.lastInstallSig = '';
+      });
+    });
+
+    this.installEl.querySelector('[data-inst="copy-url"]')?.addEventListener('click', () => {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(origin).catch(() => {});
+      }
+      this.gameLinkCopiedText = '✓ COPIED!';
+      this.lastInstallSig = '';
+      window.setTimeout(() => {
+        this.gameLinkCopiedText = '';
+        this.lastInstallSig = '';
+      }, 2200);
+    });
+  }
+
+  private escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+}

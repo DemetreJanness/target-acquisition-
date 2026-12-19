@@ -1,0 +1,715 @@
+import './style.css';
+import './ui/aaaTheme.css';
+import * as THREE from 'three';
+import { InputManager } from './input/inputManager';
+import { NetClient } from './net/netClient';
+import { TacticalAudio } from './render/audio';
+import { CameraController } from './render/cameraController';
+import { EffectsRenderer } from './render/effects';
+import { setupGraphics, type GraphicsQuality } from './render/lighting';
+import { UnitRenderer } from './render/unitRenderer';
+import { buildGreyboxWorld } from './render/worldBuilder';
+import { DEFAULT_LOADOUT, type DualFactionLoadout } from './sim/customization';
+import { FIXED_DT, TacticalSimulation } from './sim/gameLoop';
+import { MAP_CATALOG } from './sim/modularMap';
+import { getScenario } from './sim/scenarios';
+import type { ScenarioId } from './sim/types';
+import { AAAMenu } from './ui/aaaMenu';
+import { PlayerCreatorPanel } from './ui/creatorPanel';
+import { TacticalHUD } from './ui/hud';
+import { TutorialGuidePanel } from './ui/tutorialPanel';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
+function bootstrap(): void {
+  const canvas = document.getElementById('viewport') as HTMLCanvasElement;
+  const hudRoot = document.getElementById('hud-root') as HTMLElement;
+
+  // 1. Headless deterministic simulation (zero Three.js dependency)
+  const sim = new TacticalSimulation('heist_extract');
+  sim.onGetawayTriggered((payload) => {
+    console.info('[OnGetawayTriggered]', JSON.stringify(payload));
+  });
+
+  // 2. Thin Three.js presentation layer
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0f172a);
+
+  const cameraCtrl = new CameraController(window.innerWidth / window.innerHeight);
+  scene.add(cameraCtrl.camera);
+
+  const loadSavedQuality = (): GraphicsQuality => {
+    try {
+      const raw = window.localStorage.getItem('ta_graphics_quality');
+      if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
+    } catch {
+      // Ignore storage errors
+    }
+    return 'medium';
+  };
+  const graphics = setupGraphics(renderer, scene, cameraCtrl.camera, loadSavedQuality());
+  const setGraphicsQuality = (q: GraphicsQuality): void => {
+    graphics.setQuality(q);
+    try {
+      window.localStorage.setItem('ta_graphics_quality', q);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const worldVisualsInit = buildGreyboxWorld(scene, sim.map);
+  let worldVisuals = worldVisualsInit;
+  const unitRenderer = new UnitRenderer(scene);
+  let activeLoadout: DualFactionLoadout = DEFAULT_LOADOUT;
+  unitRenderer.setPlayerLoadout(activeLoadout);
+  const effects = new EffectsRenderer(scene);
+  const audio = new TacticalAudio();
+  const netClient = new NetClient();
+
+  const seedPresets = MAP_CATALOG.map((m) => m.seed);
+  let seedIdx = Math.max(0, seedPresets.indexOf(sim.map.seed));
+  let ghostRehearsalTimer = 0;
+  const GHOST_REHEARSAL_DURATION = 2.5;
+
+  const triggerGhostRehearsal = (): void => {
+    ghostRehearsalTimer = GHOST_REHEARSAL_DURATION;
+  };
+
+  const triggerDoubleOrNothing = (): void => {
+    worldVisuals.dispose();
+    sim.startDoubleOrNothing();
+    const idx = seedPresets.indexOf(sim.map.seed);
+    if (idx >= 0) seedIdx = idx;
+    worldVisuals = buildGreyboxWorld(scene, sim.map);
+    input.syncAimFromCommander();
+  };
+
+  const rebuildMapWithSeed = (seed: number, sendToServer = true): void => {
+    const idx = seedPresets.indexOf(seed);
+    if (idx >= 0) seedIdx = idx;
+    worldVisuals.dispose();
+    sim.loadMapSeed(seed);
+    worldVisuals = buildGreyboxWorld(scene, sim.map);
+    if (sendToServer && netClient.isConnected()) {
+      netClient.sendTacticalCmd({ cmd: 'map_seed', seed });
+    }
+    input.syncAimFromCommander();
+  };
+
+  const cycleMapSeed = (): void => {
+    seedIdx = (seedIdx + 1) % seedPresets.length;
+    rebuildMapWithSeed(seedPresets[seedIdx], true);
+  };
+
+  netClient.setCallbacks({
+    onMapSeedSync: (seed) => {
+      if (sim.map.seed !== seed) {
+        rebuildMapWithSeed(seed, false);
+      }
+    },
+    onSnapshotAudio: (snap) => {
+      audio.playEvents(snap.recentAudio);
+    },
+    onStateChanged: () => {
+      hud?.forceBrowserRefresh();
+      hud?.forceRanksRefresh();
+      creatorPanel?.setSignedInStatus(
+        !netClient.state.isGuest && Boolean(netClient.state.accountProfile)
+      );
+    },
+  });
+
+  // Start in Top-Down Planning Mode so the full blueprint & squads read immediately
+  cameraCtrl.setMode('topdown', sim.getSnapshot());
+
+  // 3. Input & HUD
+  let hud: TacticalHUD;
+  let creatorPanel: PlayerCreatorPanel;
+  let tutorialPanel: TutorialGuidePanel;
+  let aaaMenu: AAAMenu;
+  let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+  let pwaInstalled =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
+
+  const toggleMode = (): void => {
+    const nextMode = cameraCtrl.mode === 'topdown' ? 'fps' : 'topdown';
+    cameraCtrl.setMode(nextMode, sim.getSnapshot());
+    if (nextMode === 'topdown') {
+      input.releasePointerLock();
+    } else {
+      input.syncAimFromCommander();
+    }
+  };
+
+  const resetRound = (): void => {
+    if (netClient.isConnected()) {
+      netClient.sendTacticalCmd({ cmd: 'reset' });
+    } else {
+      sim.resetRound();
+      input.syncAimFromCommander();
+    }
+  };
+
+  const launchScenario = (id: ScenarioId): void => {
+    if (netClient.isConnected()) {
+      netClient.sendTacticalCmd({ cmd: 'launch_scenario', scenarioId: id });
+    } else {
+      sim.tournament.selectScenarioImmediate(id);
+      const sc = getScenario(id);
+      sim.resetRound(id, sc.attackerFactionDefault);
+      input.syncAimFromCommander();
+    }
+  };
+
+  const syncInputModalFlags = (): void => {
+    input.menuOpen = Boolean(aaaMenu?.isOpen());
+    input.extraModalOpen = Boolean(
+      creatorPanel?.isVisible() ||
+        tutorialPanel?.isVisible() ||
+        hud?.isRanksVisible() ||
+        hud?.isInstallVisible()
+    );
+  };
+
+  const toggleTournament = (): void => {
+    const next = !hud.isTournamentVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    hud.setTournamentVisible(next);
+    input.tournamentOpen = next;
+    if (next) {
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setRanksVisible(false);
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+    }
+    syncInputModalFlags();
+  };
+
+  const toggleServerBrowser = (): void => {
+    const next = !hud.isServerBrowserVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    hud.setServerBrowserVisible(next);
+    input.serverBrowserOpen = next;
+    if (next) {
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setRanksVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+      void netClient.refreshServerList();
+    }
+    syncInputModalFlags();
+  };
+
+  const toggleBuyMenu = (): void => {
+    const next = !hud.isBuyMenuVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    hud.setBuyMenuVisible(next);
+    input.buyMenuOpen = next;
+    if (next) {
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setRanksVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      input.releasePointerLock();
+    }
+    syncInputModalFlags();
+  };
+
+  const toggleCreator = (): void => {
+    const next = !creatorPanel.isVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    creatorPanel.setVisible(next);
+    if (next) {
+      tutorialPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setRanksVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+    }
+    syncInputModalFlags();
+  };
+
+  const toggleRanks = (): void => {
+    const next = !hud.isRanksVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    hud.setRanksVisible(next);
+    if (next) {
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+      void netClient.fetchConfig();
+      void netClient.fetchLeaderboard();
+    }
+    syncInputModalFlags();
+  };
+
+  const toggleGuide = (): void => {
+    const next = !tutorialPanel.isVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    tutorialPanel.setVisible(next);
+    if (next) {
+      creatorPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setRanksVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+    }
+    syncInputModalFlags();
+  };
+
+  const setMenuOpen = (open: boolean): void => {
+    aaaMenu?.setOpen(open);
+    hud?.setMenuOpen(open);
+    if (open) {
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud?.setInstallVisible(false);
+      hud?.setRanksVisible(false);
+      hud?.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud?.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud?.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+    }
+    syncInputModalFlags();
+  };
+
+  const toggleInstall = (): void => {
+    const next = !hud.isInstallVisible();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+    }
+    hud.setInstallVisible(next);
+    if (next) {
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud.setRanksVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+    }
+    syncInputModalFlags();
+  };
+
+  const triggerPwaInstall = async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
+    if (!deferredInstallPrompt) return 'unavailable';
+    const promptEvt = deferredInstallPrompt;
+    deferredInstallPrompt = null;
+    try {
+      await promptEvt.prompt();
+      const choice = await promptEvt.userChoice;
+      if (choice.outcome === 'accepted') {
+        pwaInstalled = true;
+      }
+      hud.setInstallState({ canPrompt: false, installed: pwaInstalled });
+      return choice.outcome;
+    } catch {
+      hud.setInstallState({ canPrompt: false, installed: pwaInstalled });
+      return 'unavailable';
+    }
+  };
+
+  const input = new InputManager(canvas, sim, netClient, cameraCtrl, () => worldVisuals, unitRenderer, {
+    onToggleMode: toggleMode,
+    onResetRound: resetRound,
+    onToggleTournament: toggleTournament,
+    onToggleServerBrowser: toggleServerBrowser,
+    onToggleBuyMenu: toggleBuyMenu,
+    onCycleMapSeed: cycleMapSeed,
+    onGhostRehearsal: triggerGhostRehearsal,
+    onUnlockAudio: () => audio.unlock(),
+  });
+
+  hud = new TacticalHUD(hudRoot, sim, {
+    onToggleMode: toggleMode,
+    onResetRound: resetRound,
+    onLaunchScenario: launchScenario,
+    onToggleTournament: toggleTournament,
+    onCycleMapSeed: cycleMapSeed,
+    onSetMapSeed: (s) => rebuildMapWithSeed(s, true),
+    onToggleServerBrowser: toggleServerBrowser,
+    onRefreshServers: () => void netClient.refreshServerList(),
+    onJoinServer: (roomId, playerName) => netClient.joinServer(roomId, playerName),
+    onHostServer: (cfg) => netClient.hostServer(cfg),
+    onDisconnectServer: () => netClient.disconnect(),
+    onSetHostAddress: (addr) => netClient.setHostAddress(addr),
+    onSpectatorPower: (power) => {
+      if (netClient.isConnected()) {
+        netClient.sendTacticalCmd({ cmd: 'spectator_power', power });
+      } else {
+        sim.applySpectatorPower(power);
+      }
+    },
+    onGhostRehearsal: triggerGhostRehearsal,
+    onDoubleOrNothing: triggerDoubleOrNothing,
+    onToggleBuyMenu: toggleBuyMenu,
+    onToggleCreator: toggleCreator,
+    onToggleRanks: toggleRanks,
+    onToggleGuide: toggleGuide,
+    onToggleInstall: toggleInstall,
+    onOpenMenu: () => setMenuOpen(true),
+    onTriggerPwaInstall: triggerPwaInstall,
+    onSignInGoogle: (tokenOrName) => void netClient.signInWithGoogle(tokenOrName),
+    onPlayAsGuest: () => netClient.playAsGuest(),
+    onRefreshLeaderboard: () => void netClient.fetchLeaderboard(),
+    onGetInviteLink: (roomId) => netClient.getInviteLink(roomId),
+    onBuyWeapon: (id) => {
+      if (netClient.isConnected()) {
+        netClient.sendTacticalCmd({
+          cmd: 'buy_weapon',
+          weaponId: id,
+        } as unknown as Parameters<typeof netClient.sendTacticalCmd>[0]);
+      } else {
+        sim.buyOrEquipWeapon(id);
+      }
+    },
+    onBuyGear: (kind) => {
+      if (netClient.isConnected()) {
+        netClient.sendTacticalCmd({
+          cmd: 'buy_gear',
+          kind,
+        } as unknown as Parameters<typeof netClient.sendTacticalCmd>[0]);
+      } else {
+        sim.buyGear(kind);
+      }
+    },
+    onSelectUnits: (mode, unitId) => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'select', mode, unitId });
+      else sim.selectUnits(mode, unitId);
+    },
+    onGoCode: () => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'go_code' });
+      else sim.triggerGoCode();
+    },
+    onRegroup: () => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'regroup' });
+      else sim.issueRegroupOrder();
+    },
+    onClearPaths: () => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'clear_paths' });
+      else sim.clearSelectedPaths();
+    },
+    onSwapFaction: () => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'swap_faction' });
+      else {
+        sim.swapPlayerFaction();
+        input.syncAimFromCommander();
+      }
+    },
+    onAdjustMoral: (delta, reason) => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'moral_shift', delta, reason });
+      else sim.adjustMoralStanding(delta, reason);
+    },
+    onTournamentVote: (scenarioId) => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'vote', scenarioId });
+      else sim.tournament.castHumanVote(scenarioId);
+    },
+    onCompleteRound: () => {
+      if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'complete_round' });
+      else sim.tournament.completeRound();
+    },
+    onPointerLockRequest: () => input.requestPointerLock(),
+  });
+
+  creatorPanel = new PlayerCreatorPanel(
+    document.body,
+    activeLoadout,
+    (nextLoadout) => {
+      activeLoadout = nextLoadout;
+      unitRenderer.setPlayerLoadout(nextLoadout);
+    },
+    () => {
+      creatorPanel.setVisible(false);
+      syncInputModalFlags();
+    }
+  );
+
+  tutorialPanel = new TutorialGuidePanel(document.body, () => {
+    tutorialPanel.setVisible(false);
+    syncInputModalFlags();
+  });
+
+  aaaMenu = new AAAMenu(document.body, {
+    onDeploy: () => {
+      setMenuOpen(false);
+    },
+    onOpenServers: () => {
+      setMenuOpen(false);
+      if (!hud.isServerBrowserVisible()) toggleServerBrowser();
+    },
+    onOpenCreator: () => {
+      setMenuOpen(false);
+      if (!creatorPanel.isVisible()) toggleCreator();
+    },
+    onOpenLeaderboard: () => {
+      setMenuOpen(false);
+      if (!hud.isRanksVisible()) toggleRanks();
+    },
+    onOpenGuide: () => {
+      setMenuOpen(false);
+      if (!tutorialPanel.isVisible()) toggleGuide();
+    },
+    onSelectMap: (seed) => {
+      rebuildMapWithSeed(seed, true);
+    },
+    onSelectFaction: (faction) => {
+      if (sim.getSnapshot().playerFaction !== faction) {
+        if (netClient.isConnected()) {
+          netClient.sendTacticalCmd({ cmd: 'swap_faction' });
+        } else {
+          sim.swapPlayerFaction();
+        }
+      }
+    },
+    onInstallPWA: () => {
+      if (deferredInstallPrompt) {
+        void triggerPwaInstall();
+      } else {
+        toggleInstall();
+      }
+    },
+    canInstallPWA: () => Boolean(deferredInstallPrompt),
+    isAppInstalled: () => pwaInstalled,
+    onSetGraphicsQuality: setGraphicsQuality,
+    getGraphicsQuality: () => graphics.getQuality(),
+    onSelectScenario: launchScenario,
+  });
+  hud.setMenuOpen(aaaMenu.isOpen());
+  syncInputModalFlags();
+
+  // Capture PWA beforeinstallprompt & appinstalled lifecycle events
+  hud.setInstallState({ canPrompt: Boolean(deferredInstallPrompt), installed: pwaInstalled });
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e as BeforeInstallPromptEvent;
+    hud.setInstallState({ canPrompt: true, installed: false });
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    pwaInstalled = true;
+    hud.setInstallState({ canPrompt: false, installed: true });
+  });
+
+  // Restore saved Google session (if any) & auto-join `?room=<roomId>` invite links on page load
+  void netClient
+    .fetchConfig()
+    .then(() => netClient.restoreSavedSession())
+    .then(() => {
+      const inviteRoomId = netClient.getRoomIdFromUrl();
+      if (inviteRoomId && !netClient.isConnected()) {
+        const callsign = netClient.state.accountProfile?.name ?? 'OPERATIVE';
+        netClient.joinServer(inviteRoomId, callsign);
+      }
+    });
+
+  window.addEventListener('keydown', (e) => {
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) {
+      return;
+    }
+    if (e.code === 'F1' && !e.repeat) {
+      e.preventDefault();
+      toggleGuide();
+    } else if (e.code === 'KeyK' && !e.repeat) {
+      e.preventDefault();
+      toggleCreator();
+    } else if (e.code === 'KeyL' && !e.repeat) {
+      e.preventDefault();
+      toggleRanks();
+    } else if (e.code === 'Escape') {
+      if (hud.isInstallVisible()) {
+        e.preventDefault();
+        hud.setInstallVisible(false);
+        syncInputModalFlags();
+      } else if (tutorialPanel.isVisible()) {
+        e.preventDefault();
+        tutorialPanel.setVisible(false);
+        syncInputModalFlags();
+      } else if (creatorPanel.isVisible()) {
+        e.preventDefault();
+        creatorPanel.setVisible(false);
+        syncInputModalFlags();
+      } else if (hud.isRanksVisible()) {
+        e.preventDefault();
+        hud.setRanksVisible(false);
+        syncInputModalFlags();
+      } else if (
+        !input.pointerLocked &&
+        !hud.isServerBrowserVisible() &&
+        !hud.isTournamentVisible() &&
+        !hud.isBuyMenuVisible()
+      ) {
+        e.preventDefault();
+        setMenuOpen(!aaaMenu.isOpen());
+      }
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    graphics.resize(window.innerWidth, window.innerHeight);
+    cameraCtrl.onResize(window.innerWidth, window.innerHeight);
+  });
+
+  // Expose simulation hook on window for quick DevTools inspection / verification
+  (window as unknown as { __TACTICAL_SIM__: TacticalSimulation }).__TACTICAL_SIM__ = sim;
+
+  // 4. Fixed-timestep 60Hz accumulator loop
+  let lastTime = performance.now();
+  let accumulator = 0;
+
+  const frame = (now: number): void => {
+    requestAnimationFrame(frame);
+    const frameDt = Math.min(0.1, (now - lastTime) / 1000);
+    lastTime = now;
+    accumulator += frameDt;
+
+    input.updateTopDownCamera(frameDt);
+
+    // Step deterministic simulation locally (SOLO, paused while AAA Title Menu is open) OR send intents to authoritative WS server (ONLINE)
+    let steps = 0;
+    while (accumulator >= FIXED_DT && steps < 5) {
+      const intent = input.consumeIntent();
+      if (netClient.isConnected()) {
+        netClient.sendInput(cameraCtrl.mode, intent);
+      } else if (!aaaMenu.isOpen()) {
+        sim.step(intent, cameraCtrl.mode);
+        const stepSnap = sim.getSnapshot();
+        audio.playEvents(stepSnap.recentAudio);
+      }
+      accumulator -= FIXED_DT;
+      steps++;
+    }
+
+    const remoteSnap = netClient.isConnected() ? netClient.getLatestSnapshot() : null;
+    const snapshot = remoteSnap
+      ? {
+          ...remoteSnap,
+          commanderId: netClient.state.assignedUnitId ?? remoteSnap.commanderId,
+        }
+      : sim.getSnapshot();
+
+    // Waiting spectators always stay in Top-Down Tactical Blueprint camera
+    if (netClient.isConnected() && netClient.state.isSpectator && cameraCtrl.mode !== 'topdown') {
+      cameraCtrl.setMode('topdown', snapshot);
+      input.releasePointerLock();
+    }
+
+    const renderTime = now / 1000;
+    let rehearsalProgress = 0;
+    if (ghostRehearsalTimer > 0) {
+      ghostRehearsalTimer = Math.max(0, ghostRehearsalTimer - frameDt);
+      rehearsalProgress = 1 - ghostRehearsalTimer / GHOST_REHEARSAL_DURATION;
+    }
+
+    worldVisuals.update(snapshot, input.hoveredDoorId, renderTime);
+    unitRenderer.sync(snapshot, cameraCtrl.mode, renderTime, rehearsalProgress);
+    effects.update(snapshot, frameDt);
+    cameraCtrl.update(snapshot, frameDt);
+    audio.updateEngineAudio(snapshot);
+
+    graphics.render(frameDt);
+
+    hud.update(
+      snapshot,
+      cameraCtrl.mode,
+      cameraCtrl.camera,
+      input.pointerLocked,
+      window.innerWidth,
+      window.innerHeight,
+      netClient.state
+    );
+    tutorialPanel.update(snapshot, cameraCtrl.mode);
+    if (aaaMenu.isOpen()) {
+      const prof = netClient.state.accountProfile;
+      aaaMenu.update(
+        snapshot,
+        {
+          connected: netClient.state.status === 'connected',
+          roomName: netClient.state.roomName,
+          playerCount: netClient.state.playerCount,
+          serverCount: netClient.state.availableServers.length,
+          rttMs: netClient.state.rttMs,
+          inviteLink: netClient.getInviteLink(),
+        },
+        {
+          signedIn: !netClient.state.isGuest && Boolean(prof),
+          displayName: prof?.name,
+          rankTier: prof?.rankTier,
+          elo: prof?.elo,
+          achievementCount: prof?.unlockedAchievements.length ?? 0,
+          totalAchievements: prof?.totalAchievements ?? 470,
+        }
+      );
+    }
+  };
+
+  requestAnimationFrame(frame);
+}
+
+bootstrap();

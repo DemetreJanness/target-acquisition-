@@ -1,0 +1,1694 @@
+import {
+  angleDiff,
+  forwardFromYawPitch,
+  raycastAABB,
+  rightFromYaw,
+  yawFromDelta,
+} from './collision';
+import type {
+  AABB,
+  ChaseActName,
+  ChaseChopperState,
+  ChaseRamp,
+  ChaseRoadSegment,
+  ChaseRoadblock,
+  ChaseState,
+  Faction,
+  InputIntent,
+  MapData,
+  SpikeStripZone,
+  Vec2,
+  Vec3,
+  VehicleState,
+} from './types';
+
+// Need-for-Speed: Hot Pursuit arcade-sim tuning (m/s; 47 m/s ≈ 169 KM/H!)
+const VAN_MAX_SPEED = 33.5;
+const VAN_NOS_MAX_SPEED = 47.0;
+const VAN_ACCEL = 20.5;
+const VAN_NOS_ACCEL = 40.0;
+const VAN_BRAKE = 34.0;
+const VAN_REVERSE_MAX = 11.5;
+const VAN_TURN_RATE = 2.55;
+
+const INTERCEPTOR_MAX_SPEED = 37.5;
+const INTERCEPTOR_ACCEL = 23.5;
+const INTERCEPTOR_TURN_RATE = 2.95;
+
+const BUSTED_RANGE = 8.4;
+const BUSTED_MAX_SPEED = 4.2;
+const BREAKOUT_GRACE_DIST = 22.0;
+
+const TRAFFIC_LANES = [-15, -7.5, 7.5, 15];
+const TRAFFIC_CAR_HALF_W = 1.25;
+const TRAFFIC_SAFE_HALF_W = 1.9;
+
+export interface ChaseStepResult {
+  outcome: 'none' | 'escaped' | 'busted';
+  reason: string;
+  firedShots: Array<{
+    shooterId: string;
+    shooterFaction: Faction;
+    origin: Vec3;
+    end: Vec3;
+    hitVehicleId: string | null;
+    damage: number;
+    destroyed: boolean;
+  }>;
+  gunnerHitFeedback: { hit: boolean; killed: boolean } | null;
+  sirenPulse: boolean;
+  nosJustTriggered: boolean;
+  takedownTriggered: boolean;
+  nearMissTriggered: boolean;
+  spikeHitTriggered: boolean;
+  jumpLandedTriggered?: boolean;
+  comboCashBonus?: number;
+}
+
+const GRAVITY = 24.0;
+const CINEMATIC_DURATION = 1.2;
+
+function createSpikeStrips(): SpikeStripZone[] {
+  return [
+    { id: 'spike_1', minX: -12.0, maxX: -2.0, minZ: -205.0, maxZ: -202.5, triggered: false },
+    { id: 'spike_2', minX: 3.0, maxX: 13.0, minZ: -358.0, maxZ: -355.5, triggered: false },
+    { id: 'spike_3', minX: -11.0, maxX: -1.0, minZ: -555.0, maxZ: -552.5, triggered: false },
+    { id: 'spike_4', minX: 2.0, maxX: 12.0, minZ: -700.0, maxZ: -697.5, triggered: false },
+  ];
+}
+
+function createRoadblocks(): ChaseRoadblock[] {
+  return [
+    {
+      id: 'rb_hwy_1',
+      z: -280,
+      gapMinX: -3.2,
+      gapMaxX: 4.2,
+      leftCruiser: { x: -9.5, z: -280, yaw: 1.38 },
+      rightCruiser: { x: 10.5, z: -280, yaw: -1.38 },
+      spikeLane: { minX: 4.5, maxX: 14.5, minZ: -281.8, maxZ: -278.8, triggered: false },
+      heatRequired: 3,
+      active: false,
+    },
+    {
+      id: 'rb_hwy_2',
+      z: -488,
+      gapMinX: 2.5,
+      gapMaxX: 10.0,
+      leftCruiser: { x: -4.2, z: -488, yaw: 1.42 },
+      rightCruiser: { x: 15.8, z: -488, yaw: -1.42 },
+      spikeLane: { minX: -14.0, maxX: -4.5, minZ: -489.8, maxZ: -486.8, triggered: false },
+      heatRequired: 3,
+      active: false,
+    },
+    {
+      id: 'rb_tunnel_3',
+      z: -556,
+      gapMinX: -9.5,
+      gapMaxX: -2.0,
+      leftCruiser: { x: -15.5, z: -556, yaw: 1.35 },
+      rightCruiser: { x: 4.5, z: -556, yaw: -1.35 },
+      spikeLane: { minX: 5.0, maxX: 15.0, minZ: -557.8, maxZ: -554.8, triggered: false },
+      heatRequired: 4,
+      active: false,
+    },
+    {
+      id: 'rb_bridge_4',
+      z: -708,
+      gapMinX: -3.8,
+      gapMaxX: 3.8,
+      leftCruiser: { x: -10.2, z: -708, yaw: 1.45 },
+      rightCruiser: { x: 10.2, z: -708, yaw: -1.45 },
+      spikeLane: { minX: -18.0, maxX: -10.5, minZ: -709.8, maxZ: -706.8, triggered: false },
+      heatRequired: 4,
+      active: false,
+    },
+  ];
+}
+
+function createRamps(): ChaseRamp[] {
+  return [
+    { id: 'ramp_city_1', x: -7.5, z: -152, width: 5.2, length: 11.0, height: 1.85, launchSpeedY: 10.5 },
+    { id: 'ramp_hwy_2', x: 8.0, z: -362, width: 5.4, length: 11.5, height: 2.0, launchSpeedY: 11.5 },
+    { id: 'ramp_tunnel_3', x: -7.5, z: -610, width: 5.4, length: 11.5, height: 2.0, launchSpeedY: 11.8 },
+    { id: 'ramp_bridge_4', x: 0.0, z: -804, width: 6.2, length: 12.5, height: 2.35, launchSpeedY: 13.0 },
+  ];
+}
+
+function createRoadSegments(): ChaseRoadSegment[] {
+  return [
+    { id: 'seg_city', act: 'CITY', startZ: -16, endZ: -220, roadHalfWidth: 22.0, themeColor: '#475569' },
+    { id: 'seg_highway', act: 'HIGHWAY', startZ: -220, endZ: -460, roadHalfWidth: 22.0, themeColor: '#334155' },
+    { id: 'seg_tunnel', act: 'TUNNEL', startZ: -460, endZ: -680, roadHalfWidth: 21.0, themeColor: '#1e293b' },
+    { id: 'seg_bridge', act: 'BRIDGE FINALE', startZ: -680, endZ: -858, roadHalfWidth: 22.0, themeColor: '#0f172a' },
+  ];
+}
+
+function createInitialChopper(vanPos: Vec3): ChaseChopperState {
+  return {
+    active: false,
+    pos: { x: vanPos.x + 8, y: 24, z: vanPos.z - 22 },
+    spotlightTarget: { x: vanPos.x, z: vanPos.z - 14 },
+    yaw: 0,
+  };
+}
+
+export function createInitialChaseState(
+  map: MapData,
+  active: boolean,
+  attackerFaction: Faction
+): ChaseState {
+  const defenderFaction: Faction = attackerFaction === 'order' ? 'outlaw' : 'order';
+  const vanPos = map.extractionZone.vanCenter;
+
+  const vehicles: VehicleState[] = [];
+  if (active) {
+    vehicles.push(createGetawayVan(vanPos.x, vanPos.z, 0, attackerFaction));
+    for (let i = 0; i < map.interceptorSpawns.length; i++) {
+      const sp = map.interceptorSpawns[i];
+      vehicles.push(
+        createInterceptor(
+          `veh_int_${i + 1}`,
+          `ENFORCER-${i + 1}`,
+          sp.x,
+          sp.z,
+          sp.yaw,
+          defenderFaction
+        )
+      );
+    }
+    vehicles.push(...createCivilianTraffic(map));
+  }
+
+  const ez = map.escapeHighwayZone;
+  const ezCx = (ez.minX + ez.maxX) / 2;
+  const ezCz = (ez.minZ + ez.maxZ) / 2;
+
+  return {
+    active,
+    seat: 'driver',
+    bustedProgress: 0,
+    escapeZone: { ...ez },
+    vehicles,
+    spikeStrips: createSpikeStrips(),
+    distanceToEscape: Math.hypot(ezCx - vanPos.x, ezCz - vanPos.z),
+    progressPercent: 0,
+    heatLevel: 1,
+    takedowns: 0,
+    nearMisses: 0,
+    empLockProgress: 0,
+    empShockTimer: 0,
+    eventToast: active ? 'HOT PURSUIT! [WASD] DRIVE • [SHIFT] NOS • [SPACE] DRIFT • [V] GUNNER' : null,
+    eventToastTimer: active ? 4.5 : 0,
+    sequenceBeat: 'BREAKOUT',
+    spotlightPos: { x: vanPos.x, z: vanPos.z - 14 },
+    heavySpawned: false,
+    cameraShake: 0,
+    roadblocks: createRoadblocks(),
+    chopper: createInitialChopper(vanPos),
+    ramps: createRamps(),
+    comboScore: 0,
+    comboMult: 1,
+    comboTimer: 0,
+    comboLabel: null,
+    comboCashBonus: 0,
+    cinematicTimer: 0,
+    cinematicKind: null,
+    cinematicTarget: null,
+    actName: 'CITY',
+    roadSegments: createRoadSegments(),
+    roadblockWarning: false,
+    chopperWarning: false,
+    airtimeTotal: 0,
+  };
+}
+
+export function activateGetawayChase(
+  chase: ChaseState,
+  map: MapData,
+  attackerFaction: Faction
+): void {
+  const defenderFaction: Faction = attackerFaction === 'order' ? 'outlaw' : 'order';
+  const vanPos = map.extractionZone.vanCenter;
+  chase.active = true;
+  chase.seat = 'driver';
+  chase.bustedProgress = 0;
+  chase.progressPercent = 0;
+  chase.heatLevel = 2;
+  chase.takedowns = 0;
+  chase.nearMisses = 0;
+  chase.empLockProgress = 0;
+  chase.empShockTimer = 0;
+  chase.eventToast = 'ACT 1: CITY BREAKOUT! [SHIFT] NOS • [SPACE] DRIFT • HIT RAMPS FOR BIG AIR!';
+  chase.eventToastTimer = 4.5;
+  chase.sequenceBeat = 'BREAKOUT';
+  chase.spotlightPos = { x: vanPos.x, z: vanPos.z - 14 };
+  chase.heavySpawned = false;
+  chase.cameraShake = 0.35;
+  chase.spikeStrips = createSpikeStrips();
+  chase.roadblocks = createRoadblocks();
+  chase.chopper = createInitialChopper(vanPos);
+  chase.ramps = createRamps();
+  chase.comboScore = 0;
+  chase.comboMult = 1;
+  chase.comboTimer = 0;
+  chase.comboLabel = null;
+  chase.comboCashBonus = 0;
+  chase.cinematicTimer = 0;
+  chase.cinematicKind = null;
+  chase.cinematicTarget = null;
+  chase.actName = 'CITY';
+  chase.roadSegments = createRoadSegments();
+  chase.roadblockWarning = false;
+  chase.chopperWarning = false;
+  chase.airtimeTotal = 0;
+  chase.vehicles = [
+    createGetawayVan(vanPos.x, vanPos.z, 0, attackerFaction),
+    ...map.interceptorSpawns.map((sp, i) =>
+      createInterceptor(
+        `veh_int_${i + 1}`,
+        `ENFORCER-${i + 1}`,
+        sp.x,
+        sp.z,
+        sp.yaw,
+        defenderFaction
+      )
+    ),
+    ...createCivilianTraffic(map),
+  ];
+  const ez = map.escapeHighwayZone;
+  chase.distanceToEscape = Math.hypot(
+    (ez.minX + ez.maxX) / 2 - vanPos.x,
+    (ez.minZ + ez.maxZ) / 2 - vanPos.z
+  );
+}
+
+function trafficLaneBlocked(
+  x: number,
+  zFront: number,
+  zBack: number,
+  colliders: AABB[],
+  halfW = TRAFFIC_CAR_HALF_W
+): boolean {
+  if (x - halfW < -22.2 || x + halfW > 22.2) return true;
+  for (const c of colliders) {
+    if (c.id.startsWith('hwy_wall_')) continue;
+    if (c.maxX < x - halfW || c.minX > x + halfW) continue;
+    if (c.maxZ < zFront || c.minZ > zBack) continue;
+    return true;
+  }
+  return false;
+}
+
+function pickClearTrafficLane(
+  x: number,
+  z: number,
+  colliders: AABB[],
+  lookAheadZ = 34,
+  avoidX: number | null = null
+): number {
+  const isAvoided = (cx: number): boolean => avoidX !== null && Math.abs(cx - avoidX) < 3.0;
+  if (!isAvoided(x) && !trafficLaneBlocked(x, z - lookAheadZ, z + 4.5, colliders, TRAFFIC_SAFE_HALF_W)) {
+    return x;
+  }
+
+  // Scan full highway width in 1.5m steps sorted by proximity to current lane so cars always find roadblock gaps
+  const candidates: number[] = [];
+  for (let cx = -19.5; cx <= 19.5; cx += 1.5) {
+    candidates.push(cx);
+  }
+  candidates.sort((a, b) => Math.abs(a - x) - Math.abs(b - x));
+
+  for (const cx of candidates) {
+    if (isAvoided(cx)) continue;
+    if (!trafficLaneBlocked(cx, z - lookAheadZ, z + 4.5, colliders, TRAFFIC_SAFE_HALF_W)) {
+      return cx;
+    }
+  }
+
+  // Fallback with tighter margin and shorter lookahead if roadblocks are staggered closely
+  for (const cx of candidates) {
+    if (!trafficLaneBlocked(cx, z - 20, z + 3.5, colliders, TRAFFIC_CAR_HALF_W + 0.25)) {
+      return cx;
+    }
+  }
+  return Math.max(-19.5, Math.min(19.5, x));
+}
+
+function makeCivilianCar(index: number, x: number, z: number, speed: number): VehicleState {
+  return {
+    id: `veh_civ_${index + 1}`,
+    label: `NORMIE COMMUTER ${index + 1}`,
+    kind: 'civilian_traffic',
+    faction: 'neutral',
+    position: { x, y: 0, z },
+    velocity: { x: 0, y: 0, z: -speed },
+    yaw: 0,
+    speed,
+    lateralSpeed: 0,
+    steerAngle: 0,
+    bodyRoll: 0,
+    bodyPitch: 0,
+    gear: 3,
+    rpm: 0.45,
+    nitro: 0,
+    boosting: false,
+    drifting: false,
+    spikePenaltyTimer: 0,
+    width: 2.0,
+    length: 4.1,
+    health: 90,
+    maxHealth: 90,
+    alive: true,
+    sirenOn: false,
+    hitFlashTimer: 0,
+    fireCooldown: 0,
+    loopWaypointIdx: 0,
+    airtime: 0,
+    verticalVelocity: 0,
+    jumpY: 0,
+    jumpZ: z,
+  };
+}
+
+/** 10 live Normie commuter sedans cruising along the 850m highway for high-speed weaving & near misses. */
+function createCivilianTraffic(map: MapData): VehicleState[] {
+  const cars: VehicleState[] = [];
+  for (let i = 0; i < 10; i++) {
+    const z = -65 - i * 74;
+    const lane = TRAFFIC_LANES[(i * 3 + 1) % TRAFFIC_LANES.length];
+    const x = pickClearTrafficLane(lane, z, map.roadColliders);
+    cars.push(makeCivilianCar(i, x, z, 12 + (i % 4) * 2.2));
+  }
+  return cars;
+}
+
+function createGetawayVan(x: number, z: number, yaw: number, faction: Faction): VehicleState {
+  return {
+    id: 'veh_getaway',
+    label: 'GETAWAY INTERCEPT VAN',
+    kind: 'getaway_van',
+    faction,
+    position: { x, y: 0, z },
+    velocity: { x: 0, y: 0, z: 0 },
+    yaw,
+    speed: 0,
+    lateralSpeed: 0,
+    steerAngle: 0,
+    bodyRoll: 0,
+    bodyPitch: 0,
+    gear: 1,
+    rpm: 0.15,
+    nitro: 75, // Start with 75% NOS ready for breakout!
+    boosting: false,
+    drifting: false,
+    spikePenaltyTimer: 0,
+    width: 2.25,
+    length: 4.5,
+    health: 280,
+    maxHealth: 280,
+    alive: true,
+    sirenOn: false,
+    hitFlashTimer: 0,
+    fireCooldown: 0,
+    loopWaypointIdx: 0,
+    airtime: 0,
+    verticalVelocity: 0,
+    jumpY: 0,
+    jumpZ: z,
+  };
+}
+
+function addChaseCombo(
+  chase: ChaseState,
+  basePoints: number,
+  label: string,
+  bumpMult: boolean,
+  timerSeconds = 4.6
+): number {
+  const curMult = chase.comboMult ?? 1;
+  const nextMult = bumpMult ? Math.min(8, curMult + 1) : curMult;
+  const pts = Math.round(basePoints * curMult);
+  chase.comboScore = (chase.comboScore ?? 0) + pts;
+  chase.comboMult = nextMult;
+  chase.comboTimer = Math.max(chase.comboTimer ?? 0, timerSeconds);
+  chase.comboLabel = label;
+  chase.comboCashBonus = Math.round((chase.comboScore ?? 0) * 0.25);
+  return pts;
+}
+
+function stepVehicleJumpRamps(
+  van: VehicleState,
+  chase: ChaseState,
+  dt: number
+): boolean {
+  const ramps = chase.ramps ?? [];
+  let jumpY = van.jumpY ?? 0;
+  let velY = van.verticalVelocity ?? 0;
+  let airtime = van.airtime ?? 0;
+  let landed = false;
+
+  const speedAbs = Math.abs(van.speed);
+  let onRamp = false;
+
+  if (velY <= 0.1 && airtime <= 0.01) {
+    for (const r of ramps) {
+      const halfW = r.width * 0.5 + 0.65;
+      const halfL = r.length * 0.5;
+      const zBack = r.z + halfL;
+      const zFront = r.z - halfL;
+      if (
+        Math.abs(van.position.x - r.x) <= halfW &&
+        van.position.z <= zBack &&
+        van.position.z >= zFront - 1.5
+      ) {
+        onRamp = true;
+        const frac = Math.max(0, Math.min(1, (zBack - van.position.z) / Math.max(1, r.length)));
+        jumpY = Math.max(jumpY, frac * r.height);
+        van.bodyPitch = Math.max(van.bodyPitch, 0.24);
+        // Launch into real airtime at the upper lip of the ramp!
+        if (frac >= 0.78 && speedAbs > 10.0) {
+          const speedScale = Math.max(0.8, Math.min(1.35, speedAbs / 26.0));
+          velY = r.launchSpeedY * speedScale;
+          van.jumpZ = van.position.z;
+          airtime = 0.02;
+        }
+        break;
+      }
+    }
+  }
+
+  if (velY > 0 || (jumpY > 0 && !onRamp)) {
+    velY -= GRAVITY * dt;
+    jumpY += velY * dt;
+    airtime += dt;
+    chase.airtimeTotal = (chase.airtimeTotal ?? 0) + dt;
+    van.bodyPitch = Math.max(-0.22, Math.min(0.28, velY * 0.025));
+
+    if (jumpY <= 0) {
+      jumpY = 0;
+      velY = 0;
+      if (airtime >= 0.22) {
+        landed = true;
+        const pts = addChaseCombo(
+          chase,
+          Math.round(airtime * 550),
+          'BIG AIR BONUS',
+          true,
+          4.8
+        );
+        van.nitro = Math.min(100, van.nitro + 18);
+        chase.cameraShake = Math.min(1, chase.cameraShake + 0.55);
+        chase.eventToast = `BIG AIR! ${airtime.toFixed(1)}s (+${pts} PTS • +18% NOS)`;
+        chase.eventToastTimer = 2.4;
+      }
+      airtime = 0;
+    }
+  } else if (!onRamp) {
+    jumpY = 0;
+    velY = 0;
+    airtime = 0;
+  }
+
+  van.jumpY = jumpY;
+  van.verticalVelocity = velY;
+  van.airtime = airtime;
+  van.position.y = jumpY;
+  return landed;
+}
+
+function createInterceptor(
+  id: string,
+  label: string,
+  x: number,
+  z: number,
+  yaw: number,
+  faction: Faction
+): VehicleState {
+  return {
+    id,
+    label,
+    kind: 'interceptor',
+    faction,
+    position: { x, y: 0, z },
+    velocity: { x: 0, y: 0, z: 0 },
+    yaw,
+    speed: 0,
+    lateralSpeed: 0,
+    steerAngle: 0,
+    bodyRoll: 0,
+    bodyPitch: 0,
+    gear: 1,
+    rpm: 0.2,
+    nitro: 50,
+    boosting: false,
+    drifting: false,
+    spikePenaltyTimer: 0,
+    width: 2.1,
+    length: 4.25,
+    health: 120,
+    maxHealth: 120,
+    alive: true,
+    sirenOn: true,
+    hitFlashTimer: 0,
+    fireCooldown: 0.7,
+    loopWaypointIdx: 0,
+  };
+}
+
+function computeGearAndRpm(speedAbs: number): { gear: number; rpm: number } {
+  const thresholds = [0, 8, 15, 22, 29, 36, 48];
+  for (let g = 1; g <= 6; g++) {
+    if (speedAbs <= thresholds[g] || g === 6) {
+      const lo = thresholds[g - 1];
+      const hi = thresholds[g];
+      const frac = Math.max(0.18, Math.min(1, (speedAbs - lo) / Math.max(1, hi - lo)));
+      return { gear: g, rpm: frac };
+    }
+  }
+  return { gear: 6, rpm: 0.95 };
+}
+
+/**
+ * Steps the Need-for-Speed: Hot Pursuit 850m Highway Chase at fixed 60 Hz.
+ */
+export function stepGetawayChase(
+  chase: ChaseState,
+  intent: InputIntent,
+  map: MapData,
+  dt: number,
+  tick: number,
+  rand: () => number,
+  gunnerAmmoState: {
+    ammo: number;
+    magSize: number;
+    reserveAmmo: number;
+    reloading: boolean;
+    fireCooldown: number;
+  },
+  spotlightOverride: Vec2 | null = null
+): ChaseStepResult {
+  const result: ChaseStepResult = {
+    outcome: 'none',
+    reason: '',
+    firedShots: [],
+    gunnerHitFeedback: null,
+    sirenPulse: tick % 85 === 0,
+    nosJustTriggered: false,
+    takedownTriggered: false,
+    nearMissTriggered: false,
+    spikeHitTriggered: false,
+    jumpLandedTriggered: false,
+    comboCashBonus: chase.comboCashBonus ?? 0,
+  };
+
+  if (!chase.active) return result;
+
+  // 1.2s Takedown / Bust Slow-Mo Cinematic time dilation
+  let simDt = dt;
+  if ((chase.cinematicTimer ?? 0) > 0) {
+    chase.cinematicTimer = Math.max(0, (chase.cinematicTimer ?? 0) - dt);
+    simDt = dt * 0.28;
+    if (chase.cinematicTimer <= 0) {
+      chase.cinematicKind = null;
+      chase.cinematicTarget = null;
+    }
+  }
+
+  // Combo multiplier decay timer
+  if ((chase.comboTimer ?? 0) > 0) {
+    chase.comboTimer = Math.max(0, (chase.comboTimer ?? 0) - dt);
+    if (chase.comboTimer <= 0) {
+      chase.comboMult = 1;
+      chase.comboLabel = null;
+    }
+  }
+
+  if (chase.eventToastTimer > 0) {
+    chase.eventToastTimer = Math.max(0, chase.eventToastTimer - dt);
+    if (chase.eventToastTimer <= 0) chase.eventToast = null;
+  }
+  if (chase.empShockTimer > 0) {
+    chase.empShockTimer = Math.max(0, chase.empShockTimer - simDt);
+  }
+
+  if (intent.seatSwapPressed) {
+    chase.seat = chase.seat === 'driver' ? 'gunner' : 'driver';
+    chase.eventToast =
+      chase.seat === 'gunner'
+        ? 'GUNNER SEAT — AI WHEELMAN ENGAGED!'
+        : 'DRIVER SEAT — FULL CONTROL!';
+    chase.eventToastTimer = 2.0;
+  }
+
+  const van = chase.vehicles.find((v) => v.kind === 'getaway_van');
+  if (!van) return result;
+
+  const solidColliders: AABB[] = [
+    ...map.roadColliders,
+    {
+      id: 'veh_compound_core',
+      minX: -20.2,
+      maxX: 11.2,
+      minY: 0,
+      maxY: 3.2,
+      minZ: -20.2,
+      maxZ: 20.2,
+      kind: 'wall',
+      blocksSight: true,
+      blocksMovement: true,
+    },
+    {
+      id: 'veh_compound_se',
+      minX: 11.2,
+      maxX: 20.2,
+      minY: 0,
+      maxY: 3.2,
+      minZ: -11.2,
+      maxZ: 20.2,
+      kind: 'wall',
+      blocksSight: true,
+      blocksMovement: true,
+    },
+  ];
+
+  // Activate Heat 3+ Police Roadblocks (paired parked cruiser barriers + tight high-speed gap)
+  const roadblocks = chase.roadblocks ?? [];
+  let roadblockAheadWarning = false;
+  for (const rb of roadblocks) {
+    rb.active = chase.heatLevel >= rb.heatRequired;
+    if (!rb.active) continue;
+    const distAhead = van.position.z - rb.z;
+    if (distAhead > -4 && distAhead < 85) {
+      roadblockAheadWarning = true;
+    }
+    solidColliders.push(
+      {
+        id: `${rb.id}_left`,
+        minX: rb.leftCruiser.x - 2.3,
+        maxX: rb.leftCruiser.x + 2.3,
+        minY: 0,
+        maxY: 1.8,
+        minZ: rb.leftCruiser.z - 1.25,
+        maxZ: rb.leftCruiser.z + 1.25,
+        kind: 'road_block',
+        blocksSight: true,
+        blocksMovement: true,
+      },
+      {
+        id: `${rb.id}_right`,
+        minX: rb.rightCruiser.x - 2.3,
+        maxX: rb.rightCruiser.x + 2.3,
+        minY: 0,
+        maxY: 1.8,
+        minZ: rb.rightCruiser.z - 1.25,
+        maxZ: rb.rightCruiser.z + 1.25,
+        kind: 'road_block',
+        blocksSight: true,
+        blocksMovement: true,
+      }
+    );
+  }
+  chase.roadblockWarning = roadblockAheadWarning;
+
+  for (const v of chase.vehicles) {
+    if (v.hitFlashTimer > 0) v.hitFlashTimer = Math.max(0, v.hitFlashTimer - simDt);
+    if (v.fireCooldown > 0) v.fireCooldown = Math.max(0, v.fireCooldown - simDt);
+    if (v.spikePenaltyTimer > 0) v.spikePenaltyTimer = Math.max(0, v.spikePenaltyTimer - simDt);
+  }
+
+  // 1. Update Getaway Van (Human NFS Driver OR AI Wheelman in Gunner Seat)
+  const wasBoosting = van.boosting;
+  if (chase.seat === 'driver') {
+    stepHumanDrivenNFS(van, intent, chase, solidColliders, simDt);
+  } else {
+    stepAIWheelmanVehicle(van, map.roadLoopWaypoints, solidColliders, chase, simDt);
+
+    // Gunner 360-degree carbine fire from roof mount
+    if (
+      (intent.fireHeld || intent.fireJustPressed) &&
+      !gunnerAmmoState.reloading &&
+      gunnerAmmoState.fireCooldown <= 0 &&
+      gunnerAmmoState.ammo > 0
+    ) {
+      gunnerAmmoState.ammo--;
+      gunnerAmmoState.fireCooldown = 0.115;
+
+      const origin: Vec3 = { x: van.position.x, y: 2.15 + (van.jumpY ?? 0), z: van.position.z };
+      const jitterYaw = (rand() - 0.5) * 0.024;
+      const jitterPitch = (rand() - 0.5) * 0.02;
+      const dir = forwardFromYawPitch(intent.yaw + jitterYaw, intent.pitch + jitterPitch);
+
+      const shot = raycastVehicleShot(origin, dir, 105, van.id, solidColliders, chase.vehicles);
+      let dmg = 0;
+      let destroyed = false;
+      if (shot.hitVehicle && shot.hitVehicle.alive && shot.hitVehicle.kind === 'interceptor') {
+        dmg = 28;
+        shot.hitVehicle.health = Math.max(0, shot.hitVehicle.health - dmg);
+        shot.hitVehicle.hitFlashTimer = 0.14;
+        if (shot.hitVehicle.health <= 0) {
+          shot.hitVehicle.alive = false;
+          shot.hitVehicle.sirenOn = false;
+          shot.hitVehicle.speed *= 0.2;
+          destroyed = true;
+          chase.takedowns++;
+          van.nitro = Math.min(100, van.nitro + 40);
+          const pts = addChaseCombo(chase, 600, 'TAKEDOWN STREAK', true, 5.0);
+          chase.cinematicTimer = CINEMATIC_DURATION;
+          chase.cinematicKind = 'takedown';
+          chase.cinematicTarget = {
+            x: shot.hitVehicle.position.x,
+            y: 1.25,
+            z: shot.hitVehicle.position.z,
+          };
+          chase.eventToast = `ENFORCER TAKEDOWN! +${pts} PTS (+40% NOS)`;
+          chase.eventToastTimer = 2.6;
+          result.takedownTriggered = true;
+        }
+        result.gunnerHitFeedback = { hit: true, killed: destroyed };
+      }
+
+      result.firedShots.push({
+        shooterId: van.id,
+        shooterFaction: van.faction,
+        origin,
+        end: shot.end,
+        hitVehicleId: shot.hitVehicle ? shot.hitVehicle.id : null,
+        damage: dmg,
+        destroyed,
+      });
+    }
+  }
+
+  // Launch Ramps & Airtime Physics
+  if (stepVehicleJumpRamps(van, chase, simDt)) {
+    result.jumpLandedTriggered = true;
+  }
+
+  // Sustained Drift Combo Accumulation
+  if (van.drifting && (van.jumpY ?? 0) <= 0.1) {
+    const driftPts = Math.round((130 + Math.abs(van.lateralSpeed) * 18) * (chase.comboMult ?? 1) * simDt);
+    if (driftPts > 0) {
+      chase.comboScore = (chase.comboScore ?? 0) + driftPts;
+      chase.comboTimer = Math.max(chase.comboTimer ?? 0, 3.2);
+      chase.comboLabel = chase.comboLabel ?? 'DRIFT COMBO';
+      chase.comboCashBonus = Math.round((chase.comboScore ?? 0) * 0.25);
+      if (tick % 75 === 0) {
+        chase.comboMult = Math.min(8, (chase.comboMult ?? 1) + 1);
+      }
+    }
+  }
+
+  if (van.boosting && !wasBoosting) {
+    result.nosJustTriggered = true;
+  }
+
+  // Spike Strip & Roadblock Spike-Lane Hazard Check (airborne vans jump cleanly over spikes!)
+  const vanGroundedForSpikes = (van.jumpY ?? 0) < 0.4;
+  if (vanGroundedForSpikes) {
+    for (const sp of chase.spikeStrips) {
+      if (
+        !sp.triggered &&
+        van.position.x >= sp.minX - 0.9 &&
+        van.position.x <= sp.maxX + 0.9 &&
+        van.position.z >= sp.minZ - 1.4 &&
+        van.position.z <= sp.maxZ + 1.4
+      ) {
+        sp.triggered = true;
+        van.spikePenaltyTimer = 2.4;
+        van.speed *= 0.58;
+        chase.cameraShake = 0.75;
+        chase.eventToast = 'SPIKE STRIP HIT! TIRE DAMAGE — SPEED REDUCED!';
+        chase.eventToastTimer = 2.6;
+        result.spikeHitTriggered = true;
+      }
+    }
+    for (const rb of roadblocks) {
+      if (!rb.active || rb.spikeLane.triggered) continue;
+      const sl = rb.spikeLane;
+      if (
+        van.position.x >= sl.minX - 0.9 &&
+        van.position.x <= sl.maxX + 0.9 &&
+        van.position.z >= sl.minZ - 1.4 &&
+        van.position.z <= sl.maxZ + 1.4
+      ) {
+        sl.triggered = true;
+        van.spikePenaltyTimer = 2.4;
+        van.speed *= 0.56;
+        chase.cameraShake = 0.8;
+        chase.eventToast = 'ROADBLOCK SPIKE LANE HIT! HIT [SHIFT] NOS TO RECOVER!';
+        chase.eventToastTimer = 2.6;
+        result.spikeHitTriggered = true;
+      }
+    }
+  }
+
+  // 2. Update AI Enforcer Interceptor Cruisers (Aggressive side-by-side PIT/flank + EMP lock at Heat 4-5!)
+  const currentRunDist = Math.max(0, -16 - van.position.z);
+  let interceptorsClose = 0;
+  let empLocking = false;
+  for (let i = 0; i < chase.vehicles.length; i++) {
+    const v = chase.vehicles[i];
+    if (v.kind !== 'interceptor') continue;
+    if (!v.alive) {
+      v.speed *= Math.pow(0.08, simDt);
+      v.position.x += v.velocity.x * simDt * 0.25;
+      v.position.z += v.velocity.z * simDt * 0.25;
+      continue;
+    }
+
+    stepInterceptorAI(v, van, chase.vehicles, solidColliders, simDt, i, tick, currentRunDist);
+
+    const distToVan = Math.hypot(van.position.x - v.position.x, van.position.z - v.position.z);
+    if (distToVan < BUSTED_RANGE) {
+      interceptorsClose++;
+    }
+    if (chase.heatLevel >= 4 && distToVan < 19.0 && distToVan > 4.5) {
+      empLocking = true;
+    }
+
+    if (currentRunDist >= BREAKOUT_GRACE_DIST && distToVan < 30 && distToVan > 5.0 && v.fireCooldown <= 0) {
+      // Slightly higher Enforcer pressure when player leaves wheel to AI Wheelman in Gunner seat
+      const gunnerPressure = chase.seat === 'gunner';
+      v.fireCooldown = gunnerPressure ? 0.52 + rand() * 0.34 : 0.72 + rand() * 0.48;
+      const origin: Vec3 = { x: v.position.x, y: 1.55, z: v.position.z };
+      const dx = van.position.x - origin.x;
+      const dy = 1.15 + (van.jumpY ?? 0) - origin.y;
+      const dz = van.position.z - origin.z;
+      const spread = gunnerPressure ? 0.08 : 0.11;
+      const aimYaw = yawFromDelta(dx, dz) + (rand() - 0.5) * spread;
+      const aimPitch = Math.atan2(dy, Math.max(1, distToVan)) + (rand() - 0.5) * 0.05;
+      const dir = forwardFromYawPitch(aimYaw, aimPitch);
+      const shot = raycastVehicleShot(origin, dir, 42, v.id, solidColliders, chase.vehicles);
+      let dmg = 0;
+      if (shot.hitVehicle && shot.hitVehicle.id === van.id) {
+        dmg = gunnerPressure ? 12 : 8;
+        van.health = Math.max(0, van.health - dmg);
+        van.hitFlashTimer = 0.12;
+      }
+      result.firedShots.push({
+        shooterId: v.id,
+        shooterFaction: v.faction,
+        origin,
+        end: shot.end,
+        hitVehicleId: shot.hitVehicle ? shot.hitVehicle.id : null,
+        damage: dmg,
+        destroyed: van.health <= 0,
+      });
+    }
+  }
+
+  // EMP Lock-On Escalation (Heat 4-5)
+  if (empLocking) {
+    chase.empLockProgress = Math.min(100, chase.empLockProgress + 28 * simDt);
+    if (chase.empLockProgress >= 100) {
+      chase.empLockProgress = 0;
+      chase.empShockTimer = 1.6;
+      van.speed *= 0.62;
+      chase.cameraShake = 0.85;
+      chase.eventToast = 'EMP HIT! ELECTRICAL SURGE — USE NOS TO RECOVER!';
+      chase.eventToastTimer = 2.6;
+      result.spikeHitTriggered = true;
+    }
+  } else {
+    chase.empLockProgress = Math.max(0, chase.empLockProgress - 35 * simDt);
+  }
+
+  // 2b. Live Normie Commuter Traffic + High-Speed NEAR MISS detection (+15% NOS + Combo Multiplier!)
+  const nearMiss = stepCivilianTraffic(chase, van, solidColliders, simDt, rand);
+  if (nearMiss) {
+    chase.nearMisses++;
+    van.nitro = Math.min(100, van.nitro + 15);
+    const pts = addChaseCombo(chase, 250, 'NEAR MISS CHAIN', true, 4.6);
+    chase.eventToast = `NEAR MISS x${chase.comboMult ?? 1}! +${pts} PTS (+15% NOS)`;
+    chase.eventToastTimer = 1.8;
+    result.nearMissTriggered = true;
+  }
+
+  // 3. Vehicle-vs-Vehicle Collisions & NFS High-Speed Ram TAKEDOWNS!
+  const colRes = resolveVehicleCollisions(chase.vehicles, van);
+  if (colRes.rammed) {
+    chase.cameraShake = Math.min(1, chase.cameraShake + (colRes.pitNudge ? 0.34 : 0.48));
+  }
+  if (colRes.takedownLabel) {
+    chase.takedowns++;
+    van.nitro = Math.min(100, van.nitro + 40);
+    chase.cameraShake = 0.9;
+    const pts = addChaseCombo(chase, 600, 'TAKEDOWN STREAK', true, 5.0);
+    chase.cinematicTimer = CINEMATIC_DURATION;
+    chase.cinematicKind = 'takedown';
+    chase.cinematicTarget = colRes.takedownTarget ?? {
+      x: van.position.x,
+      y: 1.25,
+      z: van.position.z - 4,
+    };
+    chase.eventToast = `TAKEDOWN! ${colRes.takedownLabel} DISABLED (+${pts} PTS • +40% NOS)`;
+    chase.eventToastTimer = 2.8;
+    result.takedownTriggered = true;
+  }
+  chase.cameraShake = Math.max(0, chase.cameraShake - dt * 2.4);
+
+  // 3b. 4-Act Paced Escape Route (CITY -> HIGHWAY -> TUNNEL -> BRIDGE FINALE) & Heat 1->5 Escalation
+  const runDist = Math.max(0, -16 - van.position.z);
+  const totalRun = Math.max(1, -16 - chase.escapeZone.maxZ);
+  chase.progressPercent = Math.max(0, Math.min(100, (runDist / totalRun) * 100));
+
+  const prevAct: ChaseActName = chase.actName ?? 'CITY';
+  let nextAct: ChaseActName = 'CITY';
+
+  if (runDist < 204) {
+    nextAct = 'CITY';
+    chase.sequenceBeat = 'BREAKOUT';
+    chase.heatLevel = Math.max(chase.heatLevel, 2);
+  } else if (runDist < 444) {
+    nextAct = 'HIGHWAY';
+    chase.sequenceBeat = 'ROADBLOCK_GAUNTLET';
+    chase.heatLevel = Math.max(chase.heatLevel, 3);
+  } else if (runDist < 664) {
+    nextAct = 'TUNNEL';
+    chase.sequenceBeat = 'CHOPPER_INTERCEPT';
+    chase.heatLevel = Math.max(chase.heatLevel, 4);
+    if (!chase.heavySpawned) {
+      chase.heavySpawned = true;
+      const defFac: Faction = van.faction === 'order' ? 'outlaw' : 'order';
+      const heavy = createInterceptor(
+        'veh_heavy_swat',
+        'SWAT HEAVY ENFORCER',
+        van.position.x > 0 ? -9.0 : 9.0,
+        van.position.z - 62,
+        0,
+        defFac
+      );
+      heavy.maxHealth = 190;
+      heavy.health = 190;
+      heavy.width = 2.45;
+      heavy.length = 4.9;
+      chase.vehicles.push(heavy);
+      chase.eventToast = 'ACT 3: TUNNEL — HEAT 4 CHOPPER & SWAT HEAVY INBOUND!';
+      chase.eventToastTimer = 3.2;
+    }
+  } else {
+    nextAct = 'BRIDGE FINALE';
+    chase.sequenceBeat = 'FINAL_SPRINT';
+    chase.heatLevel = 5;
+  }
+
+  chase.actName = nextAct;
+  if (nextAct !== prevAct && nextAct !== 'TUNNEL') {
+    if (nextAct === 'HIGHWAY') {
+      chase.eventToast = 'ACT 2: HIGHWAY — HEAT 3 POLICE ROADBLOCKS & SPIKE LANES AHEAD!';
+      chase.eventToastTimer = 3.0;
+    } else if (nextAct === 'BRIDGE FINALE') {
+      chase.eventToast = 'ACT 4: BRIDGE FINALE — HIT THE MEGA-RAMP INTO THE ESCAPE TUNNEL!';
+      chase.eventToastTimer = 3.2;
+    }
+  }
+
+  // Heat 4+ Police Chopper + Sweeping Ground Spotlight (or Active Spectator override!)
+  const sweepT = tick * 0.038;
+  const spotTarget: Vec2 = spotlightOverride
+    ? { x: spotlightOverride.x, z: spotlightOverride.z }
+    : {
+        x: van.position.x + Math.sin(sweepT) * 7.5,
+        z: van.position.z - 14.0 + Math.cos(sweepT * 0.7) * 5.0,
+      };
+  chase.spotlightPos = spotTarget;
+
+  const chopperActive = chase.heatLevel >= 4;
+  chase.chopperWarning = chopperActive;
+  if (!chase.chopper) {
+    chase.chopper = createInitialChopper(van.position);
+  }
+  chase.chopper.active = chopperActive;
+  const targetChopperX = van.position.x + Math.sin(sweepT * 0.55) * 9.5;
+  const targetChopperY = 22.5 + Math.sin(sweepT * 0.9) * 1.4;
+  const targetChopperZ = van.position.z - 18.0 + Math.cos(sweepT * 0.4) * 5.0;
+  const chLerp = Math.min(1, simDt * 3.2);
+  chase.chopper.pos.x += (targetChopperX - chase.chopper.pos.x) * chLerp;
+  chase.chopper.pos.y += (targetChopperY - chase.chopper.pos.y) * chLerp;
+  chase.chopper.pos.z += (targetChopperZ - chase.chopper.pos.z) * chLerp;
+  chase.chopper.spotlightTarget = { x: spotTarget.x, z: spotTarget.z };
+  chase.chopper.yaw = yawFromDelta(
+    spotTarget.x - chase.chopper.pos.x,
+    spotTarget.z - chase.chopper.pos.z
+  );
+
+  // 4. Busted Meter & Escape Tunnel Win/Loss (breakout grace prevents unfair instant-busted locks at start)
+  if (runDist >= BREAKOUT_GRACE_DIST && interceptorsClose > 0 && Math.abs(van.speed) < BUSTED_MAX_SPEED) {
+    chase.bustedProgress = Math.min(100, chase.bustedProgress + (16 + interceptorsClose * 10) * simDt);
+  } else {
+    chase.bustedProgress = Math.max(0, chase.bustedProgress - 26 * simDt);
+  }
+
+  const ez = chase.escapeZone;
+  const ezCx = (ez.minX + ez.maxX) / 2;
+  const ezCz = (ez.minZ + ez.maxZ) / 2;
+  chase.distanceToEscape = Math.hypot(ezCx - van.position.x, ezCz - van.position.z);
+  result.comboCashBonus = chase.comboCashBonus ?? 0;
+
+  if (
+    van.position.x >= ez.minX &&
+    van.position.x <= ez.maxX &&
+    van.position.z >= ez.minZ &&
+    van.position.z <= ez.maxZ
+  ) {
+    const bonus = chase.comboCashBonus ?? 0;
+    result.outcome = 'escaped';
+    result.reason = `BRIDGE FINALE ESCAPE — ${chase.takedowns} TAKEDOWNS • ${chase.nearMisses} NEAR MISSES • +$${bonus} COMBO BONUS`;
+  } else if (chase.bustedProgress >= 100) {
+    chase.cinematicTimer = CINEMATIC_DURATION;
+    chase.cinematicKind = 'busted';
+    chase.cinematicTarget = { x: van.position.x, y: 1.2, z: van.position.z };
+    result.outcome = 'busted';
+    result.reason = 'BUSTED — GETAWAY VAN BOXED IN BY ENFORCER INTERCEPTORS';
+  } else if (van.health <= 0) {
+    van.alive = false;
+    chase.cinematicTimer = CINEMATIC_DURATION;
+    chase.cinematicKind = 'busted';
+    chase.cinematicTarget = { x: van.position.x, y: 1.2, z: van.position.z };
+    result.outcome = 'busted';
+    result.reason = 'WRECKED — GETAWAY VAN DISABLED BY PURSUIT';
+  }
+
+  return result;
+}
+
+/**
+ * True Need-for-Speed arcade-sim handling:
+ * - Velocity decomposed into forwardSpeed + lateralSpeed (real tire slip angle!)
+ * - Handbrake Drift (`Space`) loosens rear lateral grip, boosts yaw turn-in, and recharges NOS!
+ * - Nitrous Boost (`Shift`) surges acceleration & top speed up to ~160 KM/H!
+ * - Suspension bodyRoll & bodyPitch for responsive physical car feel.
+ */
+function stepHumanDrivenNFS(
+  v: VehicleState,
+  intent: InputIntent,
+  chase: ChaseState,
+  colliders: AABB[],
+  dt: number
+): void {
+  const throttle = intent.moveForward;
+  const steerInput = -intent.moveRight; // +1 left (A), -1 right (D)
+
+  const wasBoosting = v.boosting;
+  const wantsNos = intent.sprint && v.nitro > 1 && throttle > 0.1 && chase.empShockTimer <= 0;
+  v.boosting = wantsNos;
+  if (wantsNos) {
+    v.nitro = Math.max(0, v.nitro - 23 * dt);
+  }
+
+  // Decompose current 2D velocity into car's local forward & right axes
+  const fwd = forwardFromYawPitch(v.yaw, 0);
+  const right = rightFromYaw(v.yaw);
+  let fwdSpeed = v.velocity.x * fwd.x + v.velocity.z * fwd.z;
+  let latSpeed = v.velocity.x * right.x + v.velocity.z * right.z;
+
+  const spikeMult = v.spikePenaltyTimer > 0 ? 0.62 : 1.0;
+  const empMult = chase.empShockTimer > 0 ? 0.68 : 1.0;
+  const maxSpd = (wantsNos ? VAN_NOS_MAX_SPEED : VAN_MAX_SPEED) * spikeMult * empMult;
+  const lowEndTorque = wantsNos && fwdSpeed < 24 ? 1.2 : 1.0;
+  const accel = (wantsNos ? VAN_NOS_ACCEL : VAN_ACCEL) * lowEndTorque * spikeMult * empMult;
+
+  // Instant NOS ignition torque kick for punchy Need-for-Speed boost launch!
+  if (wantsNos && !wasBoosting && fwdSpeed >= -1.0) {
+    fwdSpeed = Math.min(maxSpd, fwdSpeed + 3.2 * spikeMult * empMult);
+  }
+
+  let targetPitch = 0;
+  if (throttle > 0.1) {
+    fwdSpeed = Math.min(maxSpd, fwdSpeed + accel * throttle * dt);
+    targetPitch = wantsNos ? 0.062 : 0.03; // rear squat under power
+  } else if (throttle < -0.1) {
+    if (fwdSpeed > 0.6) {
+      fwdSpeed = Math.max(0, fwdSpeed - VAN_BRAKE * dt);
+      targetPitch = -0.048; // nose dive under braking
+    } else {
+      fwdSpeed = Math.max(-VAN_REVERSE_MAX, fwdSpeed + VAN_ACCEL * 0.72 * throttle * dt);
+    }
+  } else {
+    fwdSpeed *= Math.pow(0.58, dt);
+    if (Math.abs(fwdSpeed) < 0.08) fwdSpeed = 0;
+  }
+
+  // Subtle high-speed cruising NOS trickle so players always build momentum on straights
+  if (!wantsNos && Math.abs(fwdSpeed) > 22.0) {
+    v.nitro = Math.min(100, v.nitro + 2.2 * dt);
+  }
+
+  // Pre-turn world velocity for true tire slip-angle re-projection
+  const preWorldVx = fwd.x * fwdSpeed + right.x * latSpeed;
+  const preWorldVz = fwd.z * fwdSpeed + right.z * latSpeed;
+
+  // Steering, Drift Initiation & Counter-Steer Snap dynamics
+  const speedRatio = Math.min(1, Math.abs(fwdSpeed) / 5.5);
+  const reverseSign = fwdSpeed >= -0.05 ? 1 : -1;
+  const handbraking = intent.handbrake && Math.abs(fwdSpeed) > 6.5;
+  const counterSteering = Math.abs(latSpeed) > 1.5 && steerInput * latSpeed < -0.12;
+  const inDrift = handbraking || (v.drifting && Math.abs(latSpeed) > 2.0 && Math.abs(fwdSpeed) > 8.0);
+
+  const targetSteer = steerInput * (counterSteering ? 0.64 : 0.58);
+  const steerLerpRate = counterSteering ? 18 : 13;
+  v.steerAngle += (targetSteer - v.steerAngle) * Math.min(1, dt * steerLerpRate);
+
+  const turnMult = handbraking
+    ? 1.56
+    : counterSteering
+      ? 1.38
+      : inDrift
+        ? 1.24
+        : wantsNos
+          ? 0.88
+          : 1.0;
+  const yawDelta = v.steerAngle * VAN_TURN_RATE * turnMult * speedRatio * reverseSign * dt;
+  v.yaw += yawDelta;
+
+  // Gentle self-aligning caster torque when releasing steer out of a drift so the car settles straight
+  if (!handbraking && Math.abs(steerInput) < 0.1 && Math.abs(latSpeed) > 0.8 && fwdSpeed > 6.0) {
+    v.yaw -= Math.sign(latSpeed) * Math.min(Math.abs(latSpeed) * 0.08, 0.85) * dt;
+  }
+
+  // Re-project pre-turn world velocity onto new heading (scaled by grip vs drift slip transfer)
+  const newFwd = forwardFromYawPitch(v.yaw, 0);
+  const newRight = rightFromYaw(v.yaw);
+  const rawProjFwd = preWorldVx * newFwd.x + preWorldVz * newFwd.z;
+  const rawProjLat = preWorldVx * newRight.x + preWorldVz * newRight.z;
+  const slipTransfer = handbraking ? 1.0 : counterSteering ? 0.25 : inDrift ? 0.62 : 0.3;
+  let projFwd = fwdSpeed + (rawProjFwd - fwdSpeed) * slipTransfer;
+  let projLat = latSpeed + (rawProjLat - latSpeed) * slipTransfer;
+
+  // Controlled power-slide tail kick on handbrake without killing forward momentum
+  if (handbraking) {
+    projFwd *= Math.pow(0.88, dt);
+    projLat += steerInput * Math.abs(projFwd) * 0.28 * dt;
+  }
+
+  // Arcade-sim lateral grip: silky drift slip, crisp counter-steer snap, rail-sharp grip cruising
+  const gripDamp = handbraking ? 2.6 : counterSteering ? 10.5 : inDrift ? 3.8 : 11.5;
+  const prevLatAbs = Math.abs(projLat);
+  projLat *= Math.exp(-gripDamp * dt);
+
+  // Counter-steer exit drive boost: snapping out of an S-curve converts lateral slip into forward surge!
+  if (counterSteering && throttle > 0.1 && projFwd > 6.0) {
+    const scrubbedLat = Math.max(0, prevLatAbs - Math.abs(projLat));
+    projFwd = Math.min(maxSpd, projFwd + scrubbedLat * 0.32);
+  }
+
+  // Cap max slip angle so the van holds heroic wide drifts without spinning out uncontrollably
+  const maxLatSlip = Math.min(13.5, Math.max(4.5, Math.abs(projFwd) * 0.48));
+  if (Math.abs(projLat) > maxLatSlip) {
+    projLat = Math.sign(projLat) * maxLatSlip;
+  }
+
+  v.drifting = Math.abs(projLat) > 2.2 && Math.abs(projFwd) > 7.5;
+  if (v.drifting && !wantsNos) {
+    // Deep, high-speed drifts charge NOS faster!
+    const driftCharge = 15 + Math.min(14, Math.abs(projLat) * 1.4);
+    v.nitro = Math.min(100, v.nitro + driftCharge * dt);
+  }
+
+  v.speed = projFwd;
+  v.lateralSpeed = projLat;
+
+  // Smooth chassis suspension roll (lateral G + steering) & pitch
+  const latG = Math.max(-1, Math.min(1, projLat / 10));
+  const targetRoll = Math.max(
+    -0.15,
+    Math.min(0.15, -steerInput * speedRatio * 0.07 - latG * 0.095)
+  );
+  v.bodyRoll += (targetRoll - v.bodyRoll) * Math.min(1, dt * 11);
+  v.bodyPitch += (targetPitch - v.bodyPitch) * Math.min(1, dt * 11);
+
+  const gr = computeGearAndRpm(Math.abs(projFwd));
+  v.gear = gr.gear;
+  v.rpm = gr.rpm;
+
+  const vx = newFwd.x * projFwd + newRight.x * projLat;
+  const vz = newFwd.z * projFwd + newRight.z * projLat;
+  advanceVehicleVelocityWithCollision(v, vx, vz, colliders, dt);
+}
+
+function stepAIWheelmanVehicle(
+  v: VehicleState,
+  waypoints: Vec2[],
+  colliders: AABB[],
+  chase: ChaseState,
+  dt: number
+): void {
+  if (waypoints.length === 0) return;
+  const target = waypoints[Math.min(v.loopWaypointIdx, waypoints.length - 1)];
+  const dx = target.x - v.position.x;
+  const dz = target.z - v.position.z;
+  const dist = Math.hypot(dx, dz);
+
+  if (dist < 10.0 && v.loopWaypointIdx < waypoints.length - 1) {
+    v.loopWaypointIdx++;
+  }
+
+  const desiredYaw = yawFromDelta(dx, dz);
+  const diff = angleDiff(v.yaw, desiredYaw);
+  const turn = Math.max(-1, Math.min(1, diff * 1.9));
+  v.steerAngle = turn * 0.52;
+  v.boosting = false;
+  v.drifting = Math.abs(diff) > 0.45 && v.speed > 14;
+
+  // Conservative AI wheelman cruise (no NOS, respects spike/EMP penalties) so Driver <-> Gunner is real risk/reward
+  const spikeMult = v.spikePenaltyTimer > 0 ? 0.62 : 1.0;
+  const empMult = chase.empShockTimer > 0 ? 0.68 : 1.0;
+  const baseTargetSpeed = Math.abs(diff) > 0.65 ? 12.5 : 20.5;
+  const targetSpeed = baseTargetSpeed * spikeMult * empMult;
+  if (v.speed < targetSpeed) {
+    v.speed = Math.min(targetSpeed, v.speed + VAN_ACCEL * 0.72 * dt);
+  } else {
+    v.speed = Math.max(targetSpeed, v.speed - VAN_BRAKE * 0.65 * dt);
+  }
+
+  v.yaw += turn * VAN_TURN_RATE * Math.min(1, Math.abs(v.speed) / 4.0) * dt;
+  const gr = computeGearAndRpm(Math.abs(v.speed));
+  v.gear = gr.gear;
+  v.rpm = gr.rpm;
+  v.bodyRoll += (-turn * 0.07 - v.bodyRoll) * Math.min(1, dt * 8);
+
+  const fwd = forwardFromYawPitch(v.yaw, 0);
+  advanceVehicleVelocityWithCollision(v, fwd.x * v.speed, fwd.z * v.speed, colliders, dt);
+}
+
+function stepInterceptorAI(
+  v: VehicleState,
+  targetVan: VehicleState,
+  allVehicles: VehicleState[],
+  colliders: AABB[],
+  dt: number,
+  index: number,
+  tick: number,
+  runDist: number
+): void {
+  const vanFwd = forwardFromYawPitch(targetVan.yaw, 0);
+  const vanRight = rightFromYaw(targetVan.yaw);
+  const side = index % 2 === 0 ? -1 : 1;
+
+  // Breakout staging: cruise northbound ahead of the exit ramp until player leaves the bay
+  if (runDist < BREAKOUT_GRACE_DIST) {
+    const stageTargetX = side < 0 ? -10.5 : 12.5;
+    const stageTargetZ = Math.min(v.position.z - 18, targetVan.position.z - 26);
+    const dx = stageTargetX - v.position.x;
+    const dz = stageTargetZ - v.position.z;
+    const desiredYaw = yawFromDelta(dx, dz);
+    const diff = angleDiff(v.yaw, desiredYaw);
+    const turn = Math.max(-1, Math.min(1, diff * 1.8));
+    v.steerAngle = turn * 0.45;
+    v.boosting = false;
+    v.drifting = false;
+    const stageSpeed = 14.5 + (index % 2) * 2.0;
+    if (v.speed < stageSpeed) v.speed = Math.min(stageSpeed, v.speed + INTERCEPTOR_ACCEL * 0.7 * dt);
+    else v.speed = Math.max(stageSpeed, v.speed - VAN_BRAKE * 0.4 * dt);
+    v.yaw += turn * INTERCEPTOR_TURN_RATE * 0.8 * Math.min(1, Math.abs(v.speed) / 3.5) * dt;
+    const newFwd = forwardFromYawPitch(v.yaw, 0);
+    advanceVehicleVelocityWithCollision(v, newFwd.x * v.speed, newFwd.z * v.speed, colliders, dt);
+    return;
+  }
+
+  const relX = v.position.x - targetVan.position.x;
+  const relZ = v.position.z - targetVan.position.z;
+  const alongFwd = relX * vanFwd.x + relZ * vanFwd.z;
+  const distToVan = Math.hypot(relX, relZ);
+
+  // Side-by-side PIT / Flank / Rolling Roadblock target selection
+  const pitWave = Math.sin(tick * 0.032 + index * 2.1);
+  let fwdTarget: number;
+  let latTarget: number;
+  let desiredSpeed: number;
+
+  const rubberBandBoost = distToVan > 46 ? 1.28 : distToVan > 24 ? 1.14 : 1.0;
+  v.boosting = distToVan > 36;
+
+  if (alongFwd > -10.0 && alongFwd < 7.5 && distToVan < 24.0) {
+    // Phase B: Side-by-side Flank & periodic PIT nudge into van's rear quarter!
+    const executePit = pitWave > 0.35 && Math.abs(targetVan.speed) > 10.0;
+    fwdTarget = executePit ? -1.6 : 0.6;
+    latTarget = executePit ? side * 1.65 : side * 3.85;
+    desiredSpeed = Math.max(16.0, Math.abs(targetVan.speed) + (executePit ? 3.8 : 2.6));
+  } else if (alongFwd >= 7.5 && distToVan < 38.0) {
+    // Phase C: Rolling roadblock / flank weave ahead of the van
+    fwdTarget = 10.0;
+    latTarget = side * 2.5;
+    desiredSpeed = Math.max(14.5, Math.abs(targetVan.speed) * 0.92);
+  } else {
+    // Phase A: Aggressive rubber-band catch-up into flank lane
+    const leadDist = Math.min(14.0, Math.abs(targetVan.speed) * 0.42);
+    fwdTarget = leadDist - 3.0;
+    latTarget = side * 3.9;
+    desiredSpeed = INTERCEPTOR_MAX_SPEED * rubberBandBoost;
+  }
+
+  const aimX = Math.max(
+    -20.0,
+    Math.min(20.0, targetVan.position.x + vanFwd.x * fwdTarget + vanRight.x * latTarget)
+  );
+  const aimZ = targetVan.position.z + vanFwd.z * fwdTarget + vanRight.z * latTarget;
+
+  let dx = aimX - v.position.x;
+  let dz = aimZ - v.position.z;
+
+  // Apply interceptor-to-interceptor separation BEFORE computing desiredYaw so cruisers flank cleanly
+  for (const other of allVehicles) {
+    if (other.id === v.id || !other.alive || other.kind !== 'interceptor') continue;
+    const ox = v.position.x - other.position.x;
+    const oz = v.position.z - other.position.z;
+    const od = Math.hypot(ox, oz);
+    if (od < 5.5 && od > 0.01) {
+      const repulse = ((5.5 - od) / 5.5) * 9.0;
+      dx += (ox / od) * repulse;
+      dz += (oz / od) * repulse;
+    }
+  }
+
+  const fwd = forwardFromYawPitch(v.yaw, 0);
+  const probeOrigin: Vec3 = { x: v.position.x, y: 1.0, z: v.position.z };
+  let blockedFront = false;
+  for (const c of colliders) {
+    const t = raycastAABB(probeOrigin, fwd, c, 12.5);
+    if (t !== null) {
+      blockedFront = true;
+      break;
+    }
+  }
+
+  let desiredYaw = yawFromDelta(dx, dz);
+  if (blockedFront) {
+    const leftDir = forwardFromYawPitch(v.yaw + 0.58, 0);
+    const rightDir = forwardFromYawPitch(v.yaw - 0.58, 0);
+    let leftHit = 16;
+    let rightHit = 16;
+    for (const c of colliders) {
+      const tl = raycastAABB(probeOrigin, leftDir, c, 16);
+      const tr = raycastAABB(probeOrigin, rightDir, c, 16);
+      if (tl !== null && tl < leftHit) leftHit = tl;
+      if (tr !== null && tr < rightHit) rightHit = tr;
+    }
+    desiredYaw = v.yaw + (leftHit >= rightHit ? 0.92 : -0.92);
+  }
+
+  const diff = angleDiff(v.yaw, desiredYaw);
+  const turn = Math.max(-1, Math.min(1, diff * 2.2));
+  v.steerAngle = turn * 0.55;
+  v.drifting = Math.abs(diff) > 0.42 && v.speed > 16;
+
+  const targetSpeed = blockedFront ? Math.min(desiredSpeed, 15.0) : desiredSpeed;
+
+  if (v.speed < targetSpeed) {
+    v.speed = Math.min(targetSpeed, v.speed + INTERCEPTOR_ACCEL * rubberBandBoost * dt);
+  } else {
+    v.speed = Math.max(targetSpeed, v.speed - VAN_BRAKE * 0.7 * dt);
+  }
+
+  v.yaw += turn * INTERCEPTOR_TURN_RATE * Math.min(1, Math.abs(v.speed) / 3.5) * dt;
+  v.bodyRoll += (-turn * 0.08 - v.bodyRoll) * Math.min(1, dt * 8);
+  const gr = computeGearAndRpm(Math.abs(v.speed));
+  v.gear = gr.gear;
+  v.rpm = gr.rpm;
+  const newFwd = forwardFromYawPitch(v.yaw, 0);
+  advanceVehicleVelocityWithCollision(v, newFwd.x * v.speed, newFwd.z * v.speed, colliders, dt);
+}
+
+function stepCivilianTraffic(
+  chase: ChaseState,
+  van: VehicleState,
+  colliders: AABB[],
+  dt: number,
+  rand: () => number
+): boolean {
+  let nearMissTriggered = false;
+  for (const car of chase.vehicles) {
+    if (car.kind !== 'civilian_traffic') continue;
+    if (!car.alive) {
+      car.speed *= Math.pow(0.1, dt);
+      car.position.z -= car.speed * dt;
+      continue;
+    }
+
+    const carNum = parseInt(car.id.replace('veh_civ_', ''), 10) || 1;
+    let cruise = 12.5 + (carNum % 4) * 2.2;
+
+    const aheadRoadblockFar = trafficLaneBlocked(
+      car.position.x,
+      car.position.z - 34,
+      car.position.z - 1.0,
+      colliders,
+      TRAFFIC_SAFE_HALF_W
+    );
+    const aheadRoadblockNear = trafficLaneBlocked(
+      car.position.x,
+      car.position.z - 10.5,
+      car.position.z - 0.5,
+      colliders,
+      TRAFFIC_CAR_HALF_W + 0.35
+    );
+
+    let vehicleAheadX: number | null = null;
+    let vehicleAheadSpeed = cruise;
+    for (const other of chase.vehicles) {
+      if (other.id === car.id || !other.alive) continue;
+      if (
+        Math.abs(other.position.x - car.position.x) < 2.6 &&
+        other.position.z < car.position.z &&
+        car.position.z - other.position.z < 14.0
+      ) {
+        vehicleAheadX = other.position.x;
+        vehicleAheadSpeed = Math.min(vehicleAheadSpeed, Math.abs(other.speed));
+      }
+    }
+
+    let latVel = 0;
+    if (aheadRoadblockFar || vehicleAheadX !== null) {
+      const targetX = pickClearTrafficLane(
+        car.position.x,
+        car.position.z,
+        colliders,
+        36,
+        vehicleAheadX
+      );
+      const dx = targetX - car.position.x;
+      if (Math.abs(dx) > 0.08) {
+        latVel = Math.max(-9.5, Math.min(9.5, dx * 3.6));
+      }
+      if (aheadRoadblockNear) {
+        // Slow down briefly while sliding around an immediate barrier so it never wedges
+        cruise = Math.abs(dx) > 0.4 ? 3.5 : 0;
+      } else if (vehicleAheadX !== null) {
+        cruise = Math.max(6.5, vehicleAheadSpeed - 0.5);
+      } else {
+        cruise *= 0.85;
+      }
+    }
+
+    if (car.speed < cruise) car.speed = Math.min(cruise, car.speed + 7.5 * dt);
+    else car.speed = Math.max(cruise, car.speed - 18.0 * dt);
+
+    // Advance with collider push-out so traffic NEVER clips into or wedges on roadblocks
+    advanceVehicleVelocityWithCollision(car, latVel, -car.speed, colliders, dt);
+    car.position.x = Math.max(-20.5, Math.min(20.5, car.position.x));
+
+    // Smooth visual lane-change yaw
+    const targetYaw = Math.max(-0.32, Math.min(0.32, Math.atan2(-latVel, Math.max(4.0, car.speed))));
+    car.yaw += (targetYaw - car.yaw) * Math.min(1, dt * 8);
+
+    // High-speed NEAR MISS detection (van blasts past commuter within 4.2m without crashing!)
+    if (car.fireCooldown <= 0 && Math.abs(van.speed) > 16.0) {
+      const d = Math.hypot(van.position.x - car.position.x, van.position.z - car.position.z);
+      if (d < 4.2 && d > 2.25) {
+        car.fireCooldown = 4.0; // reuse cooldown so each pass counts once
+        nearMissTriggered = true;
+      }
+    }
+
+    // Wrap passed traffic cars ahead down the 850m highway
+    if (car.position.z > van.position.z + 55 && van.position.z > -700) {
+      const lane = TRAFFIC_LANES[Math.floor(rand() * TRAFFIC_LANES.length)];
+      const nz = van.position.z - 150 - rand() * 55;
+      car.position.z = nz;
+      car.position.x = pickClearTrafficLane(lane, nz, colliders, 38);
+      car.yaw = 0;
+      car.speed = 12.5 + rand() * 5;
+      car.alive = true;
+      car.health = car.maxHealth;
+    }
+  }
+  return nearMissTriggered;
+}
+
+function advanceVehicleVelocityWithCollision(
+  v: VehicleState,
+  vx: number,
+  vz: number,
+  colliders: AABB[],
+  dt: number
+): void {
+  let nx = v.position.x + vx * dt;
+  let nz = v.position.z + vz * dt;
+  const r = v.width * 0.6;
+
+  let hitWall = false;
+  for (let iter = 0; iter < 2; iter++) {
+    for (const box of colliders) {
+      const cx = Math.max(box.minX, Math.min(nx, box.maxX));
+      const cz = Math.max(box.minZ, Math.min(nz, box.maxZ));
+      const dx = nx - cx;
+      const dz = nz - cz;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < r * r) {
+        hitWall = true;
+        if (dSq > 1e-6) {
+          const d = Math.sqrt(dSq);
+          nx += (dx / d) * (r - d);
+          nz += (dz / d) * (r - d);
+        } else {
+          nz -= r;
+        }
+      }
+    }
+  }
+
+  if (hitWall) {
+    v.speed *= 0.7;
+    v.lateralSpeed *= 0.4;
+  }
+
+  v.velocity.x = (nx - v.position.x) / dt;
+  v.velocity.z = (nz - v.position.z) / dt;
+  v.position.x = nx;
+  v.position.z = nz;
+}
+
+function resolveVehicleCollisions(
+  vehicles: VehicleState[],
+  van: VehicleState
+): { rammed: boolean; pitNudge: boolean; takedownLabel: string | null; takedownTarget: Vec3 | null } {
+  let rammed = false;
+  let pitNudge = false;
+  let takedownLabel: string | null = null;
+  let takedownTarget: Vec3 | null = null;
+  const vanRight = rightFromYaw(van.yaw);
+
+  for (let i = 0; i < vehicles.length; i++) {
+    for (let j = i + 1; j < vehicles.length; j++) {
+      const a = vehicles[i];
+      const b = vehicles[j];
+      // Airborne vehicles clear ground traffic cleanly!
+      if (Math.abs((a.jumpY ?? 0) - (b.jumpY ?? 0)) > 1.35) continue;
+      const minD = (a.width + b.width) * 0.64;
+      const dx = b.position.x - a.position.x;
+      const dz = b.position.z - a.position.z;
+      const d = Math.hypot(dx, dz);
+      if (d < minD && d > 1e-4) {
+        rammed = true;
+        const push = (minD - d) * 0.52;
+        const nx = dx / d;
+        const nz = dz / d;
+        a.position.x -= nx * push;
+        a.position.z -= nz * push;
+        b.position.x += nx * push;
+        b.position.z += nz * push;
+
+        // High-speed NFS Ram Takedown if getaway van slams an Enforcer cruiser!
+        const impactSpeed = Math.hypot(a.velocity.x - b.velocity.x, a.velocity.z - b.velocity.z);
+        if (a.id === van.id && b.kind === 'interceptor' && b.alive) {
+          if (van.boosting || impactSpeed > 13.5) {
+            const ramDmg = van.boosting ? 80 : 45;
+            b.health = Math.max(0, b.health - ramDmg);
+            b.hitFlashTimer = 0.2;
+            if (b.health <= 0) {
+              b.alive = false;
+              b.sirenOn = false;
+              takedownLabel = b.label;
+              takedownTarget = { x: b.position.x, y: 1.25, z: b.position.z };
+            }
+          } else if (Math.abs(van.speed) > 10.0) {
+            // Side-by-side Enforcer PIT nudge: exciting counter-steerable lateral kick
+            const latDir = -(nx * vanRight.x + nz * vanRight.z);
+            const kick = Math.sign(latDir || 1) * 2.4;
+            const nextLat = Math.max(-5.5, Math.min(5.5, van.lateralSpeed + kick));
+            const applied = nextLat - van.lateralSpeed;
+            van.lateralSpeed = nextLat;
+            van.velocity.x += vanRight.x * applied;
+            van.velocity.z += vanRight.z * applied;
+            pitNudge = true;
+          }
+        } else if (b.id === van.id && a.kind === 'interceptor' && a.alive) {
+          if (van.boosting || impactSpeed > 13.5) {
+            const ramDmg = van.boosting ? 80 : 45;
+            a.health = Math.max(0, a.health - ramDmg);
+            a.hitFlashTimer = 0.2;
+            if (a.health <= 0) {
+              a.alive = false;
+              a.sirenOn = false;
+              takedownLabel = a.label;
+              takedownTarget = { x: a.position.x, y: 1.25, z: a.position.z };
+            }
+          } else if (Math.abs(van.speed) > 10.0) {
+            const latDir = nx * vanRight.x + nz * vanRight.z;
+            const kick = Math.sign(latDir || 1) * 2.4;
+            const nextLat = Math.max(-5.5, Math.min(5.5, van.lateralSpeed + kick));
+            const applied = nextLat - van.lateralSpeed;
+            van.lateralSpeed = nextLat;
+            van.velocity.x += vanRight.x * applied;
+            van.velocity.z += vanRight.z * applied;
+            pitNudge = true;
+          }
+        }
+
+        // Preserve momentum better when boosting through a cruiser
+        a.speed *= a.id === van.id && van.boosting ? 0.94 : 0.88;
+        b.speed *= b.id === van.id && van.boosting ? 0.94 : 0.88;
+      }
+    }
+  }
+  return { rammed, pitNudge, takedownLabel, takedownTarget };
+}
+
+function raycastVehicleShot(
+  origin: Vec3,
+  dir: Vec3,
+  maxDist: number,
+  shooterVehicleId: string,
+  colliders: AABB[],
+  vehicles: VehicleState[]
+): { end: Vec3; hitVehicle: VehicleState | null } {
+  let closest = maxDist;
+  let hitVehicle: VehicleState | null = null;
+
+  for (const c of colliders) {
+    const t = raycastAABB(origin, dir, c, closest);
+    if (t !== null && t < closest) closest = t;
+  }
+
+  for (const v of vehicles) {
+    if (v.id === shooterVehicleId) continue;
+    const half = Math.max(v.width, v.length) * 0.45;
+    const box: AABB = {
+      id: v.id,
+      minX: v.position.x - half,
+      maxX: v.position.x + half,
+      minY: 0.1,
+      maxY: 2.0,
+      minZ: v.position.z - half,
+      maxZ: v.position.z + half,
+      kind: 'van',
+      blocksSight: true,
+      blocksMovement: true,
+    };
+    const t = raycastAABB(origin, dir, box, closest);
+    if (t !== null && t < closest) {
+      closest = t;
+      hitVehicle = v;
+    }
+  }
+
+  return {
+    end: {
+      x: origin.x + dir.x * closest,
+      y: origin.y + dir.y * closest,
+      z: origin.z + dir.z * closest,
+    },
+    hitVehicle,
+  };
+}

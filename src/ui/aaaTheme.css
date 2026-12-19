@@ -1,0 +1,898 @@
+/* ==========================================================================
+   TARGET // ACQUISITION — AAA Tactical Shooter Glassmorphism UI Theme
+   Inspired by Ready or Not, Rainbow Six Siege & CS2
+   ========================================================================== */
+
+:root {
+  --aaa-bg-obsidian: rgba(9, 14, 26, 0.84);
+  --aaa-bg-panel: rgba(12, 19, 34, 0.88);
+  --aaa-bg-card: rgba(15, 23, 42, 0.72);
+  --aaa-border: rgba(148, 163, 184, 0.24);
+  --aaa-border-bright: rgba(148, 163, 184, 0.48);
+  --aaa-enforcer: #2563eb;
+  --aaa-enforcer-glow: rgba(37, 99, 235, 0.38);
+  --aaa-rat: #dc2626;
+  --aaa-rat-glow: rgba(220, 38, 38, 0.38);
+  --aaa-objective: #22c55e;
+  --aaa-gold: #eab308;
+  --aaa-text: #f1f5f9;
+  --aaa-muted: #94a3b8;
+}
+
+/* Custom Sleek Tactical Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(9, 14, 26, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.55);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.8);
+}
+
+/* ==================== AAA IN-GAME HUD OVERRIDES ==================== */
+.match-strip {
+  background: var(--aaa-bg-obsidian) !important;
+  backdrop-filter: blur(14px) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+  border: 1px solid var(--aaa-border) !important;
+  border-top: 2px solid var(--aaa-enforcer) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05) !important;
+  border-radius: 4px !important;
+}
+
+.vitals-card,
+.ammo-card,
+.topdown-bar,
+.chase-hud,
+.nfs-speedo {
+  background: var(--aaa-bg-obsidian) !important;
+  backdrop-filter: blur(14px) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+  border: 1px solid var(--aaa-border) !important;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+}
+
+.vitals-card {
+  border-left: 3px solid var(--aaa-objective) !important;
+}
+
+.ammo-card {
+  border-right: 3px solid var(--aaa-gold) !important;
+}
+
+.kf-item {
+  background: rgba(9, 14, 26, 0.86) !important;
+  backdrop-filter: blur(10px) !important;
+  border: 1px solid rgba(148, 163, 184, 0.18) !important;
+  border-right: 3px solid var(--aaa-rat) !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45) !important;
+  animation: aaaSlideInRight 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.tourney-panel,
+.browser-panel {
+  background: var(--aaa-bg-panel) !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+  border: 1px solid var(--aaa-border-bright) !important;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+  animation: aaaModalFade 0.18s ease-out;
+}
+
+@keyframes aaaSlideInRight {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes aaaModalFade {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ==================== AAA FULL-SCREEN MAIN MENU ==================== */
+.aaa-menu-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  background:
+    radial-gradient(ellipse at 72% 45%, rgba(15, 23, 42, 0.25) 0%, rgba(4, 7, 15, 0.86) 72%),
+    linear-gradient(90deg, rgba(6, 10, 20, 0.94) 0%, rgba(6, 10, 20, 0.68) 48%, rgba(6, 10, 20, 0.78) 100%);
+  color: var(--aaa-text);
+  overflow: hidden;
+  transition: opacity 0.2s ease;
+}
+
+.aaa-menu-overlay.hidden {
+  display: none !important;
+}
+
+/* Subtle tactical scanline + vignette atmosphere */
+.aaa-menu-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.015) 0px,
+      rgba(255, 255, 255, 0.015) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    radial-gradient(circle at center, transparent 52%, rgba(2, 6, 23, 0.72) 100%);
+  z-index: 0;
+}
+
+/* Top Navigation Bar */
+.aaa-menu-nav {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 24px;
+  background: rgba(7, 11, 22, 0.88);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--aaa-border);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+}
+
+.aaa-menu-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.aaa-menu-emblem {
+  width: 30px;
+  height: 30px;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.3), rgba(220, 38, 38, 0.25));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 900;
+  color: #f8fafc;
+  box-shadow: 0 0 14px rgba(37, 99, 235, 0.3);
+}
+
+.aaa-menu-brand-title {
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  color: #f8fafc;
+}
+
+.aaa-menu-brand-title span {
+  color: #38bdf8;
+}
+
+.aaa-menu-brand-sub {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--aaa-muted);
+}
+
+.aaa-menu-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aaa-menu-tab {
+  background: rgba(30, 41, 59, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 7px 12px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.aaa-menu-tab:hover {
+  background: rgba(51, 65, 85, 0.85);
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+.aaa-menu-tab.active {
+  background: rgba(37, 99, 235, 0.28);
+  border-color: #38bdf8;
+  color: #ffffff;
+  box-shadow: inset 0 -2px 0 #38bdf8;
+}
+
+.aaa-menu-tab.install-accent {
+  background: rgba(34, 197, 94, 0.16);
+  border-color: rgba(34, 197, 94, 0.55);
+  color: #86efac;
+}
+.aaa-menu-tab.install-accent:hover {
+  background: rgba(34, 197, 94, 0.3);
+  color: #ffffff;
+}
+
+.aaa-menu-nav-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.aaa-menu-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 5px 9px;
+  border-radius: 3px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  color: #cbd5e1;
+}
+
+.aaa-menu-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 8px #22c55e;
+}
+.aaa-menu-dot.local {
+  background: #eab308;
+  box-shadow: 0 0 8px #eab308;
+}
+
+.aaa-menu-account-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  border-radius: 4px;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #f8fafc;
+  cursor: pointer;
+}
+.aaa-menu-account-pill:hover {
+  border-color: #38bdf8;
+}
+
+.aaa-menu-rank-chip {
+  font-size: 9px;
+  font-weight: 900;
+  padding: 2px 6px;
+  border-radius: 2px;
+  background: rgba(234, 179, 8, 0.2);
+  border: 1px solid rgba(234, 179, 8, 0.55);
+  color: #fde047;
+}
+
+/* Main Content Grid */
+.aaa-menu-grid {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(360px, 470px) 1fr minmax(290px, 340px);
+  gap: 20px;
+  padding: 18px 24px 20px;
+  align-items: start;
+  overflow-y: auto;
+}
+
+@media (max-width: 1100px) {
+  .aaa-menu-grid {
+    grid-template-columns: 1fr 320px;
+  }
+  .aaa-menu-center-spacer {
+    display: none;
+  }
+}
+
+@media (max-width: 800px) {
+  .aaa-menu-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Left Action Column */
+.aaa-menu-left {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.aaa-menu-cta-row {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 10px;
+}
+
+.aaa-menu-deploy-btn {
+  position: relative;
+  overflow: hidden;
+  padding: 14px 18px;
+  border-radius: 4px;
+  border: 1px solid #4ade80;
+  background: linear-gradient(135deg, #16a34a 0%, #15803d 100%);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: 0 0 24px rgba(34, 197, 94, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  transition: all 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aaa-menu-deploy-btn small {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: rgba(240, 253, 244, 0.85);
+}
+
+.aaa-menu-deploy-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 30px rgba(34, 197, 94, 0.52);
+  filter: brightness(1.08);
+}
+
+.aaa-menu-servers-btn {
+  padding: 14px 14px;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: linear-gradient(135deg, rgba(29, 78, 216, 0.78), rgba(15, 23, 42, 0.9));
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  text-align: left;
+  transition: all 0.16s ease;
+}
+
+.aaa-menu-servers-btn small {
+  font-size: 9px;
+  font-weight: 700;
+  color: #bae6fd;
+}
+
+.aaa-menu-servers-btn:hover {
+  transform: translateY(-2px);
+  border-color: #7dd3fc;
+  box-shadow: 0 8px 24px rgba(37, 99, 235, 0.42);
+}
+
+/* Glass Card Base */
+.aaa-menu-card {
+  background: var(--aaa-bg-obsidian);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--aaa-border);
+  border-radius: 5px;
+  padding: 12px 14px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.aaa-menu-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.aaa-menu-kicker {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #94a3b8;
+  text-transform: uppercase;
+}
+
+/* Faction Split Toggle */
+.aaa-menu-faction-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.aaa-menu-fac-btn {
+  padding: 10px 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.15s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aaa-menu-fac-btn strong {
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+}
+
+.aaa-menu-fac-btn span {
+  font-size: 9px;
+  color: #94a3b8;
+}
+
+.aaa-menu-fac-btn.order:hover,
+.aaa-menu-fac-btn.order.active {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.42), rgba(15, 23, 42, 0.85));
+  border-color: #60a5fa;
+  color: #ffffff;
+  box-shadow: 0 0 18px var(--aaa-enforcer-glow);
+}
+
+.aaa-menu-fac-btn.outlaw:hover,
+.aaa-menu-fac-btn.outlaw.active {
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.42), rgba(15, 23, 42, 0.85));
+  border-color: #f87171;
+  color: #ffffff;
+  box-shadow: 0 0 18px var(--aaa-rat-glow);
+}
+
+/* 25-Map Mission Selector */
+.aaa-menu-map-search {
+  width: 100%;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 3px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(2, 6, 23, 0.72);
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 11px;
+  outline: none;
+}
+.aaa-menu-map-search:focus {
+  border-color: #38bdf8;
+}
+
+.aaa-menu-map-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  max-height: 175px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.aaa-menu-map-item {
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 3px;
+  padding: 6px 8px;
+  color: #cbd5e1;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.12s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.aaa-menu-map-item:hover {
+  background: rgba(30, 41, 59, 0.92);
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #ffffff;
+}
+
+.aaa-menu-map-item.active {
+  background: rgba(37, 99, 235, 0.28);
+  border-color: #38bdf8;
+  color: #ffffff;
+  box-shadow: inset 3px 0 0 #38bdf8;
+}
+
+.aaa-menu-map-code {
+  font-size: 9px;
+  font-weight: 800;
+  color: #38bdf8;
+  letter-spacing: 0.08em;
+}
+
+.aaa-menu-map-name {
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aaa-menu-map-sub {
+  font-size: 9px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Home Page Installer Banner */
+.aaa-menu-installer {
+  border-color: rgba(34, 197, 94, 0.38);
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(20, 83, 45, 0.25));
+}
+
+.aaa-menu-installer-title {
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #86efac;
+}
+
+.aaa-menu-installer-desc {
+  font-size: 10px;
+  color: #cbd5e1;
+  margin-bottom: 9px;
+  line-height: 1.4;
+}
+
+.aaa-menu-installer-btns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.aaa-menu-inst-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 3px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(30, 41, 59, 0.85);
+  color: #f1f5f9;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  text-decoration: none;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.aaa-menu-inst-btn:hover {
+  background: rgba(51, 65, 85, 0.95);
+  border-color: #94a3b8;
+  color: #ffffff;
+}
+
+.aaa-menu-inst-btn.primary {
+  background: rgba(22, 163, 74, 0.35);
+  border-color: #4ade80;
+  color: #dcfce7;
+}
+.aaa-menu-inst-btn.primary:hover {
+  background: rgba(22, 163, 74, 0.55);
+}
+
+/* Right Mission Dossier Card */
+.aaa-menu-dossier {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.aaa-menu-dossier-map {
+  font-size: 18px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  color: #f8fafc;
+}
+
+.aaa-menu-dossier-scenario {
+  font-size: 11px;
+  font-weight: 700;
+  color: #38bdf8;
+  margin-bottom: 8px;
+}
+
+.aaa-menu-stat-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.aaa-menu-stat-key {
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.aaa-menu-moral-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #dc2626 0%, #eab308 50%, #2563eb 100%);
+  position: relative;
+  margin: 6px 0 4px;
+}
+
+.aaa-menu-moral-pip {
+  position: absolute;
+  top: -3px;
+  width: 6px;
+  height: 13px;
+  border-radius: 2px;
+  background: #ffffff;
+  border: 1px solid #0f172a;
+  transform: translateX(-50%);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.8);
+}
+
+.aaa-menu-keys-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.aaa-menu-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+  color: #cbd5e1;
+}
+
+.aaa-menu-kbd {
+  display: inline-block;
+  min-width: 28px;
+  text-align: center;
+  padding: 2px 5px;
+  border-radius: 2px;
+  background: rgba(30, 41, 59, 0.95);
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  color: #facc15;
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.aaa-menu-footer-tip {
+  font-size: 10px;
+  color: #94a3b8;
+  text-align: center;
+  padding-top: 4px;
+}
+
+/* ==================== GRAPHICS QUALITY SELECTOR ==================== */
+.aaa-gfx-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid var(--aaa-border);
+}
+.aaa-gfx-label {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #94a3b8;
+  margin: 0 4px 0 2px;
+}
+.aaa-gfx-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: #94a3b8;
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 3px 6px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+.aaa-gfx-btn:hover {
+  color: #f8fafc;
+  background: rgba(51, 65, 85, 0.6);
+}
+.aaa-gfx-btn.active {
+  background: var(--aaa-enforcer);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+/* ==================== FPS LEAN / SMOKE / ADRENALINE ==================== */
+.lean-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid #38bdf8;
+  color: #7dd3fc;
+}
+.adrenaline-banner {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 16px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, rgba(234, 88, 12, 0.9), rgba(234, 179, 8, 0.92));
+  border: 1px solid #fef08a;
+  color: #020617;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  box-shadow: 0 0 24px rgba(250, 204, 21, 0.55);
+  animation: aaaAdrenalinePulse 0.6s ease-in-out infinite alternate;
+  z-index: 22;
+}
+@keyframes aaaAdrenalinePulse {
+  from {
+    transform: translateX(-50%) scale(1);
+    box-shadow: 0 0 18px rgba(250, 204, 21, 0.45);
+  }
+  to {
+    transform: translateX(-50%) scale(1.03);
+    box-shadow: 0 0 30px rgba(249, 115, 22, 0.8);
+  }
+}
+
+/* ==================== ROUND-END MVP & SUMMARY ==================== */
+.re-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin-bottom: 14px;
+  text-align: left;
+}
+.re-stat-box {
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid var(--aaa-border);
+  border-radius: 4px;
+  padding: 8px 10px;
+}
+.re-stat-label {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #94a3b8;
+  margin-bottom: 2px;
+}
+.re-stat-val {
+  font-size: 14px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+.re-clutch-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-size: 10px;
+  font-weight: 900;
+  background: #eab308;
+  color: #020617;
+  letter-spacing: 0.08em;
+}
+
+/* ==================== CHASE COMBO & ALERTS ==================== */
+.chase-alerts-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+.chase-alert-pill {
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  background: rgba(220, 38, 38, 0.9);
+  border: 1px solid #fca5a5;
+  color: #ffffff;
+  animation: pulseAlarm 0.55s infinite alternate;
+}
+.chase-alert-pill.chopper {
+  background: rgba(234, 179, 8, 0.92);
+  border-color: #fef08a;
+  color: #020617;
+}
+.chase-combo-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 5px;
+  padding: 4px 10px;
+  border-radius: 3px;
+  background: rgba(30, 58, 138, 0.55);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  font-size: 11px;
+  font-weight: 800;
+  color: #e0f2fe;
+}
+.chase-combo-mult {
+  padding: 1px 6px;
+  border-radius: 2px;
+  background: #facc15;
+  color: #020617;
+  font-weight: 900;
+}
+
+/* ==================== AI RADIO CALLOUTS IN KILLFEED ==================== */
+.kf-item.kf-callout {
+  border-right: 3px solid #38bdf8 !important;
+  color: #e0f2fe;
+  font-weight: 600;
+}
+.kf-radio-tag {
+  color: #38bdf8;
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+}

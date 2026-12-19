@@ -1,0 +1,2735 @@
+import {
+  assignStackUpOrder,
+  executeGoCodeForFaction,
+  notifyAIOfSound,
+  skillTierFromRating,
+  updateUnitAI,
+} from './ai';
+import {
+  findVaultableCoverAhead,
+  forwardFromYawPitch,
+  getUnitEyePos,
+  hasLineOfSight,
+  raycastAimedDoor,
+  raycastAimedSoftWall,
+  raycastHitscan,
+  resolveCircleWorldCollision,
+  rightFromYaw,
+} from './collision';
+import { CQB_MAP } from './mapData';
+import { assembleModularMap } from './modularMap';
+import { MoralStandingComponent } from './moralStanding';
+import { NavGrid } from './pathfinding';
+import { getScenario } from './scenarios';
+import { TournamentManager } from './tournament';
+import {
+  activateGetawayChase,
+  createInitialChaseState,
+  stepGetawayChase,
+} from './vehicles';
+import { getWeapon, type WeaponId } from './weapons';
+import type {
+  AABB,
+  AITrait,
+  AudioEvent,
+  ChaseState,
+  DamageNumberEvent,
+  DoorState,
+  Faction,
+  FlashbangEvent,
+  GetawayEventPayload,
+  HostageStats,
+  InputIntent,
+  KillFeedEntry,
+  LaserTripwireState,
+  MapData,
+  MatchSnapshot,
+  ObjectiveState,
+  ProjectileEvent,
+  RoundSummary,
+  ScenarioConfig,
+  ScenarioId,
+  SecurityCameraState,
+  SmokeGrenadeEvent,
+  SquadState,
+  UnitState,
+  Vec2,
+  Vec3,
+} from './types';
+
+export const FIXED_DT = 1 / 60;
+const PLAYER_WALK_SPEED = 4.35;
+const PLAYER_SPRINT_SPEED = 6.15;
+const PLAYER_CROUCH_SPEED = 2.55;
+const BAG_CARRY_MULTIPLIER = 0.85; // ~15% movement slowdown while carrying Vault Bag
+const REINFORCEMENT_DELAY = 12.0;  // Seconds after Alarm trips before exterior wave spawns
+
+function createSeededRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Headless deterministic simulation engine (ZERO Three.js imports).
+ * Runs on fixed 60 Hz steps and exposes clean MatchSnapshots so a Node.js
+ * WebSocket authoritative server can wrap this exact class with minimal refactoring.
+ */
+export class TacticalSimulation {
+  public map: MapData = CQB_MAP;
+  public navGrid: NavGrid;
+  public readonly moralStanding: MoralStandingComponent;
+  public readonly tournament: TournamentManager;
+
+  private tick = 0;
+  private timeSeconds = 0;
+  private roundTimeRemaining = 240;
+  private roundOver = false;
+  private winnerFaction: Faction | null = null;
+  private winReason = '';
+
+  private scenario: ScenarioConfig;
+  private playerFaction: Faction = 'outlaw';
+  private commanderId = 'u_p_0';
+  private selectedUnitIds: string[] = [];
+
+  private units: UnitState[] = [];
+  private squads: SquadState[] = [];
+  private doors: DoorState[] = [];
+  private activeColliders: AABB[] = [];
+  private objective!: ObjectiveState;
+  private chase!: ChaseState;
+
+  private recentProjectiles: ProjectileEvent[] = [];
+  private recentAudio: AudioEvent[] = [];
+  private recentDamage: DamageNumberEvent[] = [];
+  private killFeed: KillFeedEntry[] = [];
+  private getawayEvent: GetawayEventPayload | null = null;
+  private onGetawayCallbacks: Array<(payload: GetawayEventPayload) => void> = [];
+
+  private goCodeActiveCount = 0;
+  private goCodePulseTimer = 0;
+  private contextualPrompt: string | null = null;
+  private aimedDoorId: string | null = null;
+  private aimedSoftWallId: string | null = null;
+  private blackoutTimer = 0;
+  private spectatorCooldown = 0;
+  private spectatorSpotlightOverride: Vec2 | null = null;
+  private spectatorSpotlightTimer = 0;
+  private normiesEscaped = 0;
+  private normieCasualties = 0;
+  private securedNormieIds = new Set<string>();
+  private flashbangs: FlashbangEvent[] = [];
+  private smokes: SmokeGrenadeEvent[] = [];
+  private roundSummary: RoundSummary | null = null;
+  private readonly roundDamageByUnit = new Map<string, number>();
+  private readonly roundHitsByUnit = new Map<string, { hits: number; headshots: number }>();
+  private readonly unitKillTimestamps = new Map<string, number[]>();
+  private roundCashEarned = 0;
+  private securityCameras: SecurityCameraState[] = [];
+  private laserTripwires: LaserTripwireState[] = [];
+  private doubleOrNothingStreak = 0;
+  private playerCash = 1600; // Starting CS economy bank so players can buy immediately or save for AWP!
+  private ownedWeapons: WeaponId[] = ['pistol', 'carbine'];
+  private equippedWeaponId: WeaponId = 'carbine';
+  private alarmBeepAccum = 0;
+  private playerHitMarker = { active: false, killed: false, headshot: false, timer: 0 };
+
+  private eventCounter = 0;
+  private rand: () => number;
+  // Persistent per-AI callsign skill rating (0..100) & Nemesis traits evolving across rounds
+  private readonly aiSkillMemory = new Map<string, number>();
+  private readonly aiTraitMemory = new Map<string, AITrait>();
+
+  constructor(initialScenarioId: ScenarioId = 'heist_extract', seed = 19980821) {
+    this.navGrid = new NavGrid(this.map);
+    this.moralStanding = new MoralStandingComponent(0); // Everyone starts as Normie (0)
+    this.tournament = new TournamentManager(initialScenarioId);
+    this.scenario = getScenario(initialScenarioId);
+    this.playerFaction = this.scenario.attackerFactionDefault;
+    this.rand = createSeededRng(seed);
+    this.resetRound(initialScenarioId, this.playerFaction);
+  }
+
+  /**
+   * Event hook stub for M2 Hot Pursuit transition when extraction completes.
+   */
+  public onGetawayTriggered(cb: (payload: GetawayEventPayload) => void): void {
+    this.onGetawayCallbacks.push(cb);
+  }
+
+  public setMap(nextMap: MapData): void {
+    this.map = nextMap;
+    this.navGrid = new NavGrid(this.map);
+  }
+
+  public loadMapSeed(seed: number): MapData {
+    const nextMap = assembleModularMap(seed);
+    this.setMap(nextMap);
+    this.resetRound(this.scenario.id, this.playerFaction);
+    return nextMap;
+  }
+
+  public resetRound(
+    scenarioId: ScenarioId = this.scenario.id,
+    factionOverride?: Faction
+  ): void {
+    this.scenario = getScenario(scenarioId);
+    if (factionOverride) {
+      this.playerFaction = factionOverride;
+    }
+
+    this.tick = 0;
+    this.timeSeconds = 0;
+    this.roundTimeRemaining = this.scenario.roundTimeSeconds;
+    this.roundOver = false;
+    this.winnerFaction = null;
+    this.winReason = '';
+    this.recentProjectiles = [];
+    this.recentAudio = [];
+    this.recentDamage = [];
+    this.killFeed = [];
+    this.getawayEvent = null;
+    this.goCodeActiveCount = 0;
+    this.goCodePulseTimer = 0;
+    this.aimedDoorId = null;
+    this.aimedSoftWallId = null;
+    this.blackoutTimer = 0;
+    this.spectatorCooldown = 0;
+    this.spectatorSpotlightOverride = null;
+    this.spectatorSpotlightTimer = 0;
+    this.normiesEscaped = 0;
+    this.normieCasualties = 0;
+    this.securedNormieIds.clear();
+    this.flashbangs = [];
+    this.smokes = [];
+    this.roundSummary = null;
+    this.roundDamageByUnit.clear();
+    this.roundHitsByUnit.clear();
+    this.unitKillTimestamps.clear();
+    this.roundCashEarned = 0;
+    this.alarmBeepAccum = 0;
+
+    // Clone colliders first so dynamic defenses, doors, and spawns sanitize against live geometry
+    this.activeColliders = this.map.colliders.map((c) => ({ ...c, breached: false }));
+    this.navGrid.rebake(this.activeColliders);
+
+    // Build doors from map single source of truth & sanitize stack/breach anchors clear of walls
+    const sanitizeAnchor = (pt: Vec2): Vec2 =>
+      resolveCircleWorldCollision(pt, 0.44, this.activeColliders, []);
+    this.doors = this.map.doors.map((d) => ({
+      ...d,
+      stackAnchors: {
+        sideA: [sanitizeAnchor(d.stackAnchors.sideA[0]), sanitizeAnchor(d.stackAnchors.sideA[1])],
+        sideB: [sanitizeAnchor(d.stackAnchors.sideB[0]), sanitizeAnchor(d.stackAnchors.sideB[1])],
+        breachInsideA: [
+          sanitizeAnchor(d.stackAnchors.breachInsideA[0]),
+          sanitizeAnchor(d.stackAnchors.breachInsideA[1]),
+        ],
+        breachInsideB: [
+          sanitizeAnchor(d.stackAnchors.breachInsideB[0]),
+          sanitizeAnchor(d.stackAnchors.breachInsideB[1]),
+        ],
+      },
+      isOpen: false,
+      openFraction: 0,
+      breached: false,
+    }));
+
+    // Derive Enforcer Building Defenses dynamically per map (never clips inside walls across all 25 maps!)
+    const fp = this.map.buildingFootprint;
+    const midX = (fp.minX + fp.maxX) * 0.5;
+    const midZ = (fp.minZ + fp.maxZ) * 0.5;
+    const objX = this.map.objectiveSpawn.x;
+    const objZ = this.map.objectiveSpawn.z;
+
+    const cam1Pt = resolveCircleWorldCollision(
+      { x: midX + (fp.maxX - fp.minX) * 0.16, z: midZ + (fp.maxZ - fp.minZ) * 0.2 },
+      0.55,
+      this.activeColliders,
+      []
+    );
+    const cam2Pt = resolveCircleWorldCollision(
+      { x: objX + (midX - objX) * 0.38, z: objZ + (midZ - objZ) * 0.38 },
+      0.55,
+      this.activeColliders,
+      []
+    );
+    const cam1Yaw = Math.atan2(-(midX - cam1Pt.x), -(fp.maxZ - cam1Pt.z));
+    const cam2Yaw = Math.atan2(-(objX - cam2Pt.x), -(objZ - cam2Pt.z));
+
+    this.securityCameras = [
+      {
+        id: 'cam_lobby',
+        position: { x: cam1Pt.x, y: 2.85, z: cam1Pt.z },
+        yaw: cam1Yaw,
+        sweepCenter: cam1Yaw,
+        sweepRange: 0.65,
+        alertProgress: 0,
+        alive: true,
+      },
+      {
+        id: 'cam_vault_hall',
+        position: { x: cam2Pt.x, y: 2.85, z: cam2Pt.z },
+        yaw: cam2Yaw,
+        sweepCenter: cam2Yaw,
+        sweepRange: 0.7,
+        alertProgress: 0,
+        alive: true,
+      },
+    ];
+
+    // Place Laser Tripwires cleanly across up to 2 interior doorways (guaranteed wall-free on all 25 maps)
+    const interiorDoors = this.doors.filter((d) => !d.isExterior);
+    const chosenLaserDoors = interiorDoors.slice(0, 2);
+    this.laserTripwires = chosenLaserDoors.map((d, idx) => {
+      const halfSpan = Math.max(0.65, d.width * 0.45);
+      const start: Vec2 =
+        d.axis === 'horizontal'
+          ? { x: d.centerPos.x - halfSpan, z: d.centerPos.z }
+          : { x: d.centerPos.x, z: d.centerPos.z - halfSpan };
+      const end: Vec2 =
+        d.axis === 'horizontal'
+          ? { x: d.centerPos.x + halfSpan, z: d.centerPos.z }
+          : { x: d.centerPos.x, z: d.centerPos.z + halfSpan };
+      return {
+        id: idx === 0 ? 'laser_hall_arch' : 'laser_vault_approach',
+        start,
+        end,
+        y: 0.88,
+        active: true,
+        tripped: false,
+      };
+    });
+
+    this.playerHitMarker = { active: false, killed: false, headshot: false, timer: 0 };
+    this.rand = createSeededRng(19980821 + this.tournament.getState().roundNumber * 7919);
+
+    // Build objective state
+    const hotStart = this.scenario.id === 'hot_pursuit';
+    this.objective = {
+      type: this.scenario.objectiveType,
+      position: { ...this.map.objectiveSpawn },
+      carrierId: null,
+      extracted: false,
+      alarmTriggered: hotStart,
+      alarmElapsed: 0,
+      heatLevel: hotStart ? 2 : 0,
+      reinforcementCountdown: hotStart ? 6.0 : 0,
+      reinforcementsSpawned: false,
+    };
+
+    this.chase = createInitialChaseState(this.map, hotStart, this.playerFaction);
+
+    // Spawn squads dynamically according to tournament's squadsPerFaction
+    const squadsPerFaction = this.tournament.getSquadsPerFaction();
+    const attackerFaction: Faction = this.playerFaction;
+    const defenderFaction: Faction = attackerFaction === 'order' ? 'outlaw' : 'order';
+
+    this.units = [];
+    this.squads = [];
+
+    const attackerSquadNames =
+      attackerFaction === 'order'
+        ? ['ALPHA', 'BRAVO', 'CHARLIE', 'DELTA', 'ECHO', 'FOXTROT']
+        : ['VIPER', 'COBRA', 'JACKAL', 'HYDRA', 'KRAIT', 'MAMBA'];
+    const defenderSquadNames =
+      defenderFaction === 'order'
+        ? ['SENTINEL', 'WARDEN', 'AEGIS', 'PALADIN', 'VANGUARD', 'BASTION']
+        : ['SYNDICATE', 'IRON', 'FANG', 'RAVEN', 'SCORPION', 'WRAITH'];
+
+    // Spawn Attacking Squads
+    let spawnCursor = 0;
+    for (let s = 0; s < squadsPerFaction; s++) {
+      const sqId = `sq_atk_${s}`;
+      const sqName = attackerSquadNames[s] ?? `ATK-${s + 1}`;
+      const memberIds: string[] = [];
+
+      for (let m = 0; m < this.scenario.squadSize; m++) {
+        const sp = this.map.attackerSpawns[spawnCursor % this.map.attackerSpawns.length];
+        spawnCursor++;
+        const isCommander = s === 0 && m === 0;
+        const unitId = isCommander ? 'u_p_0' : `u_atk_${s}_${m}`;
+        const callsign = isCommander
+          ? `${sqName}-1 (YOU)`
+          : `${sqName}-${m + 1}`;
+
+        const u = this.createUnit({
+          id: unitId,
+          callsign,
+          squadId: sqId,
+          faction: attackerFaction,
+          role: m === 0 ? 'commander' : m === 1 ? 'breacher' : 'rifleman',
+          isPlayerControlled: isCommander,
+          x: sp.x,
+          z: sp.z,
+          yaw: sp.yaw,
+        });
+
+        this.units.push(u);
+        memberIds.push(unitId);
+      }
+
+      this.squads.push({
+        id: sqId,
+        name: sqName,
+        faction: attackerFaction,
+        commanderId: memberIds[0],
+        memberIds,
+        isAIControlled: s > 0,
+        goCodePending: false,
+        goCodeSequence: 0,
+      });
+    }
+
+    // Select player's AI squadmates by default for quick Top-Down planning
+    this.commanderId = 'u_p_0';
+    this.selectedUnitIds = this.squads[0].memberIds.filter((id) => id !== this.commanderId);
+
+    // Spawn Defending Squads
+    let defCursor = 0;
+    const defenderCountPerSquad = Math.max(3, this.scenario.squadSize);
+    for (let s = 0; s < squadsPerFaction; s++) {
+      const sqId = `sq_def_${s}`;
+      const sqName = defenderSquadNames[s] ?? `DEF-${s + 1}`;
+      const memberIds: string[] = [];
+
+      // First defending squad gets 5 interior defenders on 1v1 so building feels tense and populated
+      const count = squadsPerFaction === 1 && s === 0 ? 5 : defenderCountPerSquad;
+      for (let m = 0; m < count; m++) {
+        const sp = this.map.defenderSpawns[defCursor % this.map.defenderSpawns.length];
+        defCursor++;
+        const clearSp = resolveCircleWorldCollision(
+          { x: sp.x, z: sp.z },
+          0.42,
+          this.activeColliders,
+          this.doors
+        );
+        const unitId = `u_def_${s}_${m}`;
+        const u = this.createUnit({
+          id: unitId,
+          callsign: `${sqName}-${m + 1}`,
+          squadId: sqId,
+          faction: defenderFaction,
+          role: 'defender',
+          isPlayerControlled: false,
+          x: clearSp.x,
+          z: clearSp.z,
+          yaw: sp.yaw,
+        });
+        u.aiState = 'HOLD_ANGLE';
+        u.holdPos = { x: clearSp.x, z: clearSp.z };
+        u.holdYaw = sp.holdYaw ?? sp.yaw;
+        this.units.push(u);
+        memberIds.push(unitId);
+      }
+
+      this.squads.push({
+        id: sqId,
+        name: sqName,
+        faction: defenderFaction,
+        commanderId: memberIds[0],
+        memberIds,
+        isAIControlled: true,
+        goCodePending: false,
+        goCodeSequence: 0,
+      });
+    }
+
+    // Spawn Yellow/White VIP capsule in vip_escort scenario
+    if (this.scenario.objectiveType === 'vip_extract') {
+      const vip = this.createUnit({
+        id: 'u_vip',
+        callsign: 'VIP-NORMIE',
+        squadId: 'sq_vip',
+        faction: 'neutral',
+        role: 'vip',
+        isPlayerControlled: false,
+        x: this.map.vipSpawn.x,
+        z: this.map.vipSpawn.z,
+        yaw: this.map.vipSpawn.yaw,
+      });
+      vip.ammo = 0;
+      vip.reserveAmmo = 0;
+      this.units.push(vip);
+    }
+
+    // Spawn 3 Normie Hostages in hostage_rescue scenario inside the interior vault/strongroom
+    if (this.scenario.objectiveType === 'hostage_rescue') {
+      const basePt = this.map.vipSpawn ?? {
+        x: this.map.objectiveSpawn.x,
+        z: this.map.objectiveSpawn.z,
+        yaw: 0,
+      };
+      const offsets: Vec2[] = [
+        { x: 0, z: 0 },
+        { x: -1.15, z: 0.75 },
+        { x: 1.15, z: 0.75 },
+      ];
+      for (let i = 0; i < offsets.length; i++) {
+        const pos = resolveCircleWorldCollision(
+          { x: basePt.x + offsets[i].x, z: basePt.z + offsets[i].z },
+          0.38,
+          this.activeColliders,
+          this.doors
+        );
+        const h = this.createUnit({
+          id: `u_hostage_${i}`,
+          callsign: `HOSTAGE-${i + 1}`,
+          squadId: 'sq_hostages',
+          faction: 'neutral',
+          role: 'hostage',
+          isPlayerControlled: false,
+          x: pos.x,
+          z: pos.z,
+          yaw: basePt.yaw,
+        });
+        h.ammo = 0;
+        h.reserveAmmo = 0;
+        h.aiState = 'NORMIE_COWER';
+        h.crouching = true;
+        h.hostageFollowingId = null;
+        h.hostageRescued = false;
+        this.units.push(h);
+      }
+    }
+
+    // Spawn living-world ambient Normie NPCs (Yellow/White bystanders inside the building)
+    const normiePts = this.map.normieSpawns ?? [
+      { x: -4.5, z: 8.4, yaw: 0 },
+      { x: -11.5, z: 4.6, yaw: 0 },
+      { x: 11.5, z: 8.6, yaw: 0 },
+      { x: 3.6, z: -0.2, yaw: 0 },
+    ];
+    for (let i = 0; i < normiePts.length; i++) {
+      const sp = normiePts[i];
+      const n = this.createUnit({
+        id: `u_normie_${i}`,
+        callsign: `NORMIE-${i + 1}`,
+        squadId: 'sq_normies',
+        faction: 'neutral',
+        role: 'normie',
+        isPlayerControlled: false,
+        x: sp.x,
+        z: sp.z,
+        yaw: sp.yaw,
+      });
+      n.ammo = 0;
+      n.reserveAmmo = 0;
+      n.aiState = 'NORMIE_ROAM';
+      n.holdPos = { x: sp.x, z: sp.z };
+      this.units.push(n);
+    }
+
+    // Apply player's currently equipped CS weapon to commander on round start
+    const cmd = this.getCommander();
+    if (cmd) {
+      this.equipWeaponOnUnit(cmd, this.equippedWeaponId);
+    }
+  }
+
+  // ==================== CS ECONOMY & BUY MENU API ====================
+
+  public awardCash(amount: number): void {
+    this.playerCash = Math.max(0, Math.min(16000, this.playerCash + amount));
+    this.roundCashEarned += amount;
+  }
+
+  public buyOrEquipWeapon(weaponId: WeaponId): { ok: boolean; msg: string } {
+    const spec = getWeapon(weaponId);
+    const cmd = this.getCommander();
+    if (!cmd || !cmd.alive) return { ok: false, msg: 'Commander down' };
+
+    if (!this.ownedWeapons.includes(weaponId)) {
+      if (this.playerCash < spec.price) {
+        return { ok: false, msg: `Need $${spec.price} (have $${this.playerCash})` };
+      }
+      this.playerCash -= spec.price;
+      this.ownedWeapons.push(weaponId);
+    }
+
+    this.equippedWeaponId = weaponId;
+    this.equipWeaponOnUnit(cmd, weaponId);
+    this.pushAudio('reload', cmd.position, 0.9);
+    return { ok: true, msg: `Equipped ${spec.name}` };
+  }
+
+  public buyGear(kind: 'armor' | 'flashbang' | 'smoke'): { ok: boolean; msg: string } {
+    const cmd = this.getCommander();
+    if (!cmd || !cmd.alive) return { ok: false, msg: 'Commander down' };
+
+    if (kind === 'armor') {
+      if (cmd.armor >= cmd.maxArmor) return { ok: false, msg: 'Armor full' };
+      if (this.playerCash < 650) return { ok: false, msg: 'Need $650 for Kevlar' };
+      this.playerCash -= 650;
+      cmd.armor = cmd.maxArmor;
+      this.pushAudio('go_code', cmd.position, 0.7);
+      return { ok: true, msg: 'Kevlar Armor equipped (+50 AP)' };
+    }
+
+    if (kind === 'flashbang') {
+      if (cmd.flashbangs >= 4) return { ok: false, msg: 'Max flashbangs (4)' };
+      if (this.playerCash < 300) return { ok: false, msg: 'Need $300 for Flashbang x2' };
+      this.playerCash -= 300;
+      cmd.flashbangs = Math.min(4, cmd.flashbangs + 2);
+      this.pushAudio('door_open', cmd.position, 0.7);
+      return { ok: true, msg: '+2 Flashbangs purchased' };
+    }
+
+    if (kind === 'smoke') {
+      if (cmd.smokes >= 4) return { ok: false, msg: 'Max smokes (4)' };
+      if (this.playerCash < 250) return { ok: false, msg: 'Need $250 for Smoke x2' };
+      this.playerCash -= 250;
+      cmd.smokes = Math.min(4, cmd.smokes + 2);
+      this.pushAudio('door_open', cmd.position, 0.7);
+      return { ok: true, msg: '+2 Smoke Grenades purchased' };
+    }
+    return { ok: false, msg: 'Unknown gear' };
+  }
+
+  private equipWeaponOnUnit(u: UnitState, weaponId: WeaponId): void {
+    const spec = getWeapon(weaponId);
+    u.weaponId = weaponId;
+    u.magSize = spec.magSize;
+    u.ammo = spec.magSize;
+    u.reserveAmmo = spec.reserveAmmo;
+    u.reloadDuration = spec.reloadDuration;
+    u.reloading = false;
+    u.reloadTimer = 0;
+    u.fireCooldown = 0;
+  }
+
+  /**
+   * "Double or Nothing" Multi-Location Escalation:
+   * Preserves surviving player squad HP, jumps to a fresh procedural location,
+   * raises starting Heat & bot skill, and multiplies Moral Standing stakes!
+   */
+  public startDoubleOrNothing(): MapData {
+    const survivingHp = new Map<string, number>();
+    for (const u of this.units) {
+      if (u.faction === this.playerFaction && u.alive) {
+        survivingHp.set(u.id, Math.max(25, Math.round(u.health)));
+      }
+    }
+
+    this.doubleOrNothingStreak += 1;
+    const locations = [404, 101, 207, 512, 777];
+    const nextSeed = locations[this.doubleOrNothingStreak % locations.length];
+    const nextMap = assembleModularMap(nextSeed);
+    this.setMap(nextMap);
+    this.resetRound('heist_extract', this.playerFaction);
+
+    // Carry over squad HP and escalate starting Heat & AI Nemesis skill!
+    for (const u of this.units) {
+      if (u.faction === this.playerFaction && survivingHp.has(u.id)) {
+        u.health = survivingHp.get(u.id)!;
+      } else if (!u.isPlayerControlled && u.role !== 'normie' && u.role !== 'vip') {
+        u.aiSkillRating = Math.min(100, u.aiSkillRating + this.doubleOrNothingStreak * 10);
+        u.aiSkillTier = skillTierFromRating(u.aiSkillRating);
+      }
+    }
+    this.objective.heatLevel = Math.min(3, this.doubleOrNothingStreak);
+    return nextMap;
+  }
+
+  private getEffectiveEyePos(unit: UnitState): Vec3 {
+    const base = getUnitEyePos(unit);
+    const lean = Number.isFinite(unit.lean) ? unit.lean : 0;
+    if (Math.abs(lean) < 0.01) return base;
+    const right = rightFromYaw(unit.yaw);
+    const offset = lean * 0.42;
+    const resolved = resolveCircleWorldCollision(
+      { x: base.x + right.x * offset, z: base.z + right.z * offset },
+      0.16,
+      this.activeColliders,
+      this.doors,
+      unit.position.y
+    );
+    return {
+      x: resolved.x,
+      y: base.y - Math.abs(lean) * 0.06,
+      z: resolved.z,
+    };
+  }
+
+  public isLineBlockedBySmoke(from: Vec3, to: Vec3): boolean {
+    if (this.smokes.length === 0) return false;
+    const segDx = to.x - from.x;
+    const segDz = to.z - from.z;
+    const segLenSq = segDx * segDx + segDz * segDz;
+    for (let i = 0; i < this.smokes.length; i++) {
+      const s = this.smokes[i];
+      if (!s.deployed) continue;
+      let t = 0;
+      if (segLenSq > 1e-6) {
+        t = Math.max(
+          0,
+          Math.min(1, ((s.position.x - from.x) * segDx + (s.position.z - from.z) * segDz) / segLenSq)
+        );
+      }
+      const cx = from.x + segDx * t;
+      const cz = from.z + segDz * t;
+      const dx = s.position.x - cx;
+      const dz = s.position.z - cz;
+      if (dx * dx + dz * dz <= s.radius * s.radius) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public throwFlashbang(thrower: UnitState): boolean {
+    if (!thrower.alive || thrower.flashbangs <= 0) return false;
+    thrower.flashbangs--;
+    const eye = this.getEffectiveEyePos(thrower);
+    const dir = forwardFromYawPitch(thrower.yaw, Math.max(-0.35, thrower.pitch + 0.16));
+    this.flashbangs.push({
+      id: `fb_${++this.eventCounter}`,
+      position: { x: eye.x + dir.x * 0.4, y: eye.y - 0.1, z: eye.z + dir.z * 0.4 },
+      velocity: { x: dir.x * 11.5, y: dir.y * 11.5 + 2.4, z: dir.z * 11.5 },
+      fuseTimer: 1.05,
+      detonated: false,
+      detonateAge: 0,
+      radius: 7.5,
+      throwerFaction: thrower.faction,
+    });
+    this.pushAudio('door_open', eye, 0.7);
+    return true;
+  }
+
+  public throwSmokeGrenade(thrower: UnitState): boolean {
+    if (!thrower.alive || thrower.smokes <= 0) return false;
+    thrower.smokes--;
+    const eye = this.getEffectiveEyePos(thrower);
+    const dir = forwardFromYawPitch(thrower.yaw, Math.max(-0.35, thrower.pitch + 0.15));
+    this.smokes.push({
+      id: `smk_${++this.eventCounter}`,
+      position: { x: eye.x + dir.x * 0.4, y: eye.y - 0.1, z: eye.z + dir.z * 0.4 },
+      velocity: { x: dir.x * 10.8, y: dir.y * 10.8 + 2.1, z: dir.z * 10.8 },
+      fuseTimer: 0.85,
+      deployed: false,
+      age: 0,
+      duration: 12.0,
+      radius: 3.6,
+      throwerFaction: thrower.faction,
+    });
+    this.pushAudio('door_open', eye, 0.65);
+    return true;
+  }
+
+  private getOrInitTrait(callsign: string, role: UnitState['role']): AITrait {
+    const existing = this.aiTraitMemory.get(callsign);
+    if (existing) return existing;
+    if (role === 'breacher') return 'POINTMAN';
+    const traits: AITrait[] = ['STANDARD', 'FLANKER', 'OFF-ANGLE', 'SHARPSHOOTER'];
+    const pick = traits[callsign.charCodeAt(callsign.length - 1) % traits.length];
+    this.aiTraitMemory.set(callsign, pick);
+    return pick;
+  }
+
+  private getOrInitSkillRating(callsign: string, seedBias: number): number {
+    const existing = this.aiSkillMemory.get(callsign);
+    if (existing !== undefined) return existing;
+    // Start AI bots at varied baseline tiers (Rookie..Veteran) so they evolve over matches
+    const initial = Math.round(28 + (seedBias % 34));
+    this.aiSkillMemory.set(callsign, initial);
+    return initial;
+  }
+
+  private evolveAISkillsAtRoundEnd(winner: Faction): void {
+    for (const u of this.units) {
+      if (u.isPlayerControlled || u.role === 'vip' || u.role === 'normie' || u.role === 'hostage') continue;
+      const prev = this.aiSkillMemory.get(u.callsign) ?? u.aiSkillRating;
+      let delta = u.kills * 8;
+      if (u.faction === winner) delta += 6;
+      if (u.alive) delta += 4;
+      if (!u.alive && u.kills === 0) delta += 3; // Adaptive learning even when eliminated!
+      const next = Math.max(15, Math.min(100, prev + delta));
+      this.aiSkillMemory.set(u.callsign, next);
+      u.aiSkillRating = next;
+      u.aiSkillTier = skillTierFromRating(next);
+
+      // Evolve Nemesis AI trait based on round performance!
+      if (u.kills >= 2) {
+        this.aiTraitMemory.set(u.callsign, 'SHARPSHOOTER');
+      } else if (u.role === 'breacher' && u.alive) {
+        this.aiTraitMemory.set(u.callsign, 'POINTMAN');
+      } else if (!u.alive && u.aiTrait === 'STANDARD') {
+        this.aiTraitMemory.set(u.callsign, 'OFF-ANGLE');
+      } else if (u.faction === winner && u.aiTrait === 'STANDARD') {
+        this.aiTraitMemory.set(u.callsign, 'FLANKER');
+      }
+      u.aiTrait = this.aiTraitMemory.get(u.callsign) ?? u.aiTrait;
+    }
+  }
+
+  private createUnit(params: {
+    id: string;
+    callsign: string;
+    squadId: string;
+    faction: Faction;
+    role: UnitState['role'];
+    isPlayerControlled: boolean;
+    x: number;
+    z: number;
+    yaw: number;
+  }): UnitState {
+    const rating = params.isPlayerControlled
+      ? 100
+      : this.getOrInitSkillRating(
+          params.callsign,
+          params.callsign.charCodeAt(0) + params.callsign.charCodeAt(params.callsign.length - 1) * 7
+        );
+    return {
+      id: params.id,
+      callsign: params.callsign,
+      squadId: params.squadId,
+      faction: params.faction,
+      role: params.role,
+      isPlayerControlled: params.isPlayerControlled,
+      alive: true,
+      health: 100,
+      maxHealth: 100,
+      position: { x: params.x, y: 0, z: params.z },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: params.yaw,
+      pitch: 0,
+      radius: 0.35,
+      height: 1.75,
+      crouching: false,
+      sprinting: false,
+      grounded: true,
+      stance: 'standing',
+      slideTimer: 0,
+      slideDir: { x: 0, z: -1 },
+      vaultTimer: 0,
+      vaultStart: { x: params.x, y: 0, z: params.z },
+      vaultEnd: { x: params.x, y: 0, z: params.z },
+      carryingObjective: false,
+      aiSkillRating: rating,
+      aiSkillTier: skillTierFromRating(rating),
+      aiTrait: params.isPlayerControlled ? 'STANDARD' : this.getOrInitTrait(params.callsign, params.role),
+      blindedTimer: 0,
+      flashbangs: params.isPlayerControlled || params.role === 'breacher' ? 2 : 0,
+      smokes: params.isPlayerControlled || params.role === 'breacher' ? 2 : 0,
+      lean: 0,
+      adrenalineTimer: 0,
+      hostageFollowingId: null,
+      hostageRescued: false,
+
+      weaponId: 'carbine',
+      armor: params.role === 'defender' ? 25 : 0,
+      maxArmor: 50,
+      ammo: 30,
+      magSize: 30,
+      reserveAmmo: 120,
+      reloading: false,
+      reloadTimer: 0,
+      reloadDuration: 1.85,
+      fireCooldown: 0,
+      recoilPitch: 0,
+      recoilYaw: 0,
+      spreadRad: 0.004,
+      shotsFiredBurst: 0,
+
+      aiState: 'IDLE',
+      waypoints: [],
+      path: [],
+      pathIndex: 0,
+      targetUnitId: null,
+      stackedDoorId: null,
+      stackSlotIndex: 0,
+      breachTargetPos: null,
+      holdPos: { x: params.x, z: params.z },
+      holdYaw: params.yaw,
+      investigatePos: null,
+      alertTimer: 0,
+      reactionTimer: 0,
+      burstTimer: 0,
+      burstPauseTimer: 0,
+      peekOffsetSign: 1,
+      lastSeenTargetPos: null,
+      suppressionTimer: 0,
+      hitFlashTimer: 0,
+      kills: 0,
+    };
+  }
+
+  public getCommander(): UnitState {
+    return this.units.find((u) => u.id === this.commanderId) ?? this.units[0];
+  }
+
+  // ==================== TACTICAL PLANNING API (TOP-DOWN & FPS) ====================
+
+  public selectUnits(mode: 'all' | 'mate1' | 'mate2' | 'unit', unitId?: string): void {
+    const playerSquad = this.squads[0];
+    if (!playerSquad) return;
+    const mates = playerSquad.memberIds.filter((id) => id !== this.commanderId);
+
+    if (mode === 'all') {
+      this.selectedUnitIds = [...mates];
+    } else if (mode === 'mate1') {
+      this.selectedUnitIds = mates[0] ? [mates[0]] : [];
+    } else if (mode === 'mate2') {
+      this.selectedUnitIds = mates[1] ? [mates[1]] : [];
+    } else if (mode === 'unit' && unitId) {
+      const target = this.units.find((u) => u.id === unitId && u.faction === this.playerFaction);
+      if (target && !target.isPlayerControlled) {
+        this.selectedUnitIds = [target.id];
+      }
+    }
+  }
+
+  public issueMoveWaypoint(worldPos: Vec2, chainShift: boolean, holdForGoCode = false): void {
+    const targets = this.getSelectedAIUnits();
+    if (targets.length === 0) return;
+
+    // Fan formation offsets so multiple selected squadmates never target the exact same point
+    const offsets: Vec2[] = [
+      { x: 0, z: 0 },
+      { x: -0.95, z: 0.45 },
+      { x: 0.95, z: 0.45 },
+      { x: 0, z: 1.05 },
+    ];
+
+    for (let i = 0; i < targets.length; i++) {
+      const u = targets[i];
+      const off = targets.length > 1 ? offsets[i % offsets.length] : { x: 0, z: 0 };
+      const goal = resolveCircleWorldCollision(
+        { x: worldPos.x + off.x, z: worldPos.z + off.z },
+        u.radius + 0.08,
+        this.activeColliders,
+        this.doors
+      );
+
+      const wp = {
+        id: `wp_${++this.eventCounter}`,
+        x: goal.x,
+        z: goal.z,
+        kind: 'move' as const,
+        holdForGoCode,
+        reached: false,
+      };
+
+      if (!chainShift) {
+        u.waypoints = [wp];
+        u.stackedDoorId = null;
+        if (!holdForGoCode) {
+          u.aiState = 'FOLLOW_WAYPOINT';
+          u.path = this.navGrid.findPath({ x: u.position.x, z: u.position.z }, goal, this.doors, false);
+          u.pathIndex = 0;
+        } else {
+          u.aiState = 'IDLE';
+          u.path = [];
+        }
+      } else {
+        u.waypoints.push(wp);
+        if (u.waypoints.length === 1 && !holdForGoCode) {
+          u.aiState = 'FOLLOW_WAYPOINT';
+          u.path = this.navGrid.findPath({ x: u.position.x, z: u.position.z }, goal, this.doors, false);
+          u.pathIndex = 0;
+        }
+      }
+    }
+  }
+
+  public issueDoorStackOrder(doorId: string, chainShift: boolean): void {
+    const door = this.doors.find((d) => d.id === doorId);
+    if (!door) return;
+    const targets = this.getSelectedAIUnits();
+    if (targets.length === 0) return;
+
+    assignStackUpOrder(targets, door, this.doors, this.navGrid, chainShift);
+    this.squads[0].goCodePending = true;
+  }
+
+  public clearSelectedPaths(): void {
+    const targets = this.getSelectedAIUnits();
+    for (const u of targets) {
+      u.waypoints = [];
+      u.path = [];
+      u.pathIndex = 0;
+      u.stackedDoorId = null;
+      if (u.alive) u.aiState = 'IDLE';
+    }
+  }
+
+  public triggerGoCode(): void {
+    const affected = executeGoCodeForFaction(
+      this.playerFaction,
+      this.units,
+      this.doors,
+      this.navGrid,
+      (door, unit) => this.breachDoor(door, unit)
+    );
+    this.goCodeActiveCount++;
+    this.goCodePulseTimer = 1.4;
+    this.squads[0].goCodePending = false;
+    this.squads[0].goCodeSequence++;
+    const cmd = this.getCommander();
+    this.pushAudio('go_code', cmd.position, affected > 0 ? 1.0 : 0.6);
+  }
+
+  public issueRegroupOrder(): void {
+    const cmd = this.getCommander();
+    if (!cmd.alive) return;
+    const mates = this.units.filter(
+      (u) => u.alive && u.squadId === cmd.squadId && !u.isPlayerControlled
+    );
+    const right = rightFromYaw(cmd.yaw);
+    const fwd = forwardFromYawPitch(cmd.yaw, 0);
+
+    for (let i = 0; i < mates.length; i++) {
+      const m = mates[i];
+      const side = i % 2 === 0 ? -1.3 : 1.3;
+      const back = -1.6 - Math.floor(i / 2) * 1.0;
+      const target = resolveCircleWorldCollision(
+        {
+          x: cmd.position.x + right.x * side + fwd.x * back,
+          z: cmd.position.z + right.z * side + fwd.z * back,
+        },
+        m.radius + 0.1,
+        this.activeColliders,
+        this.doors
+      );
+      m.stackedDoorId = null;
+      m.waypoints = [
+        {
+          id: `wp_regroup_${++this.eventCounter}`,
+          x: target.x,
+          z: target.z,
+          kind: 'move',
+          holdForGoCode: false,
+          reached: false,
+        },
+      ];
+      m.aiState = 'FOLLOW_WAYPOINT';
+      m.path = this.navGrid.findPath({ x: m.position.x, z: m.position.z }, target, this.doors, false);
+      m.pathIndex = 0;
+    }
+    this.pushAudio('go_code', cmd.position, 0.55);
+  }
+
+  public adjustMoralStanding(delta: number, reason: string): void {
+    this.moralStanding.applyShift(delta, reason, this.tick);
+  }
+
+  public swapPlayerFaction(): void {
+    const next: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+    this.resetRound(this.scenario.id, next);
+  }
+
+  private getSelectedAIUnits(): UnitState[] {
+    const list = this.units.filter(
+      (u) => u.alive && !u.isPlayerControlled && this.selectedUnitIds.includes(u.id)
+    );
+    if (list.length > 0) return list;
+    // Fallback to all living player squadmates if none explicitly selected
+    return this.units.filter(
+      (u) => u.alive && !u.isPlayerControlled && u.squadId === this.squads[0]?.id
+    );
+  }
+
+  /**
+   * Blows open a soft (drywall) interior wall mid-round, dynamically rebaking NavGrid walkability,
+   * alerting nearby defenders, and startling nearby Normies.
+   */
+  public breachSoftWall(wallId: string): boolean {
+    const col = this.activeColliders.find((c) => c.id === wallId && c.kind === 'soft_wall' && !c.breached);
+    if (!col) return false;
+    col.breached = true;
+    this.navGrid.rebake(this.activeColliders);
+    const center = {
+      x: (col.minX + col.maxX) / 2,
+      y: 1.4,
+      z: (col.minZ + col.maxZ) / 2,
+    };
+    this.pushAudio('wall_breach', center, 1.0);
+    notifyAIOfSound(
+      { x: center.x, z: center.z },
+      24.0,
+      this.playerFaction,
+      this.units,
+      this.doors,
+      this.navGrid
+    );
+    return true;
+  }
+
+  /**
+   * Active Spectator Tactical Powers: waiting players in Top-Down view can trigger room blackouts,
+   * pop/jam doors remotely, or steer the Pursuit Chopper Spotlight during Highway Chases.
+   */
+  public applySpectatorPower(
+    power: 'blackout' | 'toggle_door' | 'spotlight',
+    opts?: { targetPos?: Vec2; doorId?: string }
+  ): boolean {
+    if (power === 'spotlight' && opts?.targetPos) {
+      this.spectatorSpotlightOverride = { x: opts.targetPos.x, z: opts.targetPos.z };
+      this.spectatorSpotlightTimer = 3.5;
+      return true;
+    }
+    if (this.spectatorCooldown > 0) return false;
+
+    if (power === 'blackout') {
+      this.blackoutTimer = 5.0;
+      this.spectatorCooldown = 6.0;
+      this.pushAudio('go_code', this.getCommander().position, 0.9);
+      return true;
+    }
+    if (power === 'toggle_door') {
+      const target =
+        (opts?.doorId ? this.doors.find((d) => d.id === opts.doorId) : null) ??
+        this.doors.find((d) => !d.isOpen) ??
+        this.doors[0];
+      if (!target) return false;
+      target.isOpen = !target.isOpen;
+      this.spectatorCooldown = 4.0;
+      this.pushAudio('door_open', { x: target.centerPos.x, y: 1.2, z: target.centerPos.z }, 0.95);
+      return true;
+    }
+    return false;
+  }
+
+  // ==================== FIXED 60Hz SIMULATION STEP ====================
+
+  public step(intent: InputIntent, mode: 'topdown' | 'fps'): void {
+    const dt = FIXED_DT;
+    this.tick++;
+    this.timeSeconds += dt;
+
+    // Clear per-tick transient audio & expire old visual tracer/damage events
+    this.recentAudio = [];
+    this.recentProjectiles = this.recentProjectiles.filter(
+      (p) => this.timeSeconds - p.timestamp < 0.16
+    );
+    this.recentDamage = this.recentDamage.filter((d) => this.timeSeconds - d.timestamp < 0.85);
+
+    if (this.goCodePulseTimer > 0) {
+      this.goCodePulseTimer = Math.max(0, this.goCodePulseTimer - dt);
+    }
+    if (this.blackoutTimer > 0) {
+      this.blackoutTimer = Math.max(0, this.blackoutTimer - dt);
+    }
+    if (this.spectatorCooldown > 0) {
+      this.spectatorCooldown = Math.max(0, this.spectatorCooldown - dt);
+    }
+    if (this.spectatorSpotlightTimer > 0) {
+      this.spectatorSpotlightTimer = Math.max(0, this.spectatorSpotlightTimer - dt);
+      if (this.spectatorSpotlightTimer <= 0) {
+        this.spectatorSpotlightOverride = null;
+      }
+    }
+    if (this.playerHitMarker.timer > 0) {
+      this.playerHitMarker.timer = Math.max(0, this.playerHitMarker.timer - dt);
+      if (this.playerHitMarker.timer <= 0) {
+        this.playerHitMarker.active = false;
+      }
+    }
+
+    // Step Moral Standing probation drift
+    this.moralStanding.step(dt);
+
+    // Step Tournament vote countdown if active
+    const votedScenario = this.tournament.step(dt);
+    if (votedScenario) {
+      this.resetRound(votedScenario, getScenario(votedScenario).attackerFactionDefault);
+      return;
+    }
+
+    // Update doors smooth swing interpolation
+    for (let i = 0; i < this.doors.length; i++) {
+      const d = this.doors[i];
+      const target = d.isOpen ? 1 : 0;
+      const speed = d.breached ? 6.5 : 4.2;
+      if (d.openFraction < target) {
+        d.openFraction = Math.min(1, d.openFraction + speed * dt);
+      } else if (d.openFraction > target) {
+        d.openFraction = Math.max(0, d.openFraction - speed * dt);
+      }
+    }
+
+    if (this.roundOver) return;
+
+    // Round timer
+    this.roundTimeRemaining = Math.max(0, this.roundTimeRemaining - dt);
+    if (this.roundTimeRemaining <= 0) {
+      if (this.scenario.objectiveType === 'hostage_rescue') {
+        this.finishRound('outlaw', 'ROUND TIMER EXPIRED — RATS HELD HOSTAGES');
+      } else {
+        const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+        this.finishRound(defFaction, 'ROUND TIMER EXPIRED — DEFENDERS HELD COMPOUND');
+      }
+      return;
+    }
+
+    // Update weapon timers, adrenaline killstreak & hit flashes on all units
+    for (let i = 0; i < this.units.length; i++) {
+      const u = this.units[i];
+      if (u.fireCooldown > 0) u.fireCooldown = Math.max(0, u.fireCooldown - dt);
+      if (u.hitFlashTimer > 0) u.hitFlashTimer = Math.max(0, u.hitFlashTimer - dt);
+      if (u.adrenalineTimer > 0) u.adrenalineTimer = Math.max(0, u.adrenalineTimer - dt);
+      // Smooth recoil recovery
+      u.recoilPitch *= Math.pow(0.001, dt);
+      u.recoilYaw *= Math.pow(0.001, dt);
+      if (u.fireCooldown <= 0) {
+        u.shotsFiredBurst = Math.max(0, u.shotsFiredBurst - dt * 12);
+      }
+      if (u.reloading) {
+        const reloadMult = u.adrenalineTimer > 0 ? 2.0 : 1.0;
+        u.reloadTimer -= dt * reloadMult;
+        if (u.reloadTimer <= 0) {
+          const needed = u.magSize - u.ammo;
+          const take = Math.min(needed, u.reserveAmmo);
+          u.ammo += take;
+          u.reserveAmmo -= take;
+          u.reloading = false;
+          u.reloadTimer = 0;
+        }
+      }
+    }
+
+    if (this.chase.active) {
+      this.stepChasePhase(intent, dt);
+      return;
+    }
+
+    // Global tactical hotkeys (work identically in Top-Down AND FPS)
+    if (intent.goCodePressed) {
+      this.triggerGoCode();
+    }
+    if (intent.regroupPressed) {
+      this.issueRegroupOrder();
+    }
+
+    // Update player commander unit
+    this.updatePlayerCommander(intent, mode, dt);
+
+    // Update all AI units
+    const aiCtx = {
+      dt,
+      tick: this.tick,
+      units: this.units,
+      doors: this.doors,
+      colliders: this.activeColliders,
+      navGrid: this.navGrid,
+      objective: this.objective,
+      extractionZone: this.map.extractionZone,
+      playerFaction: this.playerFaction,
+      rand: this.rand,
+      smokes: this.smokes,
+      onFireWeapon: (shooter: UnitState, aimYaw: number, aimPitch: number) =>
+        this.fireHitscanShot(shooter, aimYaw, aimPitch),
+      onBreachDoor: (door: DoorState, unit: UnitState) => this.breachDoor(door, unit),
+      onPickupObjective: (unit: UnitState) => this.pickupObjective(unit),
+      onThrowSmoke: (unit: UnitState) => this.throwSmokeGrenade(unit),
+      onThrowFlashbang: (unit: UnitState) => this.throwFlashbang(unit),
+      onNormieEscaped: (normie: UnitState) => {
+        this.normiesEscaped++;
+        if (!this.objective.alarmTriggered && !this.objective.extracted) {
+          // First fleeing Normie raises stealth tension (Heat 1 warning); 2+ escapes trip full QRF Alarm!
+          if (this.normiesEscaped < 2) {
+            this.objective.heatLevel = Math.max(1, this.objective.heatLevel);
+            this.pushAudio('normie_panic', normie.position, 0.85);
+            return;
+          }
+          this.objective.alarmTriggered = true;
+          this.objective.heatLevel = 2;
+          this.objective.reinforcementCountdown = 10.0;
+          this.alarmBeepAccum = 1.6;
+          this.pushAudio('alarm_pulse', normie.position, 1.0);
+          notifyAIOfSound(
+            { x: normie.position.x, z: normie.position.z },
+            60,
+            this.playerFaction,
+            this.units,
+            this.doors,
+            this.navGrid
+          );
+        }
+      },
+    };
+
+    for (let i = 0; i < this.units.length; i++) {
+      const u = this.units[i];
+      if (!u.isPlayerControlled && u.role !== 'hostage') {
+        updateUnitAI(u, aiCtx);
+      }
+    }
+
+    // Update flashbang & smoke grenades
+    this.updateFlashbangs(dt);
+    this.updateSmokes(dt);
+
+    // Update Hostage Rescue escort following & extraction
+    if (this.scenario.objectiveType === 'hostage_rescue') {
+      this.updateHostages(dt);
+    }
+
+    // Update Enforcer building defenses (Security Cameras & Laser Tripwires)
+    this.updateEnforcerDefenses(dt);
+
+    // Update Objective, Alarm/Heat Escalation, Reinforcements, and Extraction Win/Loss
+    this.updateObjectiveAndWinConditions(dt);
+  }
+
+  private updateEnforcerDefenses(dt: number): void {
+    // 1. Security Cameras sweep and detect attackers (Rats) in cone -> trips Alarm!
+    for (const cam of this.securityCameras) {
+      if (!cam.alive) continue;
+      cam.yaw = cam.sweepCenter + Math.sin(this.timeSeconds * 0.95) * cam.sweepRange;
+
+      let spotted = false;
+      const fwdX = -Math.sin(cam.yaw);
+      const fwdZ = -Math.cos(cam.yaw);
+      for (const u of this.units) {
+        if (!u.alive || u.faction !== this.playerFaction || this.playerFaction === 'order') continue;
+        const dx = u.position.x - cam.position.x;
+        const dz = u.position.z - cam.position.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 11.5 || dist < 0.2) continue;
+        const dot = (dx * fwdX + dz * fwdZ) / dist;
+        if (dot < 0.72) continue; // ~88 deg camera FOV
+        if (
+          hasLineOfSight(cam.position, getUnitEyePos(u), this.activeColliders, this.doors) &&
+          !this.isLineBlockedBySmoke(cam.position, getUnitEyePos(u))
+        ) {
+          spotted = true;
+          break;
+        }
+      }
+
+      if (spotted) {
+        cam.alertProgress = Math.min(100, cam.alertProgress + 62 * dt);
+        if (cam.alertProgress >= 100 && !this.objective.alarmTriggered) {
+          this.objective.alarmTriggered = true;
+          this.objective.heatLevel = Math.max(2, this.objective.heatLevel);
+          this.objective.reinforcementCountdown = 10.0;
+          this.pushAudio('alarm_pulse', cam.position, 1.0);
+          notifyAIOfSound(
+            { x: cam.position.x, z: cam.position.z },
+            60,
+            this.playerFaction,
+            this.units,
+            this.doors,
+            this.navGrid
+          );
+        }
+      } else {
+        cam.alertProgress = Math.max(0, cam.alertProgress - 32 * dt);
+      }
+    }
+
+    // 2. Laser Tripwires: upright attackers crossing beam trip Alarm + take 15 shock; crouch/slide slips under!
+    for (const laser of this.laserTripwires) {
+      if (!laser.active || laser.tripped) continue;
+      const segDx = laser.end.x - laser.start.x;
+      const segDz = laser.end.z - laser.start.z;
+      const segLenSq = segDx * segDx + segDz * segDz || 1;
+
+      for (const u of this.units) {
+        if (!u.alive || u.faction !== this.playerFaction || this.playerFaction === 'order') continue;
+        // Crouching or sliding passes cleanly UNDER the y=0.88m laser beam!
+        if (u.crouching || u.stance === 'sliding') continue;
+        const t = Math.max(
+          0,
+          Math.min(
+            1,
+            ((u.position.x - laser.start.x) * segDx + (u.position.z - laser.start.z) * segDz) /
+              segLenSq
+          )
+        );
+        const cx = laser.start.x + segDx * t;
+        const cz = laser.start.z + segDz * t;
+        const d = Math.hypot(u.position.x - cx, u.position.z - cz);
+        if (d < u.radius + 0.12) {
+          laser.tripped = true;
+          laser.active = false;
+          u.health = Math.max(1, u.health - 15);
+          u.hitFlashTimer = 0.25;
+          this.pushAudio('alarm_pulse', u.position, 1.0);
+          if (!this.objective.alarmTriggered) {
+            this.objective.alarmTriggered = true;
+            this.objective.heatLevel = Math.max(2, this.objective.heatLevel);
+            this.objective.reinforcementCountdown = 10.0;
+          }
+          notifyAIOfSound(
+            { x: cx, z: cz },
+            60,
+            this.playerFaction,
+            this.units,
+            this.doors,
+            this.navGrid
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  private updateFlashbangs(dt: number): void {
+    for (let i = this.flashbangs.length - 1; i >= 0; i--) {
+      const fb = this.flashbangs[i];
+      if (fb.detonated) {
+        fb.detonateAge += dt;
+        if (fb.detonateAge > 0.45) {
+          this.flashbangs.splice(i, 1);
+        }
+        continue;
+      }
+
+      fb.velocity.y -= 18.0 * dt;
+      const nx = fb.position.x + fb.velocity.x * dt;
+      const nz = fb.position.z + fb.velocity.z * dt;
+      const resolved = resolveCircleWorldCollision(
+        { x: nx, z: nz },
+        0.16,
+        this.activeColliders,
+        this.doors,
+        fb.position.y
+      );
+      if (Math.hypot(resolved.x - nx, resolved.z - nz) > 0.01) {
+        fb.velocity.x *= -0.45;
+        fb.velocity.z *= -0.45;
+      }
+      fb.position.x = resolved.x;
+      fb.position.z = resolved.z;
+      fb.position.y += fb.velocity.y * dt;
+      if (fb.position.y <= 0.14) {
+        fb.position.y = 0.14;
+        fb.velocity.y = Math.abs(fb.velocity.y) > 1.2 ? -fb.velocity.y * 0.38 : 0;
+        fb.velocity.x *= 0.72;
+        fb.velocity.z *= 0.72;
+      }
+
+      fb.fuseTimer -= dt;
+      if (fb.fuseTimer <= 0) {
+        fb.detonated = true;
+        fb.detonateAge = 0;
+        this.pushAudio('flashbang_pop', fb.position, 1.0);
+        notifyAIOfSound(
+          { x: fb.position.x, z: fb.position.z },
+          24.0,
+          fb.throwerFaction,
+          this.units,
+          this.doors,
+          this.navGrid
+        );
+
+        // Blind any unit within radius with clean LOS (threshold breach flashes never self-blind the breaching squad!)
+        const isBreachFlash = fb.id.startsWith('fb_breach_');
+        for (const u of this.units) {
+          if (!u.alive || u.role === 'normie' || u.role === 'hostage') continue;
+          if (isBreachFlash && u.faction === fb.throwerFaction) continue;
+          const dist = Math.hypot(u.position.x - fb.position.x, u.position.z - fb.position.z);
+          if (dist > fb.radius) continue;
+          const eye = getUnitEyePos(u);
+          if (hasLineOfSight(fb.position, eye, this.activeColliders, this.doors)) {
+            // Friendly thrower gets shorter self-blind; enemies get full 3.2s blind!
+            const dur = u.faction === fb.throwerFaction ? 1.1 : 3.2;
+            u.blindedTimer = Math.max(u.blindedTimer, dur);
+          }
+        }
+      }
+    }
+  }
+
+  private updateSmokes(dt: number): void {
+    for (let i = this.smokes.length - 1; i >= 0; i--) {
+      const s = this.smokes[i];
+      if (s.deployed) {
+        s.age += dt;
+        if (s.age >= s.duration) {
+          this.smokes.splice(i, 1);
+        }
+        continue;
+      }
+
+      s.velocity.y -= 18.0 * dt;
+      const nx = s.position.x + s.velocity.x * dt;
+      const nz = s.position.z + s.velocity.z * dt;
+      const resolved = resolveCircleWorldCollision(
+        { x: nx, z: nz },
+        0.16,
+        this.activeColliders,
+        this.doors,
+        s.position.y
+      );
+      if (Math.hypot(resolved.x - nx, resolved.z - nz) > 0.01) {
+        s.velocity.x *= -0.4;
+        s.velocity.z *= -0.4;
+      }
+      s.position.x = resolved.x;
+      s.position.z = resolved.z;
+      s.position.y += s.velocity.y * dt;
+      if (s.position.y <= 0.14) {
+        s.position.y = 0.14;
+        s.velocity.y = Math.abs(s.velocity.y) > 1.0 ? -s.velocity.y * 0.35 : 0;
+        s.velocity.x *= 0.68;
+        s.velocity.z *= 0.68;
+      }
+
+      s.fuseTimer -= dt;
+      if (s.fuseTimer <= 0) {
+        s.deployed = true;
+        s.age = 0;
+        s.velocity.x = 0;
+        s.velocity.y = 0;
+        s.velocity.z = 0;
+        this.pushAudio('near_miss', s.position, 0.9);
+        notifyAIOfSound(
+          { x: s.position.x, z: s.position.z },
+          14.0,
+          s.throwerFaction,
+          this.units,
+          this.doors,
+          this.navGrid
+        );
+      }
+    }
+  }
+
+  private updateHostages(dt: number): void {
+    const ez = this.map.extractionZone;
+    for (const h of this.units) {
+      if (h.role !== 'hostage' || !h.alive || h.hostageRescued) continue;
+
+      if (!h.hostageFollowingId) {
+        h.velocity.x = 0;
+        h.velocity.z = 0;
+        h.crouching = true;
+        h.stance = 'crouching';
+        h.aiState = 'NORMIE_COWER';
+        continue;
+      }
+
+      const leader = this.units.find((u) => u.id === h.hostageFollowingId && u.alive);
+      if (!leader) {
+        h.hostageFollowingId = null;
+        h.crouching = true;
+        h.stance = 'crouching';
+        h.aiState = 'NORMIE_COWER';
+        continue;
+      }
+
+      h.crouching = false;
+      h.stance = 'standing';
+      h.aiState = 'FOLLOW_WAYPOINT';
+
+      const dx = leader.position.x - h.position.x;
+      const dz = leader.position.z - h.position.z;
+      const dist = Math.hypot(dx, dz);
+
+      if (dist > 1.35) {
+        // Re-plan path occasionally when leader is farther away or behind walls
+        if (dist > 2.4 && (h.path.length === 0 || this.tick % 20 === 0)) {
+          h.path = this.navGrid.findPath(
+            { x: h.position.x, z: h.position.z },
+            { x: leader.position.x, z: leader.position.z },
+            this.doors,
+            false
+          );
+          h.pathIndex = 0;
+        }
+        let tx = leader.position.x;
+        let tz = leader.position.z;
+        if (h.path.length > 0 && h.pathIndex < h.path.length) {
+          const wp = h.path[h.pathIndex];
+          if (Math.hypot(wp.x - h.position.x, wp.z - h.position.z) < 0.55) {
+            h.pathIndex++;
+          }
+          if (h.pathIndex < h.path.length) {
+            tx = h.path[h.pathIndex].x;
+            tz = h.path[h.pathIndex].z;
+          }
+        }
+        const mdx = tx - h.position.x;
+        const mdz = tz - h.position.z;
+        const mLen = Math.hypot(mdx, mdz) || 1;
+        const speed = 4.15;
+        const nextPos = resolveCircleWorldCollision(
+          { x: h.position.x + (mdx / mLen) * speed * dt, z: h.position.z + (mdz / mLen) * speed * dt },
+          h.radius,
+          this.activeColliders,
+          this.doors
+        );
+        h.velocity.x = (nextPos.x - h.position.x) / dt;
+        h.velocity.z = (nextPos.z - h.position.z) / dt;
+        h.position.x = nextPos.x;
+        h.position.z = nextPos.z;
+        h.yaw = Math.atan2(-mdx, -mdz);
+      } else {
+        h.velocity.x = 0;
+        h.velocity.z = 0;
+      }
+
+      // Check Extraction Bay rescue!
+      if (
+        h.position.x >= ez.minX &&
+        h.position.x <= ez.maxX &&
+        h.position.z >= ez.minZ &&
+        h.position.z <= ez.maxZ
+      ) {
+        h.hostageRescued = true;
+        h.hostageFollowingId = null;
+        h.velocity.x = 0;
+        h.velocity.z = 0;
+        h.aiState = 'IDLE';
+        this.pushAudio('bag_pickup', h.position, 1.0);
+        if (this.playerFaction === 'order') {
+          this.awardCash(400);
+          this.moralStanding.applyShift(+12, `Rescued ${h.callsign}`, this.tick);
+        }
+      }
+    }
+  }
+
+  private updatePlayerCommander(intent: InputIntent, mode: 'topdown' | 'fps', dt: number): void {
+    const cmd = this.getCommander();
+    if (!cmd.alive) {
+      this.contextualPrompt = 'COMMANDER DOWN — PRESS [F5] TO RESET OR [TAB] FOR OVERVIEW';
+      this.aimedDoorId = null;
+      return;
+    }
+
+    if (mode === 'fps') {
+      cmd.yaw = intent.yaw;
+      cmd.pitch = Math.max(-1.42, Math.min(1.42, intent.pitch));
+
+      const fwd = forwardFromYawPitch(cmd.yaw, 0);
+      const right = rightFromYaw(cmd.yaw);
+
+      // 1. Active Cover Vault arc (smooth 0.34s hop cleanly over waist-high cover!)
+      if (cmd.vaultTimer > 0) {
+        cmd.vaultTimer = Math.max(0, cmd.vaultTimer - dt);
+        const t = 1 - cmd.vaultTimer / 0.34;
+        cmd.position.x = cmd.vaultStart.x + (cmd.vaultEnd.x - cmd.vaultStart.x) * t;
+        cmd.position.z = cmd.vaultStart.z + (cmd.vaultEnd.z - cmd.vaultStart.z) * t;
+        cmd.position.y = Math.sin(t * Math.PI) * 1.12;
+        cmd.grounded = cmd.vaultTimer <= 0;
+        cmd.crouching = false;
+        cmd.sprinting = false;
+        cmd.stance = 'vaulting';
+        if (cmd.vaultTimer <= 0) {
+          cmd.position.y = 0;
+          cmd.grounded = true;
+        }
+      } else {
+        // Trigger Cover Vault OR Jump on Space!
+        if (intent.jumpPressed && cmd.grounded) {
+          const vaultEnd =
+            intent.moveForward > -0.1
+              ? findVaultableCoverAhead(
+                  cmd.position,
+                  cmd.yaw,
+                  cmd.radius,
+                  this.activeColliders,
+                  this.doors
+                )
+              : null;
+          if (vaultEnd) {
+            cmd.vaultStart = { ...cmd.position };
+            cmd.vaultEnd = vaultEnd;
+            cmd.vaultTimer = 0.34;
+            cmd.slideTimer = 0;
+            cmd.grounded = false;
+            cmd.stance = 'vaulting';
+            this.pushAudio('door_open', cmd.position, 0.7);
+          } else {
+            // Crisp vertical jump!
+            cmd.velocity.y = 6.9;
+            cmd.grounded = false;
+            cmd.slideTimer = 0;
+            cmd.stance = 'airborne';
+          }
+        }
+
+        if (cmd.vaultTimer <= 0) {
+          // Trigger Tactical Slide when pressing Crouch (Ctrl/C) while sprinting!
+          if (
+            intent.crouchJustPressed &&
+            cmd.grounded &&
+            cmd.slideTimer <= 0 &&
+            intent.sprint &&
+            intent.moveForward > 0.2
+          ) {
+            cmd.slideTimer = 0.52;
+            const sx = fwd.x * intent.moveForward + right.x * intent.moveRight;
+            const sz = fwd.z * intent.moveForward + right.z * intent.moveRight;
+            const sl = Math.hypot(sx, sz) || 1;
+            cmd.slideDir = { x: sx / sl, z: sz / sl };
+            this.pushAudio('door_open', cmd.position, 0.55);
+          }
+
+          // Vertical gravity physics
+          if (!cmd.grounded) {
+            cmd.velocity.y -= 22.0 * dt;
+            cmd.position.y += cmd.velocity.y * dt;
+            if (cmd.position.y <= 0) {
+              cmd.position.y = 0;
+              cmd.velocity.y = 0;
+              cmd.grounded = true;
+            }
+          }
+
+          // Horizontal movement (Slide vs Sprint vs Walk vs Crouch)
+          if (cmd.slideTimer > 0) {
+            cmd.slideTimer = Math.max(0, cmd.slideTimer - dt);
+            const slideSpeed = 3.2 + (cmd.slideTimer / 0.52) * 4.8; // 8.0 m/s burst tapering down
+            cmd.crouching = true;
+            cmd.sprinting = false;
+            cmd.height = 1.02;
+            cmd.stance = 'sliding';
+            const nextPos = resolveCircleWorldCollision(
+              {
+                x: cmd.position.x + cmd.slideDir.x * slideSpeed * dt,
+                z: cmd.position.z + cmd.slideDir.z * slideSpeed * dt,
+              },
+              cmd.radius,
+              this.activeColliders,
+              this.doors,
+              cmd.position.y
+            );
+            cmd.velocity.x = (nextPos.x - cmd.position.x) / dt;
+            cmd.velocity.z = (nextPos.z - cmd.position.z) / dt;
+            cmd.position.x = nextPos.x;
+            cmd.position.z = nextPos.z;
+          } else {
+            cmd.crouching = intent.crouch && cmd.grounded;
+            cmd.height = cmd.crouching ? 1.15 : 1.75;
+            cmd.sprinting =
+              intent.sprint &&
+              !cmd.crouching &&
+              intent.moveForward > 0.2 &&
+              !intent.fireHeld &&
+              cmd.grounded;
+            cmd.stance = !cmd.grounded
+              ? 'airborne'
+              : cmd.crouching
+                ? 'crouching'
+                : cmd.sprinting
+                  ? 'sprinting'
+                  : 'standing';
+
+            const baseSpeed = cmd.crouching
+              ? PLAYER_CROUCH_SPEED
+              : cmd.sprinting
+                ? PLAYER_SPRINT_SPEED
+                : PLAYER_WALK_SPEED;
+            const adrenalineMult = cmd.adrenalineTimer > 0 ? 1.14 : 1.0;
+            const speed =
+              (cmd.carryingObjective ? baseSpeed * BAG_CARRY_MULTIPLIER : baseSpeed) *
+              adrenalineMult;
+
+            let mx = fwd.x * intent.moveForward + right.x * intent.moveRight;
+            let mz = fwd.z * intent.moveForward + right.z * intent.moveRight;
+            const mLen = Math.hypot(mx, mz);
+            if (mLen > 1) {
+              mx /= mLen;
+              mz /= mLen;
+            }
+
+            const nextPos = resolveCircleWorldCollision(
+              { x: cmd.position.x + mx * speed * dt, z: cmd.position.z + mz * speed * dt },
+              cmd.radius,
+              this.activeColliders,
+              this.doors,
+              cmd.position.y
+            );
+
+            cmd.velocity.x = (nextPos.x - cmd.position.x) / dt;
+            cmd.velocity.z = (nextPos.z - cmd.position.z) / dt;
+            cmd.position.x = nextPos.x;
+            cmd.position.z = nextPos.z;
+          }
+        }
+      }
+
+      // Dynamic CS-style weapon spread based on equipped WeaponSpec
+      const wSpec = getWeapon(cmd.weaponId);
+      const moveSpeed = Math.hypot(cmd.velocity.x, cmd.velocity.z);
+      const baseSpread = cmd.crouching ? wSpec.baseSpread * 0.55 : wSpec.baseSpread;
+      const airSpread = !cmd.grounded ? 0.024 : 0;
+      const moveSpread = (moveSpeed / PLAYER_SPRINT_SPEED) * 0.022 * wSpec.moveSpreadMult;
+      const burstSpread = Math.min(0.028, cmd.shotsFiredBurst * 0.0045);
+      cmd.spreadRad = baseSpread + moveSpread + burstSpread + airSpread;
+
+      if (cmd.blindedTimer > 0) {
+        cmd.blindedTimer = Math.max(0, cmd.blindedTimer - dt);
+      }
+
+      // Smooth Tactical Lean Left/Right (-1..+1); cancels during sprint/slide/vault/airborne (guarded against NaN)
+      if (!Number.isFinite(cmd.lean)) cmd.lean = 0;
+      const canLean =
+        cmd.grounded && !cmd.sprinting && cmd.slideTimer <= 0 && cmd.vaultTimer <= 0;
+      const rawLean = Number.isFinite(intent.leanInput) ? (intent.leanInput as number) : 0;
+      const targetLean = canLean ? Math.max(-1, Math.min(1, rawLean)) : 0;
+      const leanDelta = targetLean - cmd.lean;
+      const leanStep = 10.0 * dt;
+      if (Math.abs(leanDelta) <= leanStep) {
+        cmd.lean = targetLean;
+      } else {
+        cmd.lean += Math.sign(leanDelta) * leanStep;
+      }
+
+      // [X] Throw Tactical Flashbang
+      if (intent.flashbangPressed && cmd.flashbangs > 0) {
+        this.throwFlashbang(cmd);
+      }
+
+      // [H] Throw Tactical Smoke Grenade
+      if (intent.smokePressed && cmd.smokes > 0) {
+        this.throwSmokeGrenade(cmd);
+      }
+
+      // Reload
+      if (intent.reloadPressed && !cmd.reloading && cmd.ammo < cmd.magSize && cmd.reserveAmmo > 0) {
+        cmd.reloading = true;
+        cmd.reloadTimer = cmd.reloadDuration;
+        this.pushAudio('reload', cmd.position, 0.85);
+      }
+
+      // Fire weapon
+      if ((intent.fireHeld || intent.fireJustPressed) && !cmd.reloading && cmd.fireCooldown <= 0) {
+        if (cmd.ammo > 0) {
+          const jitterYaw = (this.rand() - 0.5) * 2 * cmd.spreadRad;
+          const jitterPitch = (this.rand() - 0.5) * 2 * cmd.spreadRad;
+          this.fireHitscanShot(
+            cmd,
+            cmd.yaw + cmd.recoilYaw + jitterYaw,
+            cmd.pitch + cmd.recoilPitch + jitterPitch
+          );
+          cmd.shotsFiredBurst = Math.min(8, cmd.shotsFiredBurst + 1);
+          // Crisp controllable vertical recoil kick scaled by equipped weapon
+          const rKick = wSpec.recoilPitch;
+          cmd.recoilPitch = Math.min(0.11, cmd.recoilPitch + (cmd.crouching ? rKick * 0.72 : rKick));
+          cmd.recoilYaw += (this.rand() - 0.5) * 0.009;
+        } else if (cmd.reserveAmmo > 0) {
+          cmd.reloading = true;
+          cmd.reloadTimer = cmd.reloadDuration;
+          this.pushAudio('reload', cmd.position, 0.85);
+        }
+      }
+
+      // Contextual Door, Soft Wall, Hostage, Normie & Objective detection
+      const eye = this.getEffectiveEyePos(cmd);
+      const aimDir = forwardFromYawPitch(cmd.yaw, cmd.pitch);
+      const aimedDoor = raycastAimedDoor(eye, aimDir, 4.4, this.activeColliders, this.doors);
+      this.aimedDoorId = aimedDoor ? aimedDoor.id : null;
+
+      const aimedSoftWall = raycastAimedSoftWall(eye, aimDir, 3.2, this.activeColliders, this.doors);
+      this.aimedSoftWallId = aimedSoftWall ? aimedSoftWall.id : null;
+
+      let nearbyHostage: UnitState | undefined;
+      if (this.scenario.objectiveType === 'hostage_rescue' && this.playerFaction === 'order') {
+        let bestUnfollowed: UnitState | undefined;
+        let bestUnfollowedDist = 2.6;
+        let bestFollowed: UnitState | undefined;
+        let bestFollowedDist = 2.6;
+        for (const u of this.units) {
+          if (!u.alive || u.role !== 'hostage' || u.hostageRescued) continue;
+          const d = Math.hypot(u.position.x - cmd.position.x, u.position.z - cmd.position.z);
+          if (d >= 2.6) continue;
+          if (!u.hostageFollowingId) {
+            if (d < bestUnfollowedDist) {
+              bestUnfollowedDist = d;
+              bestUnfollowed = u;
+            }
+          } else if (d < bestFollowedDist) {
+            bestFollowedDist = d;
+            bestFollowed = u;
+          }
+        }
+        nearbyHostage = bestUnfollowed ?? bestFollowed;
+      }
+
+      const nearbyNormie = this.units.find(
+        (u) =>
+          u.alive &&
+          u.role === 'normie' &&
+          Math.hypot(u.position.x - cmd.position.x, u.position.z - cmd.position.z) < 2.4
+      );
+
+      const distToBag = Math.hypot(
+        this.objective.position.x - cmd.position.x,
+        this.objective.position.z - cmd.position.z
+      );
+      const canGrabBag =
+        (this.objective.type === 'vault_bag' ||
+          this.objective.type === 'vehicle_escape' ||
+          (this.objective.type === 'hostage_rescue' && this.playerFaction === 'outlaw')) &&
+        !this.objective.extracted &&
+        this.objective.carrierId === null &&
+        distToBag < 2.2;
+
+      const vaultPrompt =
+        cmd.grounded &&
+        findVaultableCoverAhead(cmd.position, cmd.yaw, cmd.radius, this.activeColliders, this.doors) !==
+          null;
+
+      const nearbyLaser = this.laserTripwires.find(
+        (l) =>
+          l.active &&
+          Math.hypot(
+            (l.start.x + l.end.x) / 2 - cmd.position.x,
+            (l.start.z + l.end.z) / 2 - cmd.position.z
+          ) < 2.2
+      );
+
+      if (nearbyHostage) {
+        this.contextualPrompt =
+          nearbyHostage.hostageFollowingId === cmd.id
+            ? `[E] HOLD ${nearbyHostage.callsign} HERE  |  ESCORT TO EXTRACTION BAY`
+            : `[E] ESCORT ${nearbyHostage.callsign} TO EXTRACTION BAY (+$400)`;
+      } else if (canGrabBag) {
+        this.contextualPrompt = '[E] GRAB VAULT BAG (TRIPS ALARM)';
+      } else if (nearbyLaser) {
+        this.contextualPrompt = '[E] DISARM LASER TRIPWIRE (+$150)  |  OR CROUCH/SLIDE UNDER';
+      } else if (aimedSoftWall) {
+        this.contextualPrompt = '[E] BREACH SOFT WALL (BLOWS 2m OPENING)';
+      } else if (nearbyNormie) {
+        this.contextualPrompt =
+          this.playerFaction === 'order'
+            ? this.securedNormieIds.has(nearbyNormie.id)
+              ? `${nearbyNormie.callsign} SECURED`
+              : `[E] SECURE ${nearbyNormie.callsign} (+8 ENFORCER MORAL)`
+            : `[E] INTIMIDATE ${nearbyNormie.callsign} DOWN (DELAY ALARM)`;
+      } else if (cmd.carryingObjective && aimedDoor) {
+        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK UP  |  [G] GO-CODE`;
+      } else if (cmd.carryingObjective) {
+        this.contextualPrompt = '[E] DROP VAULT BAG  |  SPRINT TO GREEN EXTRACTION BAY';
+      } else if (aimedDoor) {
+        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK UP  |  [G] GO-CODE`;
+      } else if (vaultPrompt) {
+        this.contextualPrompt = '[SPACE] VAULT COVER';
+      } else {
+        this.contextualPrompt = null;
+      }
+
+      // [E] Interact: Hostage Escort, Vault Bag, Soft Wall Breach, Normie Secure/Intimidate, or Door
+      if (intent.interactPressed) {
+        if (nearbyHostage) {
+          nearbyHostage.hostageFollowingId =
+            nearbyHostage.hostageFollowingId === cmd.id ? null : cmd.id;
+          nearbyHostage.crouching = nearbyHostage.hostageFollowingId === null;
+          this.pushAudio('go_code', nearbyHostage.position, 0.85);
+        } else if (canGrabBag) {
+          this.pickupObjective(cmd);
+        } else if (nearbyLaser) {
+          nearbyLaser.active = false;
+          this.awardCash(150);
+          this.pushAudio('go_code', cmd.position, 0.8);
+        } else if (aimedSoftWall) {
+          this.breachSoftWall(aimedSoftWall.id);
+        } else if (nearbyNormie) {
+          nearbyNormie.aiState = 'NORMIE_COWER';
+          nearbyNormie.crouching = true;
+          nearbyNormie.alertTimer = 18.0;
+          nearbyNormie.path = [];
+          this.pushAudio('normie_panic', nearbyNormie.position, 0.8);
+          if (this.playerFaction === 'order' && !this.securedNormieIds.has(nearbyNormie.id)) {
+            this.securedNormieIds.add(nearbyNormie.id);
+            this.awardCash(250);
+            this.moralStanding.applyShift(+8, `Secured ${nearbyNormie.callsign}`, this.tick);
+          }
+        } else if (aimedDoor) {
+          this.toggleDoorManual(aimedDoor, cmd);
+        } else if (cmd.carryingObjective) {
+          this.dropObjective(cmd);
+        }
+      }
+
+      // [F] Contextual Squad Command: Stack Up on aimed door (or move/clear aimed room)
+      if (intent.squadOrderPressed) {
+        if (aimedDoor) {
+          const mates = this.units.filter(
+            (u) => u.alive && u.squadId === cmd.squadId && !u.isPlayerControlled
+          );
+          assignStackUpOrder(mates, aimedDoor, this.doors, this.navGrid, false);
+          this.squads[0].goCodePending = true;
+          this.pushAudio('go_code', cmd.position, 0.5);
+        }
+      }
+    } else {
+      // In Top-Down mode, commander stands still holding position (never resets or teleports!)
+      cmd.velocity.x = 0;
+      cmd.velocity.z = 0;
+      cmd.sprinting = false;
+      this.contextualPrompt = null;
+      this.aimedDoorId = null;
+      this.aimedSoftWallId = null;
+    }
+  }
+
+  private fireHitscanShot(shooter: UnitState, aimYaw: number, aimPitch: number): void {
+    const spec = getWeapon(shooter.weaponId);
+    shooter.ammo = Math.max(0, shooter.ammo - 1);
+    shooter.fireCooldown = shooter.isPlayerControlled ? spec.fireInterval : 0.16;
+
+    const origin = this.getEffectiveEyePos(shooter);
+    const pelletCount = shooter.isPlayerControlled ? spec.pellets : 1;
+
+    for (let p = 0; p < pelletCount; p++) {
+      const pYaw = aimYaw + (pelletCount > 1 ? (this.rand() - 0.5) * 2 * spec.pelletSpread : 0);
+      const pPitch = aimPitch + (pelletCount > 1 ? (this.rand() - 0.5) * 2 * spec.pelletSpread : 0);
+      const dir = forwardFromYawPitch(pYaw, pPitch);
+      let hit = raycastHitscan(
+        origin,
+        dir,
+        75,
+        shooter.id,
+        this.activeColliders,
+        this.doors,
+        this.units
+      );
+
+      // Breacher Shotgun blasts open closed orange doors & soft drywall walls at close range!
+      if (spec.breachesDoorsAndSoftWalls && hit.distance < 4.5) {
+        if (hit.doorId) {
+          const d = this.doors.find((dr) => dr.id === hit.doorId);
+          if (d && !d.isOpen) this.breachDoor(d, shooter);
+        } else if (hit.colliderId) {
+          this.breachSoftWall(hit.colliderId);
+        }
+      }
+
+      // Wall-Bang Penetration: Rifle / Sniper / Shotgun rounds punch through soft walls & wooden doors with ~45% falloff!
+      let wallBanged = false;
+      if (!hit.unitId && spec.penetratesSoftCover) {
+        const hitSoftWall = hit.colliderId
+          ? this.activeColliders.find((c) => c.id === hit.colliderId && c.kind === 'soft_wall')
+          : null;
+        const hitDoor = hit.doorId ? this.doors.find((d) => d.id === hit.doorId) : null;
+        if (hitSoftWall || hitDoor) {
+          const stepThrough = 0.55;
+          const remainingDist = Math.max(1, 75 - hit.distance - stepThrough);
+          const behindOrigin: Vec3 = {
+            x: hit.point.x + dir.x * stepThrough,
+            y: hit.point.y + dir.y * stepThrough,
+            z: hit.point.z + dir.z * stepThrough,
+          };
+          const penHit = raycastHitscan(
+            behindOrigin,
+            dir,
+            remainingDist,
+            shooter.id,
+            this.activeColliders,
+            this.doors,
+            this.units
+          );
+          wallBanged = true;
+          hit = {
+            ...penHit,
+            distance: hit.distance + stepThrough + penHit.distance,
+          };
+        }
+      }
+
+      // Check shooting out Security Cameras (1 crisp shot destroys camera + awards $150!)
+      for (const cam of this.securityCameras) {
+        if (!cam.alive) continue;
+        const dx = cam.position.x - origin.x;
+        const dy = cam.position.y - origin.y;
+        const dz = cam.position.z - origin.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist < hit.distance + 0.5 && dist < 35) {
+          const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / Math.max(0.01, dist);
+          if (dot > 0.994) {
+            cam.alive = false;
+            if (shooter.isPlayerControlled) {
+              this.awardCash(150);
+              this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.22 };
+              this.pushAudio('hit_body', cam.position, 1.0);
+            }
+          }
+        }
+      }
+
+      let damage = 0;
+      let killed = false;
+
+      if (hit.unitId) {
+        const victim = this.units.find((u) => u.id === hit.unitId);
+        if (victim && victim.alive && !victim.hostageRescued && victim.faction !== shooter.faction) {
+          const baseDmg = hit.hitZone === 'head' ? spec.headDamage : spec.bodyDamage;
+          const rawDmg = wallBanged
+            ? Math.max(1, Math.round(baseDmg * (spec.penetrationDamageMult || 0.55)))
+            : baseDmg;
+          // Kevlar Armor absorbs 45% of bodyshots until depleted
+          if (hit.hitZone === 'body' && victim.armor > 0) {
+            const absorbed = Math.min(victim.armor, Math.round(rawDmg * 0.45));
+            victim.armor -= absorbed;
+            damage = rawDmg - absorbed;
+          } else {
+            damage = rawDmg;
+          }
+          victim.health = Math.max(0, victim.health - damage);
+          victim.hitFlashTimer = 0.16;
+
+          const isCivilian =
+            victim.role === 'normie' || victim.role === 'vip' || victim.role === 'hostage';
+
+          // Track combat damage & headshot accuracy for Round-End MVP Summary
+          if (!isCivilian) {
+            this.roundDamageByUnit.set(
+              shooter.id,
+              (this.roundDamageByUnit.get(shooter.id) ?? 0) + damage
+            );
+            const hsRec = this.roundHitsByUnit.get(shooter.id) ?? { hits: 0, headshots: 0 };
+            hsRec.hits++;
+            if (hit.hitZone === 'head') hsRec.headshots++;
+            this.roundHitsByUnit.set(shooter.id, hsRec);
+          } else if (victim.role === 'hostage' && shooter.isPlayerControlled && victim.health > 0) {
+            // Hurting a hostage triggers immediate Moral Standing penalty + fine!
+            this.awardCash(-250);
+            this.moralStanding.applyShift(-12, `Injured Hostage (${victim.callsign})`, this.tick);
+          }
+
+          if (victim.health <= 0) {
+            victim.alive = false;
+            victim.aiState = 'DEAD';
+            victim.hostageFollowingId = null;
+            killed = true;
+            if (!isCivilian) {
+              shooter.kills++;
+              // Killstreak Reward: 3 hostile kills within 10s triggers 8s ADRENALINE (2x reload + move boost)!
+              const killWindow = this.unitKillTimestamps.get(shooter.id) ?? [];
+              killWindow.push(this.timeSeconds);
+              const recent = killWindow.filter((t) => this.timeSeconds - t <= 10.0);
+              if (recent.length >= 3) {
+                shooter.adrenalineTimer = 8.0;
+                this.unitKillTimestamps.set(shooter.id, []);
+                this.pushAudio('getaway_trigger', shooter.position, 0.95);
+                if (shooter.isPlayerControlled) {
+                  this.awardCash(200);
+                }
+              } else {
+                this.unitKillTimestamps.set(shooter.id, recent);
+              }
+            }
+
+            if (victim.carryingObjective) {
+              this.dropObjective(victim);
+            }
+
+            this.killFeed.unshift({
+              id: `kf_${++this.eventCounter}`,
+              time: this.timeSeconds,
+              killerCallsign: shooter.callsign,
+              killerFaction: shooter.faction,
+              victimCallsign: victim.callsign,
+              victimFaction: victim.faction,
+              headshot: hit.hitZone === 'head',
+            });
+            if (this.killFeed.length > 6) this.killFeed.length = 6;
+
+            if (victim.role === 'normie' || victim.role === 'hostage') {
+              this.normieCasualties++;
+            }
+            if (shooter.isPlayerControlled) {
+              if (victim.role === 'hostage') {
+                this.awardCash(-600);
+                this.moralStanding.applyShift(-25, `Hostage Casualty (${victim.callsign})`, this.tick);
+              } else if (victim.role === 'vip') {
+                this.awardCash(-500);
+                this.moralStanding.applyShift(-25, 'Neutralized VIP', this.tick);
+              } else if (victim.role === 'normie') {
+                this.awardCash(-500);
+                this.moralStanding.applyShift(-20, `Normie Bystander Casualty (${victim.callsign})`, this.tick);
+              } else if (this.playerFaction === 'order') {
+                this.awardCash(hit.hitZone === 'head' ? 450 : 300);
+                this.moralStanding.applyShift(+4, `Neutralized Rat (${victim.callsign})`, this.tick);
+              } else {
+                this.awardCash(hit.hitZone === 'head' ? 450 : 300);
+                this.moralStanding.applyShift(-4, `Downed Enforcer (${victim.callsign})`, this.tick);
+              }
+            }
+          }
+
+          this.recentDamage.push({
+            id: `dmg_${++this.eventCounter}`,
+            position: { x: hit.point.x, y: hit.point.y + 0.25, z: hit.point.z },
+            amount: damage,
+            headshot: hit.hitZone === 'head',
+            killed,
+            timestamp: this.timeSeconds,
+          });
+
+          if (shooter.isPlayerControlled) {
+            this.playerHitMarker = {
+              active: true,
+              killed,
+              headshot: hit.hitZone === 'head',
+              timer: killed ? 0.28 : 0.16,
+            };
+            this.pushAudio(
+              killed ? 'kill_confirm' : hit.hitZone === 'head' ? 'hit_head' : 'hit_body',
+              hit.point,
+              1.0
+            );
+          }
+        }
+      }
+
+      this.recentProjectiles.push({
+        id: `proj_${++this.eventCounter}`,
+        tick: this.tick,
+        shooterId: shooter.id,
+        shooterFaction: shooter.faction,
+        origin,
+        end: hit.point,
+        hitUnitId: hit.unitId,
+        hitZone: hit.hitZone,
+        damage,
+        killed,
+        wallBanged,
+        timestamp: this.timeSeconds,
+      });
+    }
+
+    this.pushAudio(
+      shooter.isPlayerControlled ? 'gunshot_player' : 'gunshot_ai',
+      shooter.position,
+      shooter.isPlayerControlled ? 1.0 : 0.72
+    );
+
+    notifyAIOfSound(
+      { x: shooter.position.x, z: shooter.position.z },
+      18.5,
+      shooter.faction,
+      this.units,
+      this.doors,
+      this.navGrid
+    );
+  }
+
+  private toggleDoorManual(door: DoorState, unit: UnitState): void {
+    door.isOpen = !door.isOpen;
+    this.pushAudio('door_open', { x: door.centerPos.x, y: 1.2, z: door.centerPos.z }, 0.8);
+    notifyAIOfSound(door.centerPos, 8.0, unit.faction, this.units, this.doors, this.navGrid);
+  }
+
+  private breachDoor(door: DoorState, unit: UnitState): void {
+    door.isOpen = true;
+    door.breached = true;
+    this.pushAudio('door_breach', { x: door.centerPos.x, y: 1.2, z: door.centerPos.z }, 1.0);
+    notifyAIOfSound(door.centerPos, 14.0, unit.faction, this.units, this.doors, this.navGrid);
+
+    // Breachers automatically toss a threshold flashbang deeper into the room on Go-Code!
+    if (unit.role === 'breacher' && unit.flashbangs > 0) {
+      unit.flashbangs--;
+      const dirX = Math.sign(door.centerPos.x - unit.position.x);
+      const dirZ = Math.sign(door.centerPos.z - unit.position.z);
+      this.flashbangs.push({
+        id: `fb_breach_${++this.eventCounter}`,
+        position: {
+          x: door.centerPos.x + dirX * 2.0,
+          y: 0.7,
+          z: door.centerPos.z + dirZ * 2.0,
+        },
+        velocity: { x: dirX * 3.8, y: 1.4, z: dirZ * 3.8 },
+        fuseTimer: 0.42,
+        detonated: false,
+        detonateAge: 0,
+        radius: 6.8,
+        throwerFaction: unit.faction,
+      });
+    }
+  }
+
+  private pickupObjective(unit: UnitState): void {
+    unit.carryingObjective = true;
+    this.objective.carrierId = unit.id;
+    this.pushAudio('bag_pickup', unit.position, 1.0);
+
+    // Immediately trip Alarm & Heat Escalation!
+    if (!this.objective.alarmTriggered) {
+      this.objective.alarmTriggered = true;
+      this.objective.heatLevel = 2;
+      this.objective.reinforcementCountdown = REINFORCEMENT_DELAY;
+      this.alarmBeepAccum = 1.6;
+      this.pushAudio('alarm_pulse', this.objective.position, 1.0);
+
+      // Alert every living defender immediately
+      notifyAIOfSound(
+        { x: unit.position.x, z: unit.position.z },
+        60,
+        unit.faction,
+        this.units,
+        this.doors,
+        this.navGrid
+      );
+    }
+  }
+
+  private dropObjective(unit: UnitState): void {
+    unit.carryingObjective = false;
+    if (this.objective.carrierId === unit.id) {
+      this.objective.carrierId = null;
+      this.objective.position = { x: unit.position.x, y: 0.45, z: unit.position.z };
+    }
+  }
+
+  private updateObjectiveAndWinConditions(dt: number): void {
+    // Keep Vault Bag snapped visibly to carrier's back
+    if (this.objective.carrierId) {
+      const carrier = this.units.find((u) => u.id === this.objective.carrierId && u.alive);
+      if (carrier) {
+        const fwd = forwardFromYawPitch(carrier.yaw, 0);
+        this.objective.position = {
+          x: carrier.position.x - fwd.x * 0.34,
+          y: carrier.crouching ? 0.72 : 1.08,
+          z: carrier.position.z - fwd.z * 0.34,
+        };
+
+        // Check Extraction Bay arrival!
+        const ez = this.map.extractionZone;
+        if (
+          carrier.position.x >= ez.minX &&
+          carrier.position.x <= ez.maxX &&
+          carrier.position.z >= ez.minZ &&
+          carrier.position.z <= ez.maxZ
+        ) {
+          this.triggerExtractionWin(carrier);
+          return;
+        }
+      } else {
+        this.objective.carrierId = null;
+      }
+    }
+
+    // Hostage Rescue win/loss checks
+    if (this.scenario.objectiveType === 'hostage_rescue') {
+      const hostages = this.units.filter((u) => u.role === 'hostage');
+      const aliveHostages = hostages.filter((h) => h.alive).length;
+      const rescuedHostages = hostages.filter((h) => h.alive && h.hostageRescued).length;
+
+      if (rescuedHostages > 0 && rescuedHostages === aliveHostages) {
+        this.moralStanding.applyShift(+18, 'Hostage Rescue Complete', this.tick);
+        this.finishRound('order', `ALL ${rescuedHostages} LIVING HOSTAGES RESCUED — ENFORCERS WIN`);
+        return;
+      }
+      if (aliveHostages === 0) {
+        this.finishRound('outlaw', 'ALL HOSTAGES LOST — RESCUE FAILED');
+        return;
+      }
+    }
+
+    // VIP Escort extraction check
+    if (this.scenario.objectiveType === 'vip_extract') {
+      const vip = this.units.find((u) => u.role === 'vip');
+      if (vip && vip.alive) {
+        const ez = this.map.extractionZone;
+        if (
+          vip.position.x >= ez.minX &&
+          vip.position.x <= ez.maxX &&
+          vip.position.z >= ez.minZ &&
+          vip.position.z <= ez.maxZ
+        ) {
+          this.triggerExtractionWin(vip);
+          return;
+        }
+      } else if (vip && !vip.alive) {
+        const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+        this.finishRound(defFaction, 'VIP ELIMINATED — ESCORT FAILED');
+        return;
+      }
+    }
+
+    // Alarm / Heat escalation & reinforcement wave
+    if (this.objective.alarmTriggered && !this.objective.extracted) {
+      this.objective.alarmElapsed += dt;
+      this.alarmBeepAccum += dt;
+      if (this.alarmBeepAccum >= 2.2) {
+        this.alarmBeepAccum = 0;
+        this.pushAudio('alarm_pulse', this.objective.position, 0.75);
+      }
+
+      if (!this.objective.reinforcementsSpawned && this.objective.reinforcementCountdown > 0) {
+        this.objective.reinforcementCountdown = Math.max(
+          0,
+          this.objective.reinforcementCountdown - dt
+        );
+        if (this.objective.reinforcementCountdown <= 0) {
+          this.spawnReinforcementWave();
+        }
+      }
+    }
+
+    // Check elimination conditions
+    const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+    const attackersAlive = this.units.filter((u) => u.faction === this.playerFaction && u.alive).length;
+    const defendersAlive = this.units.filter((u) => u.faction === defFaction && u.alive).length;
+
+    if (attackersAlive === 0) {
+      this.finishRound(defFaction, 'ATTACKING SQUAD ELIMINATED');
+    } else if (defendersAlive === 0 && this.scenario.objectiveType === 'eliminate_hostiles') {
+      this.moralStanding.applyShift(
+        this.playerFaction === 'order' ? +15 : -12,
+        'Tactical Raid Cleared',
+        this.tick
+      );
+      this.finishRound(this.playerFaction, 'ALL HOSTILES NEUTRALIZED — COMPOUND SECURE');
+    }
+  }
+
+  private spawnReinforcementWave(): void {
+    this.objective.reinforcementsSpawned = true;
+    this.objective.heatLevel = 3;
+    const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+
+    for (let i = 0; i < this.map.reinforcementSpawns.length; i++) {
+      const sp = this.map.reinforcementSpawns[i];
+      const u = this.createUnit({
+        id: `u_reinf_${i}_${this.tick}`,
+        callsign: `QRF-${i + 1}`,
+        squadId: 'sq_reinf',
+        faction: defFaction,
+        role: 'defender',
+        isPlayerControlled: false,
+        x: sp.x,
+        z: sp.z,
+        yaw: sp.yaw,
+      });
+      u.aiState = 'ALERT_INVESTIGATE';
+      u.investigatePos = { x: this.objective.position.x, z: this.objective.position.z };
+      u.alertTimer = 25;
+      u.path = this.navGrid.findPath(
+        { x: sp.x, z: sp.z },
+        u.investigatePos,
+        this.doors,
+        false
+      );
+      u.pathIndex = 0;
+      this.units.push(u);
+    }
+    this.pushAudio('alarm_pulse', this.objective.position, 1.0);
+  }
+
+  private triggerExtractionWin(carrier: UnitState): void {
+    this.objective.extracted = true;
+    this.pushAudio('getaway_trigger', this.map.extractionZone.vanCenter, 1.0);
+
+    // Moral Standing shift based on faction
+    if (this.playerFaction === 'outlaw') {
+      this.moralStanding.applyShift(-18, 'Vault Heist Extracted (Getaway)', this.tick);
+    } else {
+      this.moralStanding.applyShift(+18, 'High-Value Asset Secured', this.tick);
+    }
+
+    const survivors = this.units
+      .filter((u) => u.faction === this.playerFaction && u.alive)
+      .map((u) => u.callsign);
+
+    const payload: GetawayEventPayload = {
+      triggered: true,
+      timestamp: this.timeSeconds,
+      scenarioId: this.scenario.id,
+      nextScenarioId: this.scenario.chainsIntoHotPursuit ? 'hot_pursuit' : null,
+      extractingFaction: this.playerFaction,
+      carrierCallsign: carrier.callsign,
+      survivors,
+      heatLevel: Math.max(1, this.objective.heatLevel),
+      roundElapsedSeconds: Math.round(this.timeSeconds * 10) / 10,
+    };
+
+    this.getawayEvent = payload;
+    for (const cb of this.onGetawayCallbacks) {
+      cb(payload);
+    }
+
+    // Chain directly into live M2 Getaway Vehicle & Hot Pursuit phase!
+    if (this.scenario.chainsIntoHotPursuit) {
+      activateGetawayChase(this.chase, this.map, this.playerFaction);
+      this.contextualPrompt =
+        'GETAWAY LIVE! [WASD] DRIVE  |  [SPACE] DRIFT  |  [V] DRIVER/GUNNER SEAT  |  REACH SW HIGHWAY EXIT';
+      return;
+    }
+
+    this.finishRound(
+      this.playerFaction,
+      `EXTRACTION COMPLETE — OnGetawayTriggered FIRED (MISSION SUCCESS)`
+    );
+  }
+
+  private stepChasePhase(intent: InputIntent, dt: number): void {
+    const cmd = this.getCommander();
+    if (intent.reloadPressed && !cmd.reloading && cmd.ammo < cmd.magSize && cmd.reserveAmmo > 0) {
+      cmd.reloading = true;
+      cmd.reloadTimer = cmd.reloadDuration;
+      this.pushAudio('reload', cmd.position, 0.85);
+    }
+
+    const res = stepGetawayChase(
+      this.chase,
+      intent,
+      this.map,
+      dt,
+      this.tick,
+      this.rand,
+      cmd,
+      this.spectatorSpotlightOverride
+    );
+
+    const van = this.chase.vehicles.find((v) => v.kind === 'getaway_van');
+    if (van) {
+      // Keep commander & living squadmates synchronized inside the Getaway Van
+      cmd.position.x = van.position.x;
+      cmd.position.z = van.position.z;
+      cmd.yaw = this.chase.seat === 'gunner' ? intent.yaw : van.yaw;
+      cmd.pitch = this.chase.seat === 'gunner' ? intent.pitch : 0;
+      for (const u of this.units) {
+        if (u.alive && u.faction === this.playerFaction && !u.isPlayerControlled) {
+          u.position.x = van.position.x;
+          u.position.z = van.position.z;
+          u.yaw = van.yaw;
+        }
+      }
+    }
+
+    for (const shot of res.firedShots) {
+      this.recentProjectiles.push({
+        id: `cproj_${++this.eventCounter}`,
+        tick: this.tick,
+        shooterId: shot.shooterId,
+        shooterFaction: shot.shooterFaction,
+        origin: shot.origin,
+        end: shot.end,
+        hitUnitId: shot.hitVehicleId,
+        hitZone: shot.hitVehicleId ? 'body' : 'world',
+        damage: shot.damage,
+        killed: shot.destroyed,
+        timestamp: this.timeSeconds,
+      });
+      this.pushAudio(
+        shot.shooterId === 'veh_getaway' ? 'gunshot_player' : 'gunshot_ai',
+        shot.origin,
+        0.9
+      );
+      if (shot.damage > 0) {
+        this.recentDamage.push({
+          id: `cdmg_${++this.eventCounter}`,
+          position: { x: shot.end.x, y: shot.end.y + 0.5, z: shot.end.z },
+          amount: shot.damage,
+          headshot: false,
+          killed: shot.destroyed,
+          timestamp: this.timeSeconds,
+        });
+      }
+      if (shot.destroyed && shot.hitVehicleId) {
+        this.killFeed.unshift({
+          id: `ckf_${++this.eventCounter}`,
+          time: this.timeSeconds,
+          killerCallsign: cmd.callsign,
+          killerFaction: this.playerFaction,
+          victimCallsign: shot.hitVehicleId.toUpperCase(),
+          victimFaction: this.playerFaction === 'order' ? 'outlaw' : 'order',
+          headshot: false,
+        });
+        if (this.killFeed.length > 6) this.killFeed.length = 6;
+      }
+    }
+
+    if (res.gunnerHitFeedback?.hit) {
+      this.playerHitMarker = {
+        active: true,
+        killed: res.gunnerHitFeedback.killed,
+        headshot: false,
+        timer: res.gunnerHitFeedback.killed ? 0.28 : 0.16,
+      };
+      this.pushAudio(
+        res.gunnerHitFeedback.killed ? 'kill_confirm' : 'hit_body',
+        cmd.position,
+        1.0
+      );
+    }
+
+    if (res.sirenPulse && van) {
+      this.pushAudio('alarm_pulse', van.position, 0.55);
+    }
+    if (res.nosJustTriggered && van) {
+      this.pushAudio('nos_boost', van.position, 1.0);
+    }
+    if (res.takedownTriggered && van) {
+      this.awardCash(400);
+      this.pushAudio('takedown', van.position, 1.0);
+    }
+    if (res.nearMissTriggered && van) {
+      this.awardCash(100);
+      this.pushAudio('near_miss', van.position, 0.85);
+    }
+    if (res.spikeHitTriggered && van) {
+      this.pushAudio('spike_hit', van.position, 1.0);
+    }
+    if (res.jumpLandedTriggered && van) {
+      this.pushAudio('door_breach', van.position, 0.85);
+    }
+
+    this.contextualPrompt =
+      this.chase.seat === 'driver'
+        ? `[DRIVER] WASD DRIVE • [SHIFT] NOS BOOST • [SPACE] DRIFT • [V] GUNNER • ${Math.round(this.chase.distanceToEscape)}m`
+        : `[GUNNER - AI WHEELMAN] AIM & SHOOT ENFORCERS • [R] RELOAD • [V] TAKE WHEEL • ${Math.round(this.chase.distanceToEscape)}m`;
+
+    if (res.outcome === 'escaped') {
+      if (res.comboCashBonus && res.comboCashBonus > 0) {
+        this.awardCash(res.comboCashBonus);
+      }
+      this.moralStanding.applyShift(
+        this.playerFaction === 'outlaw' ? -15 : +15,
+        'Hot Pursuit Highway Escape',
+        this.tick
+      );
+      this.pushAudio('getaway_trigger', cmd.position, 1.0);
+      this.finishRound(this.playerFaction, res.reason);
+    } else if (res.outcome === 'busted') {
+      const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+      this.moralStanding.applyShift(+10, 'Intercepted in Pursuit', this.tick);
+      this.finishRound(defFaction, res.reason);
+    }
+  }
+
+  private finishRound(winner: Faction, reason: string): void {
+    this.roundOver = true;
+    this.winnerFaction = winner;
+    this.winReason = reason;
+    // CS-style Round Win / Loss Cash Payout!
+    this.awardCash(winner === this.playerFaction ? 1500 : 800);
+
+    // Compute Round-End MVP, Clutch, Top Damage & Headshot % Summary
+    const combatants = this.units.filter(
+      (u) => u.role !== 'normie' && u.role !== 'vip' && u.role !== 'hostage'
+    );
+    let mvpUnit = this.getCommander();
+    let bestMvpScore = -1;
+    let topDamage = 0;
+    let topDamageName = mvpUnit?.callsign ?? 'COMMANDER';
+
+    for (const u of combatants) {
+      const dmg = this.roundDamageByUnit.get(u.id) ?? 0;
+      if (dmg > topDamage) {
+        topDamage = dmg;
+        topDamageName = u.callsign;
+      }
+      const mvpScore = u.kills * 1000 + dmg + (u.faction === winner ? 250 : 0);
+      if (mvpScore > bestMvpScore) {
+        bestMvpScore = mvpScore;
+        mvpUnit = u;
+      }
+    }
+
+    const winningTotal = combatants.filter((u) => u.faction === winner).length;
+    const winningAlive = combatants.filter((u) => u.faction === winner && u.alive).length;
+    const clutch = winningTotal > 1 && winningAlive === 1;
+
+    const cmdHits = this.roundHitsByUnit.get(this.commanderId);
+    let totalHits = cmdHits?.hits ?? 0;
+    let totalHs = cmdHits?.headshots ?? 0;
+    if (totalHits === 0) {
+      for (const rec of this.roundHitsByUnit.values()) {
+        totalHits += rec.hits;
+        totalHs += rec.headshots;
+      }
+    }
+    const headshotPct = totalHits > 0 ? Math.round((totalHs / totalHits) * 100) : 0;
+
+    this.roundSummary = {
+      winner,
+      reason,
+      mvpName: mvpUnit?.callsign ?? 'COMMANDER',
+      mvpKills: mvpUnit?.kills ?? 0,
+      clutch,
+      topDamage: Math.round(topDamage),
+      topDamageName,
+      headshotPct,
+      cashEarned: Math.round(this.roundCashEarned),
+    };
+
+    this.evolveAISkillsAtRoundEnd(winner);
+  }
+
+  private pushAudio(kind: AudioEvent['kind'], position: { x: number; y: number; z: number }, intensity: number): void {
+    this.recentAudio.push({
+      id: `aud_${++this.eventCounter}`,
+      kind,
+      position: { ...position },
+      intensity,
+    });
+  }
+
+  public getSnapshot(): MatchSnapshot {
+    const normies = this.units.filter((u) => u.role === 'normie');
+    const normieStats = {
+      total: normies.length,
+      alive: normies.filter((u) => u.alive).length,
+      panicked: normies.filter(
+        (u) => u.alive && (u.aiState === 'NORMIE_FLEE' || u.aiState === 'NORMIE_COWER' || u.aiState === 'NORMIE_PANIC')
+      ).length,
+      escaped: this.normiesEscaped,
+      casualties: this.normieCasualties,
+    };
+
+    const hostages = this.units.filter((u) => u.role === 'hostage');
+    const hostageStats: HostageStats = {
+      total: hostages.length,
+      alive: hostages.filter((h) => h.alive).length,
+      rescued: hostages.filter((h) => h.alive && h.hostageRescued).length,
+      following: hostages.filter((h) => h.alive && !h.hostageRescued && Boolean(h.hostageFollowingId)).length,
+    };
+    const cmd = this.getCommander();
+
+    return {
+      tick: this.tick,
+      timeSeconds: this.timeSeconds,
+      roundTimeRemaining: this.roundTimeRemaining,
+      roundOver: this.roundOver,
+      winnerFaction: this.winnerFaction,
+      winReason: this.winReason,
+      scenario: this.scenario,
+      mapName: this.map.name,
+      mapSeed: this.map.seed,
+      playerFaction: this.playerFaction,
+      commanderId: this.commanderId,
+      selectedUnitIds: [...this.selectedUnitIds],
+      units: this.units,
+      squads: this.squads,
+      doors: this.doors,
+      objective: this.objective,
+      extractionZone: this.map.extractionZone,
+      chase: this.chase,
+      moralStanding: this.moralStanding.getSnapshot(),
+      tournament: this.tournament.getState(),
+      recentProjectiles: this.recentProjectiles,
+      recentAudio: this.recentAudio,
+      recentDamage: this.recentDamage,
+      killFeed: this.killFeed,
+      getawayEvent: this.getawayEvent,
+      goCodeActiveCount: this.goCodeActiveCount,
+      goCodePulseTimer: this.goCodePulseTimer,
+      contextualPrompt: this.contextualPrompt,
+      aimedDoorId: this.aimedDoorId,
+      playerHitMarker: { ...this.playerHitMarker },
+      breachedWallIds: this.activeColliders.filter((c) => c.breached).map((c) => c.id),
+      aimedSoftWallId: this.aimedSoftWallId,
+      blackoutTimer: this.blackoutTimer,
+      spectatorCooldown: this.spectatorCooldown,
+      normieStats,
+      flashbangs: this.flashbangs,
+      smokes: this.smokes,
+      playerBlindedTimer: cmd.blindedTimer,
+      playerLean: cmd.lean,
+      playerAdrenalineTimer: cmd.adrenalineTimer,
+      playerSmokes: cmd.smokes,
+      roundSummary: this.roundSummary ? { ...this.roundSummary } : null,
+      hostageStats,
+      doubleOrNothingStreak: this.doubleOrNothingStreak,
+      playerCash: this.playerCash,
+      ownedWeapons: [...this.ownedWeapons],
+      securityCameras: this.securityCameras,
+      laserTripwires: this.laserTripwires,
+    };
+  }
+}

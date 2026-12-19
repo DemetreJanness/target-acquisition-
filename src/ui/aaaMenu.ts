@@ -1,0 +1,484 @@
+import './aaaTheme.css';
+import type { GraphicsQuality } from '../render/lighting';
+import { MAP_CATALOG, type MapCatalogEntry } from '../sim/modularMap';
+import type { Faction, MatchSnapshot, ScenarioId } from '../sim/types';
+
+export interface AAAMenuOnlineStatus {
+  connected: boolean;
+  roomName?: string | null;
+  playerCount?: number;
+  serverCount?: number;
+  rttMs?: number;
+  inviteLink?: string;
+}
+
+export interface AAAMenuAccountInfo {
+  signedIn: boolean;
+  displayName?: string;
+  rankTier?: string;
+  elo?: number;
+  achievementCount?: number;
+  totalAchievements?: number;
+}
+
+export interface AAAMenuCallbacks {
+  onDeploy: () => void;
+  onOpenServers: () => void;
+  onOpenCreator: () => void;
+  onOpenLeaderboard: () => void;
+  onOpenGuide: () => void;
+  onSelectMap: (seed: number) => void;
+  onSelectFaction: (faction: Faction) => void;
+  onInstallPWA: () => void;
+  canInstallPWA: () => boolean;
+  isAppInstalled: () => boolean;
+  onSetGraphicsQuality?: (q: GraphicsQuality) => void;
+  getGraphicsQuality?: () => GraphicsQuality;
+  onSelectScenario?: (id: ScenarioId) => void;
+}
+
+/**
+ * Full-screen AAA Tactical Shooter Main Menu & Pause Lobby overlay
+ * rendered directly over the live 3D greybox canvas.
+ */
+export class AAAMenu {
+  private readonly overlayEl: HTMLDivElement;
+  private open = true;
+  private hasDeployedOnce = false;
+  private mapFilter = '';
+  private copyFeedbackTimer = 0;
+  private copiedInvite = false;
+
+  private lastSnapshot: MatchSnapshot | null = null;
+  private lastOnline: AAAMenuOnlineStatus = { connected: false, serverCount: 3 };
+  private lastAccount: AAAMenuAccountInfo = { signedIn: false };
+  private lastRenderSig = '';
+
+  constructor(
+    container: HTMLElement,
+    private readonly callbacks: AAAMenuCallbacks
+  ) {
+    this.overlayEl = document.createElement('div');
+    this.overlayEl.className = 'aaa-menu-overlay';
+    container.appendChild(this.overlayEl);
+    this.render();
+  }
+
+  public setOpen(open: boolean): void {
+    if (this.open === open) return;
+    this.open = open;
+    if (!open) {
+      this.hasDeployedOnce = true;
+    }
+    this.overlayEl.classList.toggle('hidden', !open);
+    if (open) {
+      this.lastRenderSig = '';
+      this.render();
+    }
+  }
+
+  public isOpen(): boolean {
+    return this.open;
+  }
+
+  public toggle(): void {
+    this.setOpen(!this.open);
+  }
+
+  public update(
+    snapshot: MatchSnapshot,
+    onlineStatus: AAAMenuOnlineStatus,
+    accountInfo: AAAMenuAccountInfo
+  ): void {
+    this.lastSnapshot = snapshot;
+    this.lastOnline = onlineStatus;
+    this.lastAccount = accountInfo;
+
+    if (!this.open) return;
+
+    const sig = [
+      this.hasDeployedOnce ? '1' : '0',
+      snapshot.mapSeed,
+      snapshot.mapName,
+      snapshot.scenario.id,
+      snapshot.playerFaction,
+      snapshot.moralStanding.score,
+      snapshot.moralStanding.tier,
+      snapshot.playerCash,
+      onlineStatus.connected ? '1' : '0',
+      onlineStatus.roomName ?? '',
+      onlineStatus.playerCount ?? 0,
+      onlineStatus.serverCount ?? 0,
+      accountInfo.signedIn ? '1' : '0',
+      accountInfo.displayName ?? '',
+      accountInfo.rankTier ?? '',
+      accountInfo.elo ?? 0,
+      this.callbacks.canInstallPWA() ? '1' : '0',
+      this.callbacks.isAppInstalled() ? '1' : '0',
+      this.callbacks.getGraphicsQuality?.() ?? 'medium',
+      this.copiedInvite ? '1' : '0',
+    ].join('|');
+
+    // Never clobber DOM while user is typing in the map search input
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.classList.contains('aaa-menu-map-search')) {
+      return;
+    }
+
+    if (sig !== this.lastRenderSig) {
+      this.lastRenderSig = sig;
+      this.render();
+    }
+  }
+
+  private getFilteredMaps(): MapCatalogEntry[] {
+    const q = this.mapFilter.trim().toLowerCase();
+    if (!q) return MAP_CATALOG;
+    return MAP_CATALOG.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.code.toLowerCase().includes(q) ||
+        m.subtitle.toLowerCase().includes(q)
+    );
+  }
+
+  private render(): void {
+    const snap = this.lastSnapshot;
+    const online = this.lastOnline;
+    const acct = this.lastAccount;
+
+    const activeSeed = snap?.mapSeed ?? MAP_CATALOG[0].seed;
+    const activeMap =
+      MAP_CATALOG.find((m) => m.seed === activeSeed) ?? MAP_CATALOG[0];
+    const activeFaction: Faction = snap?.playerFaction ?? 'outlaw';
+    const moralScore = snap?.moralStanding.score ?? 0;
+    const moralTier = snap?.moralStanding.tier ?? 'Normie';
+    const moralPct = Math.max(0, Math.min(100, ((moralScore + 100) / 200) * 100));
+
+    const canPWA = this.callbacks.canInstallPWA();
+    const isInstalled = this.callbacks.isAppInstalled();
+    const gfxQuality: GraphicsQuality = this.callbacks.getGraphicsQuality?.() ?? 'medium';
+    const filteredMaps = this.getFilteredMaps();
+
+    this.overlayEl.innerHTML = `
+      <header class="aaa-menu-nav">
+        <div class="aaa-menu-brand">
+          <div class="aaa-menu-emblem">⌖</div>
+          <div>
+            <div class="aaa-menu-brand-title">TARGET <span>//</span> ACQUISITION</div>
+            <div class="aaa-menu-brand-sub">DUAL-MODE CQB TACTICAL &amp; HOT PURSUIT</div>
+          </div>
+        </div>
+
+        <nav class="aaa-menu-tabs">
+          <button class="aaa-menu-tab active" data-aaa="deploy">PLAY</button>
+          <button class="aaa-menu-tab" data-aaa="servers">SERVERS [B]</button>
+          <button class="aaa-menu-tab" data-aaa="creator">OPERATORS [K]</button>
+          <button class="aaa-menu-tab" data-aaa="ranks">RANKS &amp; 470 [L]</button>
+          <button class="aaa-menu-tab" data-aaa="guide">GUIDE [F1]</button>
+          <button class="aaa-menu-tab install-accent" data-aaa="install-pwa">
+            ${isInstalled ? 'APP INSTALLED ✓' : 'INSTALL APP'}
+          </button>
+        </nav>
+
+        <div class="aaa-menu-nav-right">
+          <div class="aaa-gfx-bar" title="Graphics Quality (Saved automatically)">
+            <span class="aaa-gfx-label">GFX</span>
+            <button class="aaa-gfx-btn ${gfxQuality === 'low' ? 'active' : ''}" data-aaa-gfx="low">LOW</button>
+            <button class="aaa-gfx-btn ${gfxQuality === 'medium' ? 'active' : ''}" data-aaa-gfx="medium">MED</button>
+            <button class="aaa-gfx-btn ${gfxQuality === 'high' ? 'active' : ''}" data-aaa-gfx="high">HIGH</button>
+          </div>
+          <div class="aaa-menu-live-pill">
+            <span class="aaa-menu-dot ${online.connected ? '' : 'local'}"></span>
+            ${
+              online.connected
+                ? `${online.roomName ?? 'ONLINE'} • ${online.playerCount ?? 1}P`
+                : `${online.serverCount ?? 3} SERVERS READY`
+            }
+          </div>
+          <button class="aaa-menu-account-pill" data-aaa="ranks" title="Open Profile & Ranks">
+            <span>${acct.signedIn ? (acct.displayName ?? 'OPERATOR') : 'GUEST'}</span>
+            <span class="aaa-menu-rank-chip">${acct.signedIn ? (acct.rankTier ?? 'BRONZE') : 'UNSAVED'}</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="aaa-menu-grid">
+        <section class="aaa-menu-left">
+          <div class="aaa-menu-cta-row">
+            <button class="aaa-menu-deploy-btn" data-aaa="deploy">
+              <span>▶ ${this.hasDeployedOnce ? 'RESUME MATCH' : 'QUICK DEPLOY'}</span>
+              <small>${activeMap.code} • ${activeMap.name}</small>
+            </button>
+            <button class="aaa-menu-servers-btn" data-aaa="servers">
+              <span>🌐 ONLINE SERVERS</span>
+              <small>JOIN OR HOST LOBBY [B]</small>
+            </button>
+          </div>
+
+          <div class="aaa-menu-card">
+            <div class="aaa-menu-card-head">
+              <span class="aaa-menu-kicker">FACTION ASSIGNMENT</span>
+              <span style="font-size:10px;color:${activeFaction === 'order' ? '#60a5fa' : '#f87171'};font-weight:800;">
+                ${activeFaction === 'order' ? 'ENFORCERS (ORDER)' : 'RATS (OUTLAW)'}
+              </span>
+            </div>
+            <div class="aaa-menu-faction-split">
+              <button class="aaa-menu-fac-btn order ${activeFaction === 'order' ? 'active' : ''}" data-aaa-fac="order">
+                <strong>ENFORCERS</strong>
+                <span>SWAT • Secure Normies • Intercept</span>
+              </button>
+              <button class="aaa-menu-fac-btn outlaw ${activeFaction === 'outlaw' ? 'active' : ''}" data-aaa-fac="outlaw">
+                <strong>RATS</strong>
+                <span>Heist Crew • Vault Bag • Hot Pursuit</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="aaa-menu-card">
+            <div class="aaa-menu-card-head">
+              <span class="aaa-menu-kicker">25-MAP MISSION SELECTOR</span>
+              <span style="font-size:10px;color:#38bdf8;font-weight:800;">${filteredMaps.length} / ${MAP_CATALOG.length} LOCATIONS</span>
+            </div>
+            <input
+              type="text"
+              class="aaa-menu-map-search"
+              placeholder="Filter 25 maps (e.g. Vault, Casino, Airport, Black Site)..."
+              value="${this.escapeAttr(this.mapFilter)}"
+            />
+            <div class="aaa-menu-map-list">
+              ${filteredMaps
+                .map(
+                  (m) => `
+                <button class="aaa-menu-map-item ${m.seed === activeSeed ? 'active' : ''}" data-aaa-seed="${m.seed}">
+                  <span class="aaa-menu-map-code">${m.code} • SEED #${m.seed}</span>
+                  <span class="aaa-menu-map-name">${m.name}</span>
+                  <span class="aaa-menu-map-sub">${m.subtitle}</span>
+                </button>`
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <div class="aaa-menu-card aaa-menu-installer">
+            <div class="aaa-menu-card-head" style="margin-bottom:4px;">
+              <span class="aaa-menu-installer-title">INSTALL TARGET ACQUISITION</span>
+              <span style="font-size:9px;color:#86efac;font-weight:800;">FREE STANDALONE APP</span>
+            </div>
+            <div class="aaa-menu-installer-desc">
+              Launch in a dedicated full-window desktop app or share the live online link with friends.
+            </div>
+            <div class="aaa-menu-installer-btns">
+              <button class="aaa-menu-inst-btn primary" data-aaa="install-pwa">
+                ${isInstalled ? '✓ INSTALLED' : canPWA ? '⬇ 1-CLICK WEB APP' : '⬇ INSTALL WEB APP'}
+              </button>
+              <a class="aaa-menu-inst-btn" href="/api/download-installer" download="Install-Target-Acquisition.cmd">
+                ⊞ WINDOWS (.CMD)
+              </a>
+              <a class="aaa-menu-inst-btn" href="/api/download-installer-mac" download="Install-Target-Acquisition.command">
+                ⌘ MAC / LINUX
+              </a>
+              <button class="aaa-menu-inst-btn" data-aaa="copy-invite">
+                ${this.copiedInvite ? '✓ LINK COPIED!' : '🔗 COPY INVITE LINK'}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div class="aaa-menu-center-spacer"></div>
+
+        <aside class="aaa-menu-dossier">
+          <div class="aaa-menu-card">
+            <div class="aaa-menu-card-head">
+              <span class="aaa-menu-kicker">MISSION DOSSIER</span>
+              <span style="font-size:10px;color:#facc15;font-weight:800;">${activeMap.code}</span>
+            </div>
+            <div class="aaa-menu-dossier-map">${snap?.mapName ?? activeMap.name}</div>
+            <div class="aaa-menu-dossier-scenario">${snap?.scenario.name ?? 'HEIST EXTRACT'} — ${activeMap.subtitle}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">
+              ${(
+                [
+                  ['heist_extract', 'HEIST'],
+                  ['hostage_rescue', 'HOSTAGE RESCUE'],
+                  ['hot_pursuit', 'HOT PURSUIT'],
+                  ['tactical_raid', 'RAID'],
+                  ['vip_escort', 'VIP'],
+                ] as const
+              )
+                .map(
+                  ([sid, lbl]) =>
+                    `<button class="mini-btn ${(snap?.scenario.id ?? 'heist_extract') === sid ? 'active' : ''}" data-aaa-scenario="${sid}">${lbl}</button>`
+                )
+                .join('')}
+            </div>
+
+            <div class="aaa-menu-stat-row">
+              <span class="aaa-menu-stat-key">STATUS</span>
+              <span style="color:${online.connected ? '#4ade80' : '#facc15'};font-weight:800;">
+                ${online.connected ? `ONLINE (${online.rttMs ?? 0}ms)` : 'SOLO LOCAL 60Hz'}
+              </span>
+            </div>
+            <div class="aaa-menu-stat-row">
+              <span class="aaa-menu-stat-key">ARMORY CASH</span>
+              <span style="color:#4ade80;font-weight:800;">$${snap?.playerCash ?? 1600}</span>
+            </div>
+            <div class="aaa-menu-stat-row">
+              <span class="aaa-menu-stat-key">MORAL STANDING</span>
+              <span style="font-weight:800;">${moralTier.toUpperCase()} (${moralScore >= 0 ? '+' : ''}${moralScore})</span>
+            </div>
+            <div class="aaa-menu-moral-bar">
+              <div class="aaa-menu-moral-pip" style="left:${moralPct.toFixed(1)}%;"></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;font-size:9px;color:#94a3b8;">
+              <span>RAT (-100)</span>
+              <span>NORMIE (0)</span>
+              <span>ENFORCER (+100)</span>
+            </div>
+          </div>
+
+          <div class="aaa-menu-card">
+            <div class="aaa-menu-card-head">
+              <span class="aaa-menu-kicker">TACTICAL CONTROLS</span>
+              <button class="mini-btn" data-aaa="guide">FULL GUIDE [F1]</button>
+            </div>
+            <div class="aaa-menu-keys-grid">
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">TAB</span> Dual-Mode Swap</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">WASD</span> Move / Pan</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">Z/V</span> Tactical Lean</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">H/X</span> Smoke / Flash</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">G</span> Squad Go-Code</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">U</span> CS Buy Menu</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">B</span> Online Servers</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">ESC</span> Toggle Menu</div>
+            </div>
+            <div class="aaa-menu-footer-tip">
+              Tip: Press <strong>TAB</strong> anytime to switch between Top-Down Squad Plan &amp; First-Person Shooter!
+            </div>
+          </div>
+        </aside>
+      </main>
+    `;
+
+    this.bindEvents();
+  }
+
+  private bindEvents(): void {
+    this.overlayEl.querySelectorAll('[data-aaa]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const act = (el as HTMLElement).dataset.aaa;
+        if (act === 'deploy') {
+          this.setOpen(false);
+          this.callbacks.onDeploy();
+        } else if (act === 'servers') {
+          this.setOpen(false);
+          this.callbacks.onOpenServers();
+        } else if (act === 'creator') {
+          this.setOpen(false);
+          this.callbacks.onOpenCreator();
+        } else if (act === 'ranks') {
+          this.setOpen(false);
+          this.callbacks.onOpenLeaderboard();
+        } else if (act === 'guide') {
+          this.setOpen(false);
+          this.callbacks.onOpenGuide();
+        } else if (act === 'install-pwa') {
+          this.callbacks.onInstallPWA();
+        } else if (act === 'copy-invite') {
+          const url = this.lastOnline.inviteLink || window.location.origin;
+          if (navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(url);
+          }
+          this.copiedInvite = true;
+          this.lastRenderSig = '';
+          this.render();
+          if (this.copyFeedbackTimer) window.clearTimeout(this.copyFeedbackTimer);
+          this.copyFeedbackTimer = window.setTimeout(() => {
+            this.copiedInvite = false;
+            this.lastRenderSig = '';
+            if (this.open) this.render();
+          }, 2200);
+        }
+      });
+    });
+
+    this.overlayEl.querySelectorAll('[data-aaa-fac]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const fac = (el as HTMLElement).dataset.aaaFac as Faction;
+        if (fac === 'order' || fac === 'outlaw') {
+          this.callbacks.onSelectFaction(fac);
+        }
+      });
+    });
+
+    this.overlayEl.querySelectorAll('[data-aaa-gfx]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const q = (el as HTMLElement).dataset.aaaGfx as GraphicsQuality;
+        if (q === 'low' || q === 'medium' || q === 'high') {
+          this.callbacks.onSetGraphicsQuality?.(q);
+          this.lastRenderSig = '';
+          this.render();
+        }
+      });
+    });
+
+    this.overlayEl.querySelectorAll('[data-aaa-scenario]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const sid = (el as HTMLElement).dataset.aaaScenario as ScenarioId;
+        if (sid) {
+          this.callbacks.onSelectScenario?.(sid);
+        }
+      });
+    });
+
+    this.overlayEl.querySelectorAll('[data-aaa-seed]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const seed = Number((el as HTMLElement).dataset.aaaSeed);
+        if (Number.isFinite(seed)) {
+          this.callbacks.onSelectMap(seed);
+        }
+      });
+    });
+
+    const searchInput = this.overlayEl.querySelector(
+      '.aaa-menu-map-search'
+    ) as HTMLInputElement | null;
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        this.mapFilter = searchInput.value;
+        const listEl = this.overlayEl.querySelector('.aaa-menu-map-list');
+        if (listEl) {
+          const activeSeed = this.lastSnapshot?.mapSeed ?? MAP_CATALOG[0].seed;
+          const filtered = this.getFilteredMaps();
+          listEl.innerHTML = filtered
+            .map(
+              (m) => `
+            <button class="aaa-menu-map-item ${m.seed === activeSeed ? 'active' : ''}" data-aaa-seed="${m.seed}">
+              <span class="aaa-menu-map-code">${m.code} • SEED #${m.seed}</span>
+              <span class="aaa-menu-map-name">${m.name}</span>
+              <span class="aaa-menu-map-sub">${m.subtitle}</span>
+            </button>`
+            )
+            .join('');
+          listEl.querySelectorAll('[data-aaa-seed]').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              const seed = Number((btn as HTMLElement).dataset.aaaSeed);
+              if (Number.isFinite(seed)) {
+                this.callbacks.onSelectMap(seed);
+              }
+            });
+          });
+        }
+      });
+    }
+  }
+
+  private escapeAttr(str: string): string {
+    return str.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+}
