@@ -6,6 +6,8 @@ export type MoralTier = 'Rat' | 'Normie' | 'Enforcer';
 
 export type CameraMode = 'topdown' | 'fps';
 
+export type MatchPhase = 'planning' | 'live' | 'round_over';
+
 export type HitZone = 'head' | 'body' | 'world';
 
 export type ScenarioId =
@@ -400,6 +402,40 @@ export interface HostageStats {
   following: number;
 }
 
+export interface CaptainOrder {
+  id: string;
+  issuerId: string;
+  issuerCallsign: string;
+  faction: Faction;
+  targetUnitId: string;
+  kind: 'stack_door' | 'move_hold';
+  label: string;
+  position: Vec2;
+  doorId?: string | null;
+  status: 'pending' | 'roger' | 'declined';
+  createdTick: number;
+}
+
+export interface TeamCaptains {
+  order: string | null;
+  outlaw: string | null;
+}
+
+export interface TeamRosterEntry {
+  unitId: string;
+  callsign: string;
+  faction: Faction;
+  isHuman: boolean;
+  isCaptain: boolean;
+  alive: boolean;
+  ready: boolean;
+}
+
+export interface RosterByTeam {
+  order: TeamRosterEntry[];
+  outlaw: TeamRosterEntry[];
+}
+
 export interface ProjectileEvent {
   id: string;
   tick: number;
@@ -623,6 +659,13 @@ export interface InputIntent {
 export interface MatchSnapshot {
   tick: number;
   timeSeconds: number;
+  phase: MatchPhase;
+  planningTimer: number;
+  readyPlayerIds: string[];
+  humanPlayerIds: string[];
+  captainOrders: CaptainOrder[];
+  captains: TeamCaptains;
+  rosterByTeam: RosterByTeam;
   roundTimeRemaining: number;
   roundOver: boolean;
   winnerFaction: Faction | null;

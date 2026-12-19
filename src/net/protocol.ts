@@ -8,6 +8,40 @@ import type {
   TournamentPhase,
   Vec2,
 } from '../sim/types';
+import type { WeaponId } from '../sim/weapons';
+
+export type ChatChannel = 'team' | 'all';
+
+export interface ChatMessage {
+  id: string;
+  senderClientId: string;
+  senderUnitId: string | null;
+  senderCallsign: string;
+  faction: Faction;
+  channel: ChatChannel;
+  text: string;
+  ts: number;
+}
+
+export type VoiceChannel = 'team' | 'proximity';
+export type VoiceSignalType = 'offer' | 'answer' | 'ice';
+
+export interface VoicePeerState {
+  clientId: string;
+  unitId: string | null;
+  callsign: string;
+  faction: Faction;
+  micActive: boolean;
+  channel: VoiceChannel;
+  speaking: boolean;
+}
+
+export interface VoiceSignalMessage {
+  fromClientId: string;
+  toClientId: string;
+  signalType: VoiceSignalType;
+  payload: unknown;
+}
 
 export interface ServerListing {
   id: string;
@@ -74,7 +108,7 @@ export type MatchStatsDelta = Partial<PlayerAccountStats> & {
 };
 
 export type TacticalCmdPayload =
-  | { cmd: 'select'; mode: 'all' | 'mate1' | 'mate2' | 'unit'; unitId?: string }
+  | { cmd: 'select'; mode: 'all' | 'mate1' | 'mate2' | 'mate3' | 'unit'; unitId?: string }
   | { cmd: 'move_waypoint'; pos: Vec2; chainShift: boolean }
   | { cmd: 'stack_door'; doorId: string; chainShift: boolean }
   | { cmd: 'clear_paths' }
@@ -82,6 +116,17 @@ export type TacticalCmdPayload =
   | { cmd: 'regroup' }
   | { cmd: 'reset' }
   | { cmd: 'swap_faction' }
+  | { cmd: 'switch_team'; faction: Faction }
+  | { cmd: 'ready_up'; ready: boolean }
+  | {
+      cmd: 'captain_order';
+      targetUnitId: string | 'all';
+      doorId: string | null;
+      point: Vec2 | null;
+    }
+  | { cmd: 'order_response'; response: 'roger' | 'declined' }
+  | { cmd: 'buy_weapon'; weaponId: WeaponId }
+  | { cmd: 'buy_gear'; kind: 'armor' | 'flashbang' | 'smoke' }
   | { cmd: 'moral_shift'; delta: number; reason: string }
   | { cmd: 'map_seed'; seed: number }
   | { cmd: 'launch_scenario'; scenarioId: ScenarioId }
@@ -102,6 +147,9 @@ export type ClientMessage =
   | { type: 'join_room'; roomId: string; name: string; accountSub?: string | null }
   | { type: 'input'; seq: number; mode: CameraMode; intent: InputIntent }
   | { type: 'tactical_cmd'; payload: TacticalCmdPayload }
+  | { type: 'chat_send'; channel: ChatChannel; text: string }
+  | { type: 'voice_state'; micActive: boolean; channel: VoiceChannel; speaking: boolean }
+  | { type: 'voice_signal'; toClientId: string; signalType: VoiceSignalType; payload: unknown }
   | { type: 'record_match'; delta: MatchStatsDelta }
   | { type: 'ping'; clientTime: number };
 
@@ -135,6 +183,32 @@ export type ServerMessage =
       serverTime: number;
     }
   | {
+      type: 'chat_msg';
+      id: string;
+      senderClientId: string;
+      senderUnitId: string | null;
+      senderCallsign: string;
+      faction: Faction;
+      channel: ChatChannel;
+      text: string;
+      ts: number;
+    }
+  | {
+      type: 'voice_peers';
+      peers: VoicePeerState[];
+    }
+  | {
+      type: 'voice_state';
+      peer: VoicePeerState;
+    }
+  | {
+      type: 'voice_signal';
+      fromClientId: string;
+      toClientId: string;
+      signalType: VoiceSignalType;
+      payload: unknown;
+    }
+  | {
       type: 'snapshot';
       roomId: string;
       tick: number;
@@ -143,6 +217,7 @@ export type ServerMessage =
       playerCount: number;
       isSpectator: boolean;
       assignedUnitId: string | null;
+      faction?: Faction;
       snapshot: MatchSnapshot;
     }
   | {

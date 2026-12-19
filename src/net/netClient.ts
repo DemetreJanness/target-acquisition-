@@ -1,6 +1,8 @@
-import type { CameraMode, Faction, InputIntent, MatchSnapshot } from '../sim/types';
+import type { CameraMode, Faction, InputIntent, MatchSnapshot, Vec2 } from '../sim/types';
 import type {
   AccountProfile,
+  ChatChannel,
+  ChatMessage,
   ClientMessage,
   CreateRoomRequest,
   LeaderboardEntry,
@@ -8,6 +10,10 @@ import type {
   ServerListing,
   ServerMessage,
   TacticalCmdPayload,
+  VoiceChannel,
+  VoicePeerState,
+  VoiceSignalMessage,
+  VoiceSignalType,
 } from './protocol';
 
 export type NetConnectionStatus = 'offline' | 'connecting' | 'connected' | 'error';
@@ -35,6 +41,9 @@ export interface NetClientState {
   fetchingLeaderboard: boolean;
   authError: string | null;
   newlyUnlockedAchievements: string[];
+  // Live Team/All Chat & WebRTC Voice Peer state
+  chatMessages: ChatMessage[];
+  voicePeers: VoicePeerState[];
 }
 
 const SAVED_SUB_STORAGE_KEY = 'ta_google_account_sub';
@@ -68,6 +77,9 @@ export class NetClient {
   private onMapSeedSync: ((seed: number) => void) | null = null;
   private onSnapshotAudio: ((snap: MatchSnapshot) => void) | null = null;
   private onStateChanged: (() => void) | null = null;
+  private chatListeners = new Set<(msg: ChatMessage) => void>();
+  private voiceSignalListeners = new Set<(signal: VoiceSignalMessage) => void>();
+  private voicePeersListeners = new Set<(peers: VoicePeerState[]) => void>();
   private lastKnownSeed = 404;
 
   public state: NetClientState = {
@@ -92,6 +104,8 @@ export class NetClient {
     fetchingLeaderboard: false,
     authError: null,
     newlyUnlockedAchievements: [],
+    chatMessages: [],
+    voicePeers: [],
   };
 
   public setCallbacks(opts: {
@@ -492,6 +506,8 @@ export class NetClient {
         this.latestSnapshot = null;
         this.state.roomId = null;
         this.state.roomName = null;
+        this.state.voicePeers = [];
+        this.emitVoicePeersUpdate();
         this.onStateChanged?.();
       });
     } catch {
@@ -518,6 +534,9 @@ export class NetClient {
     this.state.assignedUnitId = null;
     this.state.isSpectator = false;
     this.state.playerCount = 1;
+    this.state.voicePeers = [];
+    this.state.chatMessages = [];
+    this.emitVoicePeersUpdate();
     this.onStateChanged?.();
   }
 
@@ -538,6 +557,86 @@ export class NetClient {
   public sendTacticalCmd(payload: TacticalCmdPayload): void {
     if (!this.isConnected()) return;
     this.send({ type: 'tactical_cmd', payload });
+  }
+
+  public sendChat(channel: ChatChannel, text: string): void {
+    const cleaned = text.trim().slice(0, 240);
+    if (!cleaned || !this.isConnected()) return;
+    this.send({ type: 'chat_send', channel, text: cleaned });
+  }
+
+  public sendVoiceState(
+    micActive: boolean,
+    channel: VoiceChannel,
+    speaking: boolean
+  ): void {
+    if (!this.isConnected()) return;
+    this.send({ type: 'voice_state', micActive, channel, speaking });
+  }
+
+  public sendVoiceSignal(
+    toClientId: string,
+    signalType: VoiceSignalType,
+    payload: unknown
+  ): void {
+    if (!toClientId || !this.isConnected()) return;
+    this.send({ type: 'voice_signal', toClientId, signalType, payload });
+  }
+
+  public sendReadyUp(ready: boolean): void {
+    this.sendTacticalCmd({ cmd: 'ready_up', ready });
+  }
+
+  public sendCaptainOrder(
+    targetUnitId: string | 'all',
+    doorId: string | null,
+    point: Vec2 | null
+  ): void {
+    this.sendTacticalCmd({ cmd: 'captain_order', targetUnitId, doorId, point });
+  }
+
+  public sendOrderResponse(response: 'roger' | 'declined'): void {
+    this.sendTacticalCmd({ cmd: 'order_response', response });
+  }
+
+  public sendSwitchTeam(faction: Faction): void {
+    this.sendTacticalCmd({ cmd: 'switch_team', faction });
+  }
+
+  public onChatMessage(cb: (msg: ChatMessage) => void): () => void {
+    this.chatListeners.add(cb);
+    return () => {
+      this.chatListeners.delete(cb);
+    };
+  }
+
+  public onVoiceSignal(cb: (signal: VoiceSignalMessage) => void): () => void {
+    this.voiceSignalListeners.add(cb);
+    return () => {
+      this.voiceSignalListeners.delete(cb);
+    };
+  }
+
+  public onVoicePeersUpdate(cb: (peers: VoicePeerState[]) => void): () => void {
+    this.voicePeersListeners.add(cb);
+    return () => {
+      this.voicePeersListeners.delete(cb);
+    };
+  }
+
+  public getVoicePeers(): VoicePeerState[] {
+    return this.state.voicePeers;
+  }
+
+  public getChatMessages(): ChatMessage[] {
+    return this.state.chatMessages;
+  }
+
+  private emitVoicePeersUpdate(): void {
+    const snapshot = [...this.state.voicePeers];
+    for (const cb of this.voicePeersListeners) {
+      cb(snapshot);
+    }
   }
 
   private send(msg: ClientMessage): void {
@@ -588,6 +687,59 @@ export class NetClient {
       return;
     }
 
+    if (msg.type === 'chat_msg') {
+      const chatMsg: ChatMessage = {
+        id: msg.id,
+        senderClientId: msg.senderClientId,
+        senderUnitId: msg.senderUnitId,
+        senderCallsign: msg.senderCallsign,
+        faction: msg.faction,
+        channel: msg.channel,
+        text: msg.text,
+        ts: msg.ts,
+      };
+      this.state.chatMessages = [...this.state.chatMessages.slice(-49), chatMsg];
+      for (const cb of this.chatListeners) {
+        cb(chatMsg);
+      }
+      this.onStateChanged?.();
+      return;
+    }
+
+    if (msg.type === 'voice_peers') {
+      this.state.voicePeers = msg.peers;
+      this.emitVoicePeersUpdate();
+      this.onStateChanged?.();
+      return;
+    }
+
+    if (msg.type === 'voice_state') {
+      const idx = this.state.voicePeers.findIndex((p) => p.clientId === msg.peer.clientId);
+      if (idx >= 0) {
+        const next = [...this.state.voicePeers];
+        next[idx] = msg.peer;
+        this.state.voicePeers = next;
+      } else {
+        this.state.voicePeers = [...this.state.voicePeers, msg.peer];
+      }
+      this.emitVoicePeersUpdate();
+      this.onStateChanged?.();
+      return;
+    }
+
+    if (msg.type === 'voice_signal') {
+      const sig: VoiceSignalMessage = {
+        fromClientId: msg.fromClientId,
+        toClientId: msg.toClientId,
+        signalType: msg.signalType,
+        payload: msg.payload,
+      };
+      for (const cb of this.voiceSignalListeners) {
+        cb(sig);
+      }
+      return;
+    }
+
     if (msg.type === 'pong') {
       this.state.rttMs = Math.max(1, Math.round(performance.now() - msg.clientTime));
       return;
@@ -598,6 +750,9 @@ export class NetClient {
       this.state.playerCount = msg.playerCount;
       this.state.isSpectator = msg.isSpectator;
       this.state.assignedUnitId = msg.assignedUnitId;
+      if (msg.faction) {
+        this.state.faction = msg.faction;
+      }
 
       if (msg.snapshot.mapSeed !== this.lastKnownSeed) {
         this.lastKnownSeed = msg.snapshot.mapSeed;

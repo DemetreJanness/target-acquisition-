@@ -724,9 +724,10 @@ export class TutorialGuidePanel {
           <div class="tg-row"><span class="tg-key">Space</span><span>Jump or Vault waist-high cover</span></div>
           <div class="tg-row"><span class="tg-key">LMB / RMB</span><span>Hitscan Fire / Tactical Zoom (ADS &amp; AWP Scope)</span></div>
           <div class="tg-row"><span class="tg-key">1 / 2 / 3 / 0 / MMB</span><span>Select Individual Squadmate 1-3 / All / Cycle</span></div>
-          <div class="tg-row"><span class="tg-key">F / G / Q</span><span>Stack Door or Move (28m LOS) / Go-Code / Regroup</span></div>
-          <div class="tg-row"><span class="tg-key">R / Z / V</span><span>Reload / Tactical Lean Left &amp; Right</span></div>
-          <div class="tg-row"><span class="tg-key">E / X / H</span><span>Interact &amp; Open Door / Flashbang / Smoke</span></div>
+          <div class="tg-row"><span class="tg-key">Tap F / Hold F</span><span>Instant Order / Hold-F Radial Command Wheel</span></div>
+          <div class="tg-row"><span class="tg-key">G / Q / F4</span><span>Go-Code Breach / Regroup / Ready Up (Planning)</span></div>
+          <div class="tg-row"><span class="tg-key">I / O / Caps / Enter</span><span>Mic Mute / Team↔Prox Voice / PTT / Text Chat</span></div>
+          <div class="tg-row"><span class="tg-key">R / Z / V / E / X / H</span><span>Reload / Lean / Interact / Flash / Smoke</span></div>
         </div>
       `;
       return;

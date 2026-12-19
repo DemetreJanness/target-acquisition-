@@ -1896,6 +1896,108 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     });
   }
 
+  // 5b. Pooled 3D Captain Order Beacons (golden-cyan chevron pillar + pulsing floor target ring)
+  const captainBeaconGroup = new THREE.Group();
+  root.add(captainBeaconGroup);
+  const beaconInnerRingGeo = trackGeo(new THREE.RingGeometry(0.42, 0.62, 28));
+  const beaconPulseRingGeo = trackGeo(new THREE.RingGeometry(0.68, 0.82, 28));
+  const beaconPillarGeo = trackGeo(new THREE.CylinderGeometry(0.055, 0.14, 3.8, 12, 1, true));
+  const beaconChevronGeo = trackGeo(new THREE.ConeGeometry(0.28, 0.5, 4));
+  beaconChevronGeo.rotateX(Math.PI); // Point cleanly downward toward the target spot
+
+  interface CaptainBeaconVisual {
+    root: THREE.Group;
+    innerRing: THREE.Mesh;
+    pulseRing: THREE.Mesh;
+    pillar: THREE.Mesh;
+    chevron: THREE.Mesh;
+    innerRingMat: THREE.MeshBasicMaterial;
+    pulseRingMat: THREE.MeshBasicMaterial;
+    pillarMat: THREE.MeshBasicMaterial;
+    chevronMat: THREE.MeshStandardMaterial;
+  }
+  const captainBeaconPool: CaptainBeaconVisual[] = [];
+
+  const getCaptainBeacon = (index: number): CaptainBeaconVisual => {
+    let b = captainBeaconPool[index];
+    if (b) return b;
+
+    const grp = new THREE.Group();
+    const innerRingMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xfacc15,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const pulseRingMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.7,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const pillarMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.28,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const chevronMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xfef08a,
+        emissive: 0xfacc15,
+        emissiveIntensity: 2.2,
+        roughness: 0.2,
+        metalness: 0.35,
+      })
+    );
+
+    const innerRing = new THREE.Mesh(beaconInnerRingGeo, innerRingMat);
+    innerRing.rotation.x = -Math.PI / 2;
+    innerRing.position.y = 0.055;
+    grp.add(innerRing);
+
+    const pulseRing = new THREE.Mesh(beaconPulseRingGeo, pulseRingMat);
+    pulseRing.rotation.x = -Math.PI / 2;
+    pulseRing.position.y = 0.052;
+    grp.add(pulseRing);
+
+    const pillar = new THREE.Mesh(beaconPillarGeo, pillarMat);
+    pillar.position.y = 1.9;
+    grp.add(pillar);
+
+    const chevron = new THREE.Mesh(beaconChevronGeo, chevronMat);
+    chevron.position.y = 2.2;
+    grp.add(chevron);
+
+    grp.visible = false;
+    captainBeaconGroup.add(grp);
+    b = {
+      root: grp,
+      innerRing,
+      pulseRing,
+      pillar,
+      chevron,
+      innerRingMat,
+      pulseRingMat,
+      pillarMat,
+      chevronMat,
+    };
+    captainBeaconPool[index] = b;
+    return b;
+  };
+
   // 6. Bright Green Vault Bag Objective (#22c55e) + Dual Emissive Pulsing Floor Rings
   const vaultBagGroup = new THREE.Group();
   const bagMat = trackMat(
@@ -2595,6 +2697,51 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       alarmLight.intensity = 0;
     }
 
+    // Sync 3D Captain Order Beacons targeting the local player (non-intrusive golden-cyan chevron pillar + ring)
+    const activeOrders = !snapshot.chase.active
+      ? (snapshot.captainOrders ?? []).filter(
+          (o) => o.targetUnitId === snapshot.commanderId && o.status !== 'declined'
+        )
+      : [];
+    for (let i = 0; i < activeOrders.length; i++) {
+      const order = activeOrders[i];
+      const b = getCaptainBeacon(i);
+      const doorTarget = order.doorId
+        ? snapshot.doors.find((d) => d.id === order.doorId)
+        : undefined;
+      const bx = doorTarget ? doorTarget.centerPos.x : order.position.x;
+      const bz = doorTarget ? doorTarget.centerPos.z : order.position.z;
+
+      b.root.visible = true;
+      b.root.position.set(bx, 0, bz);
+
+      const isRoger = order.status === 'roger';
+      const primaryHex = isRoger ? 0x4ade80 : 0xfacc15;
+      const accentHex = isRoger ? 0x22c55e : 0x38bdf8;
+
+      const innerPulse = 1 + Math.sin(time * 5.2) * 0.14;
+      b.innerRing.scale.set(innerPulse, innerPulse, 1);
+      b.innerRingMat.color.setHex(primaryHex);
+
+      const wave = (time * 0.95 + i * 0.3) % 1;
+      const outerScale = 0.85 + wave * 1.25;
+      b.pulseRing.scale.set(outerScale, outerScale, 1);
+      b.pulseRingMat.color.setHex(accentHex);
+      b.pulseRingMat.opacity = (1 - wave) * 0.72;
+
+      b.pillarMat.color.setHex(accentHex);
+      b.pillarMat.opacity = 0.22 + 0.12 * Math.sin(time * 5.0);
+
+      b.chevron.position.y = 2.15 + Math.sin(time * 4.4) * 0.2;
+      b.chevron.rotation.y = time * 2.1;
+      b.chevronMat.color.setHex(primaryHex);
+      b.chevronMat.emissive.setHex(primaryHex);
+      b.chevronMat.emissiveIntensity = 1.9 + 0.55 * Math.sin(time * 6.0);
+    }
+    for (let i = activeOrders.length; i < captainBeaconPool.length; i++) {
+      captainBeaconPool[i].root.visible = false;
+    }
+
     // Getaway van lights up when OnGetawayTriggered fires!
     if (snapshot.getawayEvent?.triggered) {
       const flash = Math.sin(time * 14) > 0;
@@ -2615,6 +2762,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     rampMeshes.clear();
     roadblockVisuals.clear();
     doorHighlightExtras.clear();
+    captainBeaconPool.length = 0;
     for (const g of ownedGeometries) g.dispose();
     for (const m of ownedMaterials) m.dispose();
     for (const t of ownedTextures) t.dispose();

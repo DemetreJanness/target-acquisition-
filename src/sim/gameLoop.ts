@@ -33,6 +33,7 @@ import type {
   AABB,
   AITrait,
   AudioEvent,
+  CaptainOrder,
   ChaseState,
   DamageNumberEvent,
   DoorState,
@@ -44,15 +45,19 @@ import type {
   KillFeedEntry,
   LaserTripwireState,
   MapData,
+  MatchPhase,
   MatchSnapshot,
   ObjectiveState,
   ProjectileEvent,
+  RosterByTeam,
   RoundSummary,
   ScenarioConfig,
   ScenarioId,
   SecurityCameraState,
   SmokeGrenadeEvent,
   SquadState,
+  TeamCaptains,
+  TeamRosterEntry,
   UnitState,
   Vec2,
   Vec3,
@@ -88,6 +93,12 @@ export class TacticalSimulation {
 
   private tick = 0;
   private timeSeconds = 0;
+  private phase: MatchPhase = 'planning';
+  private planningTimer = 60;
+  private readyPlayerIds: string[] = [];
+  private humanPlayerIds: string[] = ['u_p_0'];
+  private captainOrders: CaptainOrder[] = [];
+  private captains: TeamCaptains = { order: null, outlaw: null };
   private roundTimeRemaining = 240;
   private roundOver = false;
   private winnerFaction: Faction | null = null;
@@ -189,6 +200,11 @@ export class TacticalSimulation {
 
     this.tick = 0;
     this.timeSeconds = 0;
+    const hotStartPhase = this.scenario.id === 'hot_pursuit';
+    this.phase = hotStartPhase ? 'live' : 'planning';
+    this.planningTimer = hotStartPhase ? 0 : 60;
+    this.readyPlayerIds = [];
+    this.captainOrders = [];
     this.roundTimeRemaining = this.scenario.roundTimeSeconds;
     this.roundOver = false;
     this.winnerFaction = null;
@@ -538,6 +554,225 @@ export class TacticalSimulation {
     if (cmd) {
       this.equipWeaponOnUnit(cmd, this.equippedWeaponId);
     }
+
+    // Sync human roster & team captains for Planning Ready-Up & Captain Orders
+    const existingHumans = this.humanPlayerIds.filter((id) =>
+      this.units.some((u) => u.id === id)
+    );
+    this.setHumanPlayers(existingHumans.length > 0 ? existingHumans : [this.commanderId]);
+  }
+
+  // ==================== 60s PLANNING PHASE, READY-UP & CAPTAIN ORDERS ====================
+
+  public setHumanPlayers(humanUnitIds: string[]): void {
+    const deduped: string[] = [];
+    for (const id of humanUnitIds) {
+      if (id && !deduped.includes(id)) {
+        deduped.push(id);
+      }
+    }
+    this.humanPlayerIds = deduped;
+    this.readyPlayerIds = this.readyPlayerIds.filter((id) => this.humanPlayerIds.includes(id));
+
+    // Recompute Team Captains (first connected human on each faction)
+    let orderCap: string | null = null;
+    let outlawCap: string | null = null;
+    for (const id of this.humanPlayerIds) {
+      const u = this.units.find((unit) => unit.id === id);
+      if (!u) continue;
+      if (u.faction === 'order' && !orderCap) orderCap = u.id;
+      if (u.faction === 'outlaw' && !outlawCap) outlawCap = u.id;
+    }
+    this.captains = { order: orderCap, outlaw: outlawCap };
+
+    if (
+      this.phase === 'planning' &&
+      this.humanPlayerIds.length > 0 &&
+      this.humanPlayerIds.every((id) => this.readyPlayerIds.includes(id))
+    ) {
+      this.startRoundNow();
+    }
+  }
+
+  public setCaptain(faction: 'order' | 'outlaw', unitId: string | null): void {
+    this.captains[faction] = unitId;
+  }
+
+  public setPlayerReady(playerId: string, ready: boolean): void {
+    if (this.phase !== 'planning') return;
+    if (!this.humanPlayerIds.includes(playerId)) {
+      this.humanPlayerIds.push(playerId);
+    }
+    if (ready) {
+      if (!this.readyPlayerIds.includes(playerId)) {
+        this.readyPlayerIds.push(playerId);
+      }
+      this.pushAudio('go_code', this.getCommander().position, 0.75);
+    } else {
+      this.readyPlayerIds = this.readyPlayerIds.filter((id) => id !== playerId);
+      this.pushAudio('door_open', this.getCommander().position, 0.55);
+    }
+
+    if (
+      this.humanPlayerIds.length > 0 &&
+      this.humanPlayerIds.every((id) => this.readyPlayerIds.includes(id))
+    ) {
+      this.startRoundNow();
+    }
+  }
+
+  public startRoundNow(): void {
+    if (this.phase !== 'planning') return;
+    this.phase = 'live';
+    this.planningTimer = 0;
+    this.pushAudio('getaway_trigger', this.getCommander().position, 0.9);
+  }
+
+  /**
+   * Issues a tactical Stack-Up or Move-Hold order to a specific teammate or 'all':
+   * - AI teammates execute the movement / door stack immediately.
+   * - Human teammates NEVER have their movement hijacked — instead they receive a non-intrusive
+   *   CaptainOrder (3D beacon + HUD banner) they can accept ([Y] ROGER), decline ([N]), or ignore!
+   */
+  public issueOrderToUnit(
+    issuerId: string,
+    targetUnitId: string | 'all',
+    targetDoorId: string | null,
+    targetPoint: Vec2 | null
+  ): boolean {
+    const issuer = this.units.find((u) => u.id === issuerId) ?? this.getCommander();
+    if (!issuer || !issuer.alive) return false;
+
+    const door = targetDoorId ? this.doors.find((d) => d.id === targetDoorId) ?? null : null;
+    if (!door && !targetPoint) return false;
+
+    const candidates =
+      targetUnitId === 'all'
+        ? this.units.filter(
+            (u) =>
+              u.alive &&
+              u.faction === issuer.faction &&
+              u.id !== issuer.id &&
+              u.role !== 'normie' &&
+              u.role !== 'vip' &&
+              u.role !== 'hostage'
+          )
+        : this.units.filter(
+            (u) =>
+              u.alive &&
+              u.faction === issuer.faction &&
+              u.id === targetUnitId &&
+              u.id !== issuer.id
+          );
+
+    if (candidates.length === 0) return false;
+
+    const aiTargets = candidates.filter((u) => !u.isPlayerControlled);
+    const humanTargets = candidates.filter((u) => u.isPlayerControlled);
+
+    // 1. Dispatch AI teammates immediately
+    if (aiTargets.length > 0) {
+      if (door) {
+        for (const u of aiTargets) {
+          u.hasManualOrder = true;
+        }
+        assignStackUpOrder(aiTargets, door, this.doors, this.navGrid, false);
+        const sq = this.squads.find((s) => s.id === issuer.squadId) ?? this.squads[0];
+        if (sq) sq.goCodePending = true;
+      } else if (targetPoint) {
+        const offsets: Vec2[] = [
+          { x: 0, z: 0 },
+          { x: -0.95, z: 0.45 },
+          { x: 0.95, z: 0.45 },
+          { x: 0, z: 1.05 },
+        ];
+        for (let i = 0; i < aiTargets.length; i++) {
+          const u = aiTargets[i];
+          const off = aiTargets.length > 1 ? offsets[i % offsets.length] : { x: 0, z: 0 };
+          const goal = resolveCircleWorldCollision(
+            { x: targetPoint.x + off.x, z: targetPoint.z + off.z },
+            u.radius + 0.08,
+            this.activeColliders,
+            this.doors
+          );
+          u.hasManualOrder = true;
+          u.holdPos = { x: goal.x, z: goal.z };
+          u.holdYaw = issuer.yaw;
+          u.stackedDoorId = null;
+          u.waypoints = [
+            {
+              id: `wp_ord_${++this.eventCounter}`,
+              x: goal.x,
+              z: goal.z,
+              kind: 'move',
+              holdForGoCode: false,
+              reached: false,
+            },
+          ];
+          u.aiState = 'FOLLOW_WAYPOINT';
+          u.path = this.navGrid.findPath(
+            { x: u.position.x, z: u.position.z },
+            goal,
+            this.doors,
+            false
+          );
+          u.pathIndex = 0;
+        }
+      }
+    }
+
+    // 2. Dispatch voluntary Captain Orders to Human teammates (NEVER hijack human movement!)
+    if (humanTargets.length > 0) {
+      const orderPos: Vec2 = door
+        ? { x: door.centerPos.x, z: door.centerPos.z }
+        : { x: targetPoint!.x, z: targetPoint!.z };
+      const kind: CaptainOrder['kind'] = door ? 'stack_door' : 'move_hold';
+      const label = door ? `STACK UP → ${door.label}` : 'MOVE & HOLD POSITION';
+
+      for (const h of humanTargets) {
+        this.captainOrders = this.captainOrders.filter((o) => o.targetUnitId !== h.id);
+        this.captainOrders.push({
+          id: `cord_${++this.eventCounter}`,
+          issuerId: issuer.id,
+          issuerCallsign: issuer.callsign,
+          faction: issuer.faction,
+          targetUnitId: h.id,
+          kind,
+          label,
+          position: { ...orderPos },
+          doorId: door ? door.id : null,
+          status: 'pending',
+          createdTick: this.tick,
+        });
+      }
+    }
+
+    this.pushAudio('go_code', issuer.position, door ? 0.55 : 0.45);
+    return true;
+  }
+
+  public respondToCaptainOrder(unitId: string, response: 'roger' | 'declined'): boolean {
+    const order = this.captainOrders.find((o) => o.targetUnitId === unitId);
+    if (!order) return false;
+    order.status = response;
+    const u = this.units.find((unit) => unit.id === unitId);
+    this.pushAudio(response === 'roger' ? 'go_code' : 'door_open', (u ?? this.getCommander()).position, 0.7);
+    return true;
+  }
+
+  /**
+   * Contextual [F] / Hold-[F] Radial Wheel entry point:
+   * targets overrideTargetUnitId if provided, otherwise currently selected squadmate(s).
+   */
+  public orderContextualSquad(
+    overrideTargetUnitId?: string | 'all',
+    overrideDoorId?: string | null,
+    overridePoint?: Vec2 | null
+  ): boolean {
+    const targetId = overrideTargetUnitId ?? this.getSelectedUnitIdValue();
+    const doorId = overrideDoorId !== undefined ? overrideDoorId : this.aimedDoorId;
+    const point = overridePoint !== undefined ? overridePoint : this.aimedPoint;
+    return this.issueOrderToUnit(this.commanderId, targetId, doorId, point);
   }
 
   // ==================== CS ECONOMY & BUY MENU API ====================
@@ -1052,6 +1287,7 @@ export class TacticalSimulation {
   }
 
   public triggerGoCode(): void {
+    if (this.phase === 'planning') return;
     for (const u of this.units) {
       if (u.alive && u.faction === this.playerFaction && u.stackedDoorId) {
         u.hasManualOrder = false;
@@ -1229,6 +1465,7 @@ export class TacticalSimulation {
    * alerting nearby defenders, and startling nearby Normies.
    */
   public breachSoftWall(wallId: string): boolean {
+    if (this.phase === 'planning') return false;
     const col = this.activeColliders.find((c) => c.id === wallId && c.kind === 'soft_wall' && !c.breached);
     if (!col) return false;
     col.breached = true;
@@ -1345,16 +1582,26 @@ export class TacticalSimulation {
 
     if (this.roundOver) return;
 
-    // Round timer
-    this.roundTimeRemaining = Math.max(0, this.roundTimeRemaining - dt);
-    if (this.roundTimeRemaining <= 0) {
-      if (this.scenario.objectiveType === 'hostage_rescue') {
-        this.finishRound('outlaw', 'ROUND TIMER EXPIRED — RATS HELD HOSTAGES');
-      } else {
-        const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
-        this.finishRound(defFaction, 'ROUND TIMER EXPIRED — DEFENDERS HELD COMPOUND');
+    // 60-Second Pre-Round Planning Phase countdown (match clock & combat paused until 'live')
+    if (this.phase === 'planning') {
+      this.planningTimer = Math.max(0, this.planningTimer - dt);
+      if (this.planningTimer <= 0) {
+        this.startRoundNow();
       }
-      return;
+    }
+
+    // Round timer (only counts down once 'live')
+    if (this.phase === 'live') {
+      this.roundTimeRemaining = Math.max(0, this.roundTimeRemaining - dt);
+      if (this.roundTimeRemaining <= 0) {
+        if (this.scenario.objectiveType === 'hostage_rescue') {
+          this.finishRound('outlaw', 'ROUND TIMER EXPIRED — RATS HELD HOSTAGES');
+        } else {
+          const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
+          this.finishRound(defFaction, 'ROUND TIMER EXPIRED — DEFENDERS HELD COMPOUND');
+        }
+        return;
+      }
     }
 
     // Update weapon timers, adrenaline killstreak & hit flashes on all units
@@ -1389,7 +1636,7 @@ export class TacticalSimulation {
     }
 
     // Global tactical hotkeys (work identically in Top-Down AND FPS)
-    if (intent.goCodePressed) {
+    if (intent.goCodePressed && this.phase === 'live') {
       this.triggerGoCode();
     }
     if (intent.regroupPressed) {
@@ -1398,6 +1645,12 @@ export class TacticalSimulation {
 
     // Update player commander unit
     this.updatePlayerCommander(intent, mode, dt);
+
+    // During 'planning', players can move around staging, buy gear, plot Top-Down waypoints/stack-ups,
+    // and issue Captain Orders while AI units hold staging & exterior doors stay locked!
+    if (this.phase === 'planning') {
+      return;
+    }
 
     // Update all AI units
     const aiCtx = {
@@ -1991,13 +2244,15 @@ export class TacticalSimulation {
         cmd.lean += Math.sign(leanDelta) * leanStep;
       }
 
-      // [X] Throw Tactical Flashbang
-      if (intent.flashbangPressed && cmd.flashbangs > 0) {
+      const isPlanning = this.phase === 'planning';
+
+      // [X] Throw Tactical Flashbang (disabled during Planning Phase)
+      if (!isPlanning && intent.flashbangPressed && cmd.flashbangs > 0) {
         this.throwFlashbang(cmd);
       }
 
-      // [H] Throw Tactical Smoke Grenade
-      if (intent.smokePressed && cmd.smokes > 0) {
+      // [H] Throw Tactical Smoke Grenade (disabled during Planning Phase)
+      if (!isPlanning && intent.smokePressed && cmd.smokes > 0) {
         this.throwSmokeGrenade(cmd);
       }
 
@@ -2008,8 +2263,8 @@ export class TacticalSimulation {
         this.pushAudio('reload', cmd.position, 0.85);
       }
 
-      // Fire weapon
-      if ((intent.fireHeld || intent.fireJustPressed) && !cmd.reloading && cmd.fireCooldown <= 0) {
+      // Fire weapon (disabled during Planning Phase)
+      if (!isPlanning && (intent.fireHeld || intent.fireJustPressed) && !cmd.reloading && cmd.fireCooldown <= 0) {
         if (cmd.ammo > 0) {
           const jitterYaw = (this.rand() - 0.5) * 2 * cmd.spreadRad;
           const jitterPitch = (this.rand() - 0.5) * 2 * cmd.spreadRad;
@@ -2130,9 +2385,13 @@ export class TacticalSimulation {
       } else if (cmd.carryingObjective) {
         this.contextualPrompt = '[E] DROP VAULT BAG  |  SPRINT TO GREEN EXTRACTION BAY';
       } else if (canManuallyToggleDoor && aimedDoor) {
-        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK ${selectedLabel}  |  [G] GO-CODE`;
+        if (isPlanning && aimedDoor.isExterior) {
+          this.contextualPrompt = `LOCKED DURING PLANNING — [F] PLAN STACK ${selectedLabel}  |  [F4] READY UP`;
+        } else {
+          this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK ${selectedLabel}  |  [G] GO-CODE`;
+        }
       } else if (aimedDoor) {
-        this.contextualPrompt = `[F] STACK ${selectedLabel} → ${aimedDoor.label} (${Math.round(aimResult.doorDist ?? 0)}m)  |  [G] GO-CODE`;
+        this.contextualPrompt = `[F] STACK ${selectedLabel} → ${aimedDoor.label} (${Math.round(aimResult.doorDist ?? 0)}m)  |  ${isPlanning ? '[F4] READY UP' : '[G] GO-CODE'}`;
       } else if (vaultPrompt) {
         this.contextualPrompt = '[SPACE] VAULT COVER';
       } else {
@@ -2141,20 +2400,20 @@ export class TacticalSimulation {
 
       // [E] Interact: Hostage Escort, Vault Bag, Soft Wall Breach, Normie Secure/Intimidate, or Close-Range Door (<= 2.6m)
       if (intent.interactPressed) {
-        if (nearbyHostage) {
+        if (nearbyHostage && !isPlanning) {
           nearbyHostage.hostageFollowingId =
             nearbyHostage.hostageFollowingId === cmd.id ? null : cmd.id;
           nearbyHostage.crouching = nearbyHostage.hostageFollowingId === null;
           this.pushAudio('go_code', nearbyHostage.position, 0.85);
-        } else if (canGrabBag) {
+        } else if (canGrabBag && !isPlanning) {
           this.pickupObjective(cmd);
-        } else if (nearbyLaser) {
+        } else if (nearbyLaser && !isPlanning) {
           nearbyLaser.active = false;
           this.awardCash(150);
           this.pushAudio('go_code', cmd.position, 0.8);
-        } else if (aimedSoftWall) {
+        } else if (aimedSoftWall && !isPlanning) {
           this.breachSoftWall(aimedSoftWall.id);
-        } else if (nearbyNormie) {
+        } else if (nearbyNormie && !isPlanning) {
           nearbyNormie.aiState = 'NORMIE_COWER';
           nearbyNormie.crouching = true;
           nearbyNormie.alertTimer = 18.0;
@@ -2166,26 +2425,18 @@ export class TacticalSimulation {
             this.moralStanding.applyShift(+8, `Secured ${nearbyNormie.callsign}`, this.tick);
           }
         } else if (canManuallyToggleDoor && aimedDoor) {
-          this.toggleDoorManual(aimedDoor, cmd);
+          if (!(isPlanning && aimedDoor.isExterior)) {
+            this.toggleDoorManual(aimedDoor, cmd);
+          }
         } else if (cmd.carryingObjective) {
           this.dropObjective(cmd);
         }
       }
 
       // [F] Point-and-Direct Squad Command: Stack ONLY selected squadmate(s) on aimed door (up to 28m LOS),
-      // OR Move & Hold Angle at aimed floor/cover point!
-      if (intent.squadOrderPressed && selectedTargets.length > 0) {
-        if (aimedDoor) {
-          for (const u of selectedTargets) {
-            u.hasManualOrder = true;
-          }
-          assignStackUpOrder(selectedTargets, aimedDoor, this.doors, this.navGrid, false);
-          this.squads[0].goCodePending = true;
-          this.pushAudio('go_code', cmd.position, 0.55);
-        } else if (this.aimedPoint) {
-          this.issueMoveWaypoint(this.aimedPoint, false, false);
-          this.pushAudio('go_code', cmd.position, 0.45);
-        }
+      // OR Move & Hold Angle at aimed floor/cover point (works for both AI & Human teammates)!
+      if (intent.squadOrderPressed) {
+        this.orderContextualSquad();
       }
     } else {
       // In Top-Down mode, commander stands still holding position (never resets or teleports!)
@@ -2465,12 +2716,14 @@ export class TacticalSimulation {
   }
 
   private toggleDoorManual(door: DoorState, unit: UnitState): void {
+    if (this.phase === 'planning' && door.isExterior) return;
     door.isOpen = !door.isOpen;
     this.pushAudio('door_open', { x: door.centerPos.x, y: 1.2, z: door.centerPos.z }, 0.8);
     notifyAIOfSound(door.centerPos, 8.0, unit.faction, this.units, this.doors, this.navGrid);
   }
 
   private breachDoor(door: DoorState, unit: UnitState): void {
+    if (this.phase === 'planning' && door.isExterior) return;
     door.isOpen = true;
     door.breached = true;
     this.pushAudio('door_breach', { x: door.centerPos.x, y: 1.2, z: door.centerPos.z }, 1.0);
@@ -2861,6 +3114,7 @@ export class TacticalSimulation {
 
   private finishRound(winner: Faction, reason: string): void {
     this.roundOver = true;
+    this.phase = 'round_over';
     this.winnerFaction = winner;
     this.winReason = reason;
     // CS-style Round Win / Loss Cash Payout!
@@ -2948,9 +3202,40 @@ export class TacticalSimulation {
     };
     const cmd = this.getCommander();
 
+    const buildRoster = (faction: 'order' | 'outlaw'): TeamRosterEntry[] =>
+      this.units
+        .filter(
+          (u) =>
+            u.faction === faction &&
+            u.role !== 'normie' &&
+            u.role !== 'vip' &&
+            u.role !== 'hostage'
+        )
+        .map((u) => ({
+          unitId: u.id,
+          callsign: u.callsign,
+          faction: u.faction,
+          isHuman: u.isPlayerControlled || this.humanPlayerIds.includes(u.id),
+          isCaptain: this.captains[faction] === u.id,
+          alive: u.alive,
+          ready: this.readyPlayerIds.includes(u.id),
+        }));
+
+    const rosterByTeam: RosterByTeam = {
+      order: buildRoster('order'),
+      outlaw: buildRoster('outlaw'),
+    };
+
     return {
       tick: this.tick,
       timeSeconds: this.timeSeconds,
+      phase: this.phase,
+      planningTimer: this.planningTimer,
+      readyPlayerIds: [...this.readyPlayerIds],
+      humanPlayerIds: [...this.humanPlayerIds],
+      captainOrders: this.captainOrders.map((o) => ({ ...o, position: { ...o.position } })),
+      captains: { ...this.captains },
+      rosterByTeam,
       roundTimeRemaining: this.roundTimeRemaining,
       roundOver: this.roundOver,
       winnerFaction: this.winnerFaction,

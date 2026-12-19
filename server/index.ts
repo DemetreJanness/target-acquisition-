@@ -12,7 +12,7 @@ import {
 } from '../src/sim/collision';
 import { FIXED_DT, TacticalSimulation } from '../src/sim/gameLoop';
 import { getScenario } from '../src/sim/scenarios';
-import { getWeapon, type WeaponId } from '../src/sim/weapons';
+import { getWeapon } from '../src/sim/weapons';
 import type {
   CameraMode,
   Faction,
@@ -23,12 +23,15 @@ import type {
   Vec3,
 } from '../src/sim/types';
 import type {
+  ChatChannel,
   ClientMessage,
   CreateRoomRequest,
   MatchStatsDelta,
   ServerListing,
   ServerMessage,
   TacticalCmdPayload,
+  VoiceChannel,
+  VoicePeerState,
 } from '../src/net/protocol';
 import { AccountStore, verifyGoogleIdToken } from './accounts';
 
@@ -72,10 +75,14 @@ interface ConnectedClient {
   roomId: string | null;
   assignedUnitId: string | null;
   faction: Faction;
+  preferredFaction: 'order' | 'outlaw' | null;
   isSpectator: boolean;
   lastSeq: number;
   mode: CameraMode;
   latestIntent: InputIntent;
+  voiceMicActive: boolean;
+  voiceChannel: VoiceChannel;
+  voiceSpeaking: boolean;
 }
 
 interface RewindFrame {
@@ -118,13 +125,9 @@ const EMPTY_INTENT: InputIntent = {
   flashbangPressed: false,
   smokePressed: false,
   leanInput: 0,
+  adsHeld: false,
   aimDoorId: null,
 };
-
-type ServerTacticalCmdPayload =
-  | TacticalCmdPayload
-  | { cmd: 'buy_weapon'; weaponId: WeaponId }
-  | { cmd: 'buy_gear'; kind: 'armor' | 'flashbang' | 'smoke' };
 
 /**
  * Multi-Room Authoritative 60 Hz Node.js Game Server Host + Static Frontend + REST API.
@@ -143,6 +146,7 @@ const rooms = new Map<string, GameRoom>();
 const allClients = new Map<string, ConnectedClient>();
 let roomCounter = 0;
 let clientCounter = 0;
+let chatCounter = 0;
 
 function createRoom(cfg: CreateRoomRequest & { isOfficial?: boolean }): GameRoom {
   const id = `srv_${++roomCounter}`;
@@ -198,6 +202,9 @@ function getServerListings(): ServerListing[] {
     const snap = r.sim.getSnapshot();
     const activePlayers = Array.from(r.clients.values()).filter((c) => !c.isSpectator).length;
     const spectators = Array.from(r.clients.values()).filter((c) => c.isSpectator).length;
+    const totalCombatants = snap.units.filter(
+      (u) => u.faction === 'order' || u.faction === 'outlaw'
+    ).length;
     list.push({
       id: r.id,
       name: r.name,
@@ -208,7 +215,7 @@ function getServerListings(): ServerListing[] {
       mapSeed: snap.mapSeed,
       squadsPerFaction: snap.tournament.squadsPerFaction,
       activePlayers,
-      maxActivePlayers: Math.max(2, snap.tournament.squadsPerFaction * 2),
+      maxActivePlayers: Math.max(2, totalCombatants),
       spectators,
       totalConnected: r.clients.size,
       phase: snap.tournament.phase,
@@ -327,66 +334,126 @@ function persistRoundStatsForSignedInClients(room: GameRoom, snap: MatchSnapshot
   }
 }
 
+function getClientCallsign(room: GameRoom, client: ConnectedClient): string {
+  if (client.assignedUnitId) {
+    const u = room.sim.getSnapshot().units.find((unit) => unit.id === client.assignedUnitId);
+    if (u) return u.callsign;
+  }
+  return client.name;
+}
+
+function buildVoicePeerState(room: GameRoom, client: ConnectedClient): VoicePeerState {
+  return {
+    clientId: client.id,
+    unitId: client.assignedUnitId,
+    callsign: getClientCallsign(room, client),
+    faction: client.faction,
+    micActive: client.voiceMicActive,
+    channel: client.voiceChannel,
+    speaking: client.voiceSpeaking,
+  };
+}
+
+function broadcastVoicePeers(room: GameRoom): void {
+  const peers = Array.from(room.clients.values()).map((c) => buildVoicePeerState(room, c));
+  const msg: ServerMessage = { type: 'voice_peers', peers };
+  for (const c of room.clients.values()) {
+    sendMsg(c.ws, msg);
+  }
+}
+
 function assignSlotsForRoom(room: GameRoom): void {
   const snap = room.sim.getSnapshot();
-  // Release any previously player-controlled secondary units back to AI before reassigning slots
+  // Release all combatant slots back to AI before reassigning human players 1-for-1
   for (const u of snap.units) {
-    if (u.id !== snap.commanderId) {
+    if (u.faction === 'order' || u.faction === 'outlaw') {
       u.isPlayerControlled = false;
     }
   }
 
-  const primaryCmd = snap.units.find((u) => u.id === snap.commanderId) ?? null;
-  const opposingCmds = snap.units.filter(
-    (u) => u.faction !== snap.playerFaction && u.faction !== 'neutral' && u.alive
-  );
-  const friendlyExtraCmds = snap.units.filter(
-    (u) => u.faction === snap.playerFaction && u.id !== snap.commanderId && u.alive
-  );
+  // Order combatant units per team so primary commander is always slot 0 on playerFaction
+  const sortTeamUnits = (faction: 'order' | 'outlaw'): UnitState[] => {
+    const team = snap.units.filter((u) => u.faction === faction && u.alive);
+    team.sort((a, b) => {
+      if (a.id === snap.commanderId) return -1;
+      if (b.id === snap.commanderId) return 1;
+      return a.id.localeCompare(b.id);
+    });
+    return team;
+  };
 
-  // Assign slot 0 -> primary attacking commander, slot 1 -> opposing commander,
-  // additional slots up to maxActivePlayers -> extra squad commanders, remainder -> Top-Down spectators
-  const maxActive = Math.max(2, snap.tournament.squadsPerFaction * 2);
-  let idx = 0;
+  const pools: Record<'order' | 'outlaw', UnitState[]> = {
+    order: sortTeamUnits('order'),
+    outlaw: sortTeamUnits('outlaw'),
+  };
+  const usedCounts: Record<'order' | 'outlaw', number> = { order: 0, outlaw: 0 };
+  const captains: Record<'order' | 'outlaw', string | null> = { order: null, outlaw: null };
+  const humanUnitIds: string[] = [];
+
+  const defaultFirstFaction: 'order' | 'outlaw' =
+    snap.playerFaction === 'order' ? 'order' : 'outlaw';
+  const defaultSecondFaction: 'order' | 'outlaw' =
+    defaultFirstFaction === 'order' ? 'outlaw' : 'order';
+
+  const claimFrom = (faction: 'order' | 'outlaw'): UnitState | null => {
+    const next = pools[faction].shift() ?? null;
+    if (next) {
+      usedCounts[faction]++;
+    }
+    return next;
+  };
+
   for (const client of room.clients.values()) {
-    if (idx === 0 && primaryCmd) {
-      client.assignedUnitId = primaryCmd.id;
-      client.faction = primaryCmd.faction;
+    let chosen: UnitState | null = null;
+
+    if (client.preferredFaction) {
+      chosen = claimFrom(client.preferredFaction);
+      if (!chosen) {
+        const other: 'order' | 'outlaw' =
+          client.preferredFaction === 'order' ? 'outlaw' : 'order';
+        chosen = claimFrom(other);
+      }
+    } else {
+      // Auto-balance across both teams so all-human squads fill evenly, starting with primary faction
+      const preferFirst =
+        usedCounts[defaultFirstFaction] <= usedCounts[defaultSecondFaction];
+      const firstPick = preferFirst ? defaultFirstFaction : defaultSecondFaction;
+      const secondPick = preferFirst ? defaultSecondFaction : defaultFirstFaction;
+      chosen = claimFrom(firstPick) ?? claimFrom(secondPick);
+    }
+
+    if (chosen && (chosen.faction === 'order' || chosen.faction === 'outlaw')) {
+      client.assignedUnitId = chosen.id;
+      client.faction = chosen.faction;
       client.isSpectator = false;
-    } else if (idx < maxActive) {
-      const opp = opposingCmds[Math.floor((idx - 1) / 2)];
-      const fr = friendlyExtraCmds[Math.floor((idx - 2) / 2)];
-      const chosen = idx % 2 === 1 ? opp : fr ?? opp;
-      if (chosen) {
-        client.assignedUnitId = chosen.id;
-        client.faction = chosen.faction;
-        client.isSpectator = false;
-        chosen.isPlayerControlled = true;
-      } else {
-        client.assignedUnitId = null;
-        client.faction = 'neutral';
-        client.isSpectator = true;
+      chosen.isPlayerControlled = true;
+      humanUnitIds.push(chosen.id);
+      if (captains[chosen.faction] === null) {
+        captains[chosen.faction] = chosen.id;
       }
     } else {
       client.assignedUnitId = null;
       client.faction = 'neutral';
       client.isSpectator = true;
     }
-    idx++;
   }
+
+  // Keep primary commander flagged player-controlled if room has 0 humans
+  if (humanUnitIds.length === 0) {
+    const primary = snap.units.find((u) => u.id === snap.commanderId);
+    if (primary) primary.isPlayerControlled = true;
+  }
+
+  room.sim.setHumanPlayers(humanUnitIds);
+  room.sim.setCaptain('order', captains.order);
+  room.sim.setCaptain('outlaw', captains.outlaw);
+  broadcastVoicePeers(room);
 }
 
 function removeClientFromCurrentRoom(client: ConnectedClient): void {
   if (!client.roomId) return;
   const prev = rooms.get(client.roomId);
   if (prev) {
-    const snap = prev.sim.getSnapshot();
-    if (client.assignedUnitId && client.assignedUnitId !== snap.commanderId) {
-      const assigned = snap.units.find((u) => u.id === client.assignedUnitId);
-      if (assigned) {
-        assigned.isPlayerControlled = false;
-      }
-    }
     prev.clients.delete(client.id);
     assignSlotsForRoom(prev);
     if (prev.clients.size === 0) {
@@ -395,7 +462,9 @@ function removeClientFromCurrentRoom(client: ConnectedClient): void {
   }
   client.roomId = null;
   client.assignedUnitId = null;
+  client.preferredFaction = null;
   client.isSpectator = true;
+  client.voiceSpeaking = false;
 }
 
 function joinClientToRoom(client: ConnectedClient, roomId: string): void {
@@ -558,8 +627,13 @@ function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, d
       unit.reloadTimer = unit.reloadDuration;
     }
 
-    // Secondary commander firing (hitscan + breachable soft walls/doors + armor)
-    if ((intent.fireHeld || intent.fireJustPressed) && !unit.reloading && unit.fireCooldown <= 0) {
+    // Secondary commander firing (disabled during 60s planning phase)
+    if (
+      snap.phase !== 'planning' &&
+      (intent.fireHeld || intent.fireJustPressed) &&
+      !unit.reloading &&
+      unit.fireCooldown <= 0
+    ) {
       if (unit.ammo > 0) {
         const spec = getWeapon(unit.weaponId);
         unit.ammo = Math.max(0, unit.ammo - 1);
@@ -648,7 +722,7 @@ function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, d
             closestDoor = d;
           }
         }
-        if (closestDoor) {
+        if (closestDoor && !(snap.phase === 'planning' && closestDoor.isExterior)) {
           closestDoor.isOpen = !closestDoor.isOpen;
         }
       }
@@ -661,14 +735,14 @@ function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, d
 function handleTacticalCommand(
   room: GameRoom,
   client: ConnectedClient,
-  payload: ServerTacticalCmdPayload
+  payload: TacticalCmdPayload
 ): void {
   const sim = room.sim;
   const snap = sim.getSnapshot();
   const isPrimary = !client.isSpectator && client.assignedUnitId === snap.commanderId;
   const isFriendlyCommander = !client.isSpectator && client.faction === snap.playerFaction;
 
-  // Spectators / everyone may vote and trigger spectator powers
+  // Spectators / everyone may vote, trigger spectator powers, or switch team during planning
   if (payload.cmd === 'vote') {
     sim.tournament.castHumanVote(payload.scenarioId);
     return;
@@ -690,6 +764,42 @@ function handleTacticalCommand(
         });
       }
     }
+    return;
+  }
+
+  // Team switching during 60s planning phase (supports full all-human teams on either side!)
+  if (payload.cmd === 'switch_team') {
+    if (snap.phase !== 'planning') return;
+    if (payload.faction !== 'order' && payload.faction !== 'outlaw') return;
+    client.preferredFaction = payload.faction;
+    assignSlotsForRoom(room);
+    broadcastRoomList();
+    return;
+  }
+
+  // Planning Phase Ready-Up (every connected human player can ready up independently)
+  if (payload.cmd === 'ready_up') {
+    if (!client.assignedUnitId || client.isSpectator) return;
+    sim.setPlayerReady(client.assignedUnitId, Boolean(payload.ready));
+    return;
+  }
+
+  // Human Captain / Squad Orders (AI executes immediately; Human teammates receive voluntary CaptainOrder beacon)
+  if (payload.cmd === 'captain_order') {
+    if (!client.assignedUnitId || client.isSpectator) return;
+    sim.issueOrderToUnit(
+      client.assignedUnitId,
+      payload.targetUnitId,
+      payload.doorId,
+      payload.point
+    );
+    return;
+  }
+
+  // Human Teammate voluntary response to a CaptainOrder ([Y] ROGER / [N] NEGATIVE)
+  if (payload.cmd === 'order_response') {
+    if (!client.assignedUnitId || client.isSpectator) return;
+    sim.respondToCaptainOrder(client.assignedUnitId, payload.response);
     return;
   }
 
@@ -1151,10 +1261,14 @@ wss.on('connection', (ws) => {
     roomId: null,
     assignedUnitId: null,
     faction: 'neutral',
+    preferredFaction: null,
     isSpectator: true,
     lastSeq: 0,
     mode: 'topdown',
     latestIntent: { ...EMPTY_INTENT },
+    voiceMicActive: false,
+    voiceChannel: 'team',
+    voiceSpeaking: false,
   };
   allClients.set(id, client);
 
@@ -1232,7 +1346,58 @@ wss.on('connection', (ws) => {
         if (client.roomId) {
           const room = rooms.get(client.roomId);
           if (room) {
-            handleTacticalCommand(room, client, msg.payload as ServerTacticalCmdPayload);
+            handleTacticalCommand(room, client, msg.payload);
+          }
+        }
+      } else if (msg.type === 'chat_send') {
+        if (client.roomId) {
+          const room = rooms.get(client.roomId);
+          const text = String(msg.text ?? '').trim().slice(0, 240);
+          if (room && text.length > 0) {
+            const channel: ChatChannel = msg.channel === 'all' ? 'all' : 'team';
+            const chatPacket: ServerMessage = {
+              type: 'chat_msg',
+              id: `chat_${++chatCounter}`,
+              senderClientId: client.id,
+              senderUnitId: client.assignedUnitId,
+              senderCallsign: getClientCallsign(room, client),
+              faction: client.faction,
+              channel,
+              text,
+              ts: Date.now(),
+            };
+            for (const peer of room.clients.values()) {
+              if (channel === 'all' || peer.faction === client.faction) {
+                sendMsg(peer.ws, chatPacket);
+              }
+            }
+          }
+        }
+      } else if (msg.type === 'voice_state') {
+        if (client.roomId) {
+          const room = rooms.get(client.roomId);
+          if (room) {
+            client.voiceMicActive = Boolean(msg.micActive);
+            client.voiceChannel = msg.channel === 'proximity' ? 'proximity' : 'team';
+            client.voiceSpeaking = Boolean(msg.speaking);
+            const peerState = buildVoicePeerState(room, client);
+            for (const peer of room.clients.values()) {
+              sendMsg(peer.ws, { type: 'voice_state', peer: peerState });
+            }
+          }
+        }
+      } else if (msg.type === 'voice_signal') {
+        if (client.roomId && typeof msg.toClientId === 'string') {
+          const room = rooms.get(client.roomId);
+          const target = room?.clients.get(msg.toClientId);
+          if (target && target.id !== client.id) {
+            sendMsg(target.ws, {
+              type: 'voice_signal',
+              fromClientId: client.id,
+              toClientId: target.id,
+              signalType: msg.signalType,
+              payload: msg.payload,
+            });
           }
         }
       }
@@ -1342,6 +1507,7 @@ const tickInterval = setInterval(() => {
             playerCount: room.clients.size,
             isSpectator: c.isSpectator,
             assignedUnitId: c.assignedUnitId,
+            faction: c.faction,
             snapshot: snap,
           });
         }

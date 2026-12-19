@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import type { RadialWheelState } from '../input/inputManager';
 import { formatKeyLabel, loadSettings, type GameSettings } from '../input/keybinds';
 import type { NetClientState } from '../net/netClient';
-import type { CreateRoomRequest, ServerListing } from '../net/protocol';
+import type { ChatChannel, ChatMessage, CreateRoomRequest, ServerListing } from '../net/protocol';
+import type { LocalVoiceState, VoicePeerStatus } from '../net/voiceChat';
 import {
   ACHIEVEMENTS,
   ACHIEVEMENT_CATEGORIES,
@@ -15,7 +17,7 @@ import { getRecentRadioCallouts } from '../sim/ai';
 import type { TacticalSimulation } from '../sim/gameLoop';
 import { MAP_CATALOG } from '../sim/modularMap';
 import { getScenario } from '../sim/scenarios';
-import type { CameraMode, MatchSnapshot, ScenarioId } from '../sim/types';
+import type { CameraMode, Faction, MatchSnapshot, ScenarioId } from '../sim/types';
 import { getWeapon, WEAPON_LIST, type WeaponId } from '../sim/weapons';
 import { getIconSvg, getWeaponSilhouetteSvg } from './uiIcons';
 
@@ -57,6 +59,12 @@ export interface HudCallbacks {
   onAdjustMoral: (delta: number, reason: string) => void;
   onTournamentVote: (scenarioId: ScenarioId) => void;
   onCompleteRound: () => void;
+  onReadyUp: (ready: boolean) => void;
+  onSwitchTeam: (faction: Faction) => void;
+  onCaptainOrderResponse: (response: 'roger' | 'declined') => void;
+  onToggleMic: () => void;
+  onToggleVoiceChannel: () => void;
+  onSendChat: (channel: ChatChannel, text: string) => void;
   onPointerLockRequest: () => void;
 }
 
@@ -101,6 +109,12 @@ export class TacticalHUD {
   private lastTopStripSig = '';
   private lastScoreboardSig = '';
   private lastSquadRosterSig = '';
+  private lastPlanningSig = '';
+  private lastCaptainOrderSig = '';
+  private lastRadialSig = '';
+  private lastCommsSig = '';
+  private chatOpen = false;
+  private chatChannel: ChatChannel = 'team';
   private lastTopDownBarSig = '';
   private lastKillFeedSig = '';
   private lastWeaponHudSig = '';
@@ -117,6 +131,10 @@ export class TacticalHUD {
   private readonly minimapLabelEl: HTMLDivElement;
   private readonly topStripEl: HTMLDivElement;
   private readonly squadRosterEl: HTMLDivElement;
+  private readonly planningBarEl: HTMLDivElement;
+  private readonly captainOrderEl: HTMLDivElement;
+  private readonly radialEl: HTMLDivElement;
+  private readonly commsDockEl: HTMLDivElement;
   private readonly fpsLayerEl: HTMLDivElement;
   private readonly awpScopeEl: HTMLDivElement;
   private readonly topDownBarEl: HTMLDivElement;
@@ -216,6 +234,26 @@ export class TacticalHUD {
     this.squadRosterEl = document.createElement('div');
     this.squadRosterEl.className = 'aaa-squad-roster';
     this.root.appendChild(this.squadRosterEl);
+
+    // 2e. 60-Second Planning Phase & Ready-Up Banner (non-blocking)
+    this.planningBarEl = document.createElement('div');
+    this.planningBarEl.className = 'aaa-planning-bar hidden';
+    this.root.appendChild(this.planningBarEl);
+
+    // 2f. Human Captain Order Banner (top-right voluntary order card)
+    this.captainOrderEl = document.createElement('div');
+    this.captainOrderEl.className = 'aaa-captain-order hidden';
+    this.root.appendChild(this.captainOrderEl);
+
+    // 2g. Fortnite-Style Hold-[F] Radial Squad Command Wheel
+    this.radialEl = document.createElement('div');
+    this.radialEl.className = 'aaa-radial-overlay hidden';
+    this.root.appendChild(this.radialEl);
+
+    // 2h. Voice Chat & Team/All Text Comms Dock
+    this.commsDockEl = document.createElement('div');
+    this.commsDockEl.className = 'aaa-comms-dock';
+    this.root.appendChild(this.commsDockEl);
 
     // 3. Top-right Kill Feed
     this.killFeedEl = document.createElement('div');
@@ -440,6 +478,331 @@ export class TacticalHUD {
     this.lastTopStripSig = '';
   }
 
+  public isChatOpen(): boolean {
+    return this.chatOpen;
+  }
+
+  public openChatInput(): void {
+    this.chatOpen = true;
+    this.lastCommsSig = '';
+    window.setTimeout(() => {
+      const inp = this.commsDockEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
+      inp?.focus();
+    }, 0);
+  }
+
+  public closeChatInput(): void {
+    this.chatOpen = false;
+    this.lastCommsSig = '';
+  }
+
+  private getRadialWedges(snapshot: MatchSnapshot): Array<{
+    targetId: string | 'all';
+    label: string;
+    sub: string;
+    isHuman: boolean;
+    hpPct: number;
+  }> {
+    const teammates = snapshot.units.filter(
+      (u) =>
+        u.alive &&
+        u.faction === snapshot.playerFaction &&
+        u.id !== snapshot.commanderId &&
+        u.role !== 'normie' &&
+        u.role !== 'vip' &&
+        u.role !== 'hostage'
+    );
+    const items: Array<{
+      targetId: string | 'all';
+      label: string;
+      sub: string;
+      isHuman: boolean;
+      hpPct: number;
+    }> = teammates.map((u) => ({
+      targetId: u.id,
+      label: u.callsign.replace(' (YOU)', ''),
+      sub: u.isPlayerControlled ? 'HUMAN' : 'AI',
+      isHuman: u.isPlayerControlled,
+      hpPct: Math.max(0, Math.min(100, Math.round((u.health / Math.max(1, u.maxHealth)) * 100))),
+    }));
+    items.push({
+      targetId: 'all',
+      label: 'ALL SQUAD',
+      sub: `${teammates.length} UNITS`,
+      isHuman: false,
+      hpPct: 100,
+    });
+    return items;
+  }
+
+  public resolveRadialTarget(
+    snapshot: MatchSnapshot,
+    cursorX: number,
+    cursorY: number
+  ): string | 'all' | 'cancel' {
+    const dist = Math.hypot(cursorX, cursorY);
+    if (dist < 36) return 'cancel';
+    const wedges = this.getRadialWedges(snapshot);
+    if (wedges.length === 0) return 'cancel';
+    // Angle starting at top (-PI/2) going clockwise 0..2PI
+    let ang = Math.atan2(cursorY, cursorX) + Math.PI / 2;
+    if (ang < 0) ang += Math.PI * 2;
+    const slice = (Math.PI * 2) / wedges.length;
+    const idx = Math.floor(((ang + slice / 2) % (Math.PI * 2)) / slice) % wedges.length;
+    return wedges[idx].targetId;
+  }
+
+  public updateRadialWheel(snapshot: MatchSnapshot, radial: RadialWheelState): void {
+    if (!radial.open || snapshot.roundOver || snapshot.chase.active) {
+      if (!this.radialEl.classList.contains('hidden')) {
+        this.radialEl.classList.add('hidden');
+        this.lastRadialSig = '';
+      }
+      return;
+    }
+    this.radialEl.classList.remove('hidden');
+
+    const wedges = this.getRadialWedges(snapshot);
+    const hovered = this.resolveRadialTarget(snapshot, radial.cursorX, radial.cursorY);
+    const targetTitle = radial.lockedDoorLabel
+      ? `STACK ON ${radial.lockedDoorLabel}`
+      : radial.lockedPoint
+        ? 'MOVE & HOLD POSITION'
+        : 'SQUAD COMMAND';
+
+    const cx = 170;
+    const cy = 170;
+    const innerR = 48;
+    const outerR = 148;
+    const slice = (Math.PI * 2) / Math.max(1, wedges.length);
+
+    const sig = `${targetTitle}|${hovered}|${wedges.map((w) => `${w.targetId}:${w.hpPct}:${w.isHuman}`).join(',')}`;
+    if (sig !== this.lastRadialSig) {
+      this.lastRadialSig = sig;
+      const pathsHtml = wedges
+        .map((w, i) => {
+          const startA = -Math.PI / 2 + i * slice - slice / 2;
+          const endA = startA + slice;
+          const midA = (startA + endA) / 2;
+          const gap = 0.035;
+          const a0 = startA + gap;
+          const a1 = endA - gap;
+          const x1 = cx + Math.cos(a0) * outerR;
+          const y1 = cy + Math.sin(a0) * outerR;
+          const x2 = cx + Math.cos(a1) * outerR;
+          const y2 = cy + Math.sin(a1) * outerR;
+          const x3 = cx + Math.cos(a1) * innerR;
+          const y3 = cy + Math.sin(a1) * innerR;
+          const x4 = cx + Math.cos(a0) * innerR;
+          const y4 = cy + Math.sin(a0) * innerR;
+          const largeArc = a1 - a0 > Math.PI ? 1 : 0;
+          const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${outerR} ${outerR} 0 ${largeArc} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${x3.toFixed(1)} ${y3.toFixed(1)} A ${innerR} ${innerR} 0 ${largeArc} 0 ${x4.toFixed(1)} ${y4.toFixed(1)} Z`;
+
+          const isHot = hovered === w.targetId;
+          const fill = isHot
+            ? w.targetId === 'all'
+              ? 'rgba(234, 179, 8, 0.42)'
+              : 'rgba(14, 165, 233, 0.44)'
+            : 'rgba(15, 23, 42, 0.86)';
+          const stroke = isHot
+            ? w.targetId === 'all'
+              ? '#facc15'
+              : '#38bdf8'
+            : 'rgba(148, 163, 184, 0.35)';
+
+          const lx = cx + Math.cos(midA) * 98;
+          const ly = cy + Math.sin(midA) * 98;
+          const tagColor = w.isHuman ? '#4ade80' : w.targetId === 'all' ? '#facc15' : '#7dd3fc';
+
+          return `
+            <path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="${isHot ? 2.5 : 1.2}" />
+            <text x="${lx.toFixed(1)}" y="${(ly - 5).toFixed(1)}" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="900" font-family="inherit">${this.escapeHtml(w.label)}</text>
+            <text x="${lx.toFixed(1)}" y="${(ly + 9).toFixed(1)}" text-anchor="middle" fill="${tagColor}" font-size="9" font-weight="800" font-family="inherit">[${this.escapeHtml(w.sub)}] ${w.targetId === 'all' ? '' : `${w.hpPct}%`}</text>
+          `;
+        })
+        .join('');
+
+      const isCancel = hovered === 'cancel';
+      this.radialEl.innerHTML = `
+        <div class="aaa-radial-head">HOLD [F] RADIAL — ${this.escapeHtml(targetTitle)}</div>
+        <div class="aaa-radial-stage">
+          <svg class="aaa-radial-svg" viewBox="0 0 340 340">
+            ${pathsHtml}
+            <circle cx="${cx}" cy="${cy}" r="${innerR - 4}" fill="${isCancel ? 'rgba(220,38,38,0.42)' : 'rgba(9,14,26,0.92)'}" stroke="${isCancel ? '#f87171' : 'rgba(148,163,184,0.45)'}" stroke-width="1.8" />
+            <text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="${isCancel ? '#fecaca' : '#94a3b8'}" font-size="11" font-weight="900" font-family="inherit">CANCEL</text>
+          </svg>
+          <div class="aaa-radial-cursor" style="left:${(cx + radial.cursorX).toFixed(1)}px;top:${(cy + radial.cursorY).toFixed(1)}px;"></div>
+        </div>
+        <div class="aaa-radial-foot">SWIPE MOUSE TO SELECT TEAMMATE • RELEASE [F] TO ISSUE ORDER</div>
+      `;
+    } else {
+      const curDot = this.radialEl.querySelector('.aaa-radial-cursor') as HTMLElement | null;
+      if (curDot) {
+        curDot.style.left = `${(cx + radial.cursorX).toFixed(1)}px`;
+        curDot.style.top = `${(cy + radial.cursorY).toFixed(1)}px`;
+      }
+    }
+  }
+
+  public updateComms(
+    voiceLocal: LocalVoiceState,
+    voicePeers: VoicePeerStatus[],
+    chatMessages: ChatMessage[]
+  ): void {
+    // Don't clobber DOM while typing in chat input
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && activeEl.id === 'hud-chat-input') {
+      const logEl = this.commsDockEl.querySelector('#hud-chat-log');
+      if (logEl) {
+        logEl.innerHTML = this.renderChatLogHtml(chatMessages);
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      return;
+    }
+
+    const activeSpeakers = [
+      ...(voiceLocal.speaking
+        ? [{ label: 'YOU', channel: voiceLocal.channel }]
+        : []),
+      ...voicePeers
+        .filter((p) => p.speaking && !p.muted)
+        .map((p) => ({ label: p.callsign, channel: p.channel })),
+    ];
+
+    const sig = JSON.stringify({
+      open: this.chatOpen,
+      ch: this.chatChannel,
+      mic: voiceLocal.micEnabled,
+      mut: voiceLocal.muted,
+      ptt: voiceLocal.pushToTalkHeld,
+      vch: voiceLocal.channel,
+      err: voiceLocal.micError ?? '',
+      lo: voiceLocal.listenOnly,
+      spk: activeSpeakers.map((s) => `${s.label}:${s.channel}`),
+      msg: chatMessages.slice(-12).map((m) => m.id),
+    });
+    if (sig === this.lastCommsSig) return;
+    this.lastCommsSig = sig;
+
+    const micLive = voiceLocal.micEnabled && !voiceLocal.muted;
+    const micLabel = voiceLocal.listenOnly
+      ? 'LISTEN ONLY'
+      : micLive
+        ? voiceLocal.pushToTalkHeld
+          ? 'PTT LIVE'
+          : 'MIC LIVE'
+        : 'MIC MUTED';
+
+    this.commsDockEl.innerHTML = `
+      ${
+        activeSpeakers.length > 0
+          ? `<div class="aaa-speaking-chips">
+              ${activeSpeakers
+                .map(
+                  (s) => `
+                <span class="aaa-speak-chip ${s.channel === 'proximity' ? 'prox' : ''}">
+                  ${getIconSvg('volume', 11)} ${this.escapeHtml(s.label)} [${s.channel === 'proximity' ? 'PROX' : 'TEAM'}]
+                </span>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+      <div class="aaa-chat-box ${this.chatOpen ? '' : 'hidden'}">
+        <div class="aaa-chat-log" id="hud-chat-log">${this.renderChatLogHtml(chatMessages)}</div>
+        <div class="aaa-chat-input-row">
+          <button class="mini-btn ${this.chatChannel === 'team' ? 'active' : ''}" data-chat-chan="toggle">
+            ${this.chatChannel === 'team' ? 'TEAM' : 'ALL'}
+          </button>
+          <input class="aaa-chat-input" id="hud-chat-input" placeholder="Message ${this.chatChannel.toUpperCase()}... (Enter to send)" maxlength="140" />
+          <button class="mini-btn active" data-chat-send="1">SEND</button>
+        </div>
+      </div>
+      <div class="aaa-comms-pill">
+        <button class="aaa-comms-btn ${micLive ? 'mic-live' : 'mic-muted'}" data-comms="mic" title="${this.escapeHtml(voiceLocal.micError || 'Toggle Microphone [I] • Hold [CapsLock] PTT')}">
+          ${getIconSvg('volume', 12)} [I] ${micLabel}
+        </button>
+        <button class="aaa-comms-btn ${voiceLocal.channel === 'proximity' ? 'chan-prox' : 'chan-team'}" data-comms="channel" title="Switch Voice Channel [O]">
+          [O] ${voiceLocal.channel === 'proximity' ? '🔊 PROXIMITY ALL' : '📻 TEAM RADIO'}
+        </button>
+        <button class="aaa-comms-btn" data-comms="chat" title="Toggle Team/All Text Chat [Enter]">
+          [ENTER] CHAT${chatMessages.length > 0 ? ` (${chatMessages.length})` : ''}
+        </button>
+      </div>
+    `;
+
+    const logEl = this.commsDockEl.querySelector('#hud-chat-log');
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+
+    this.commsDockEl.querySelector('[data-comms="mic"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onToggleMic();
+    });
+    this.commsDockEl.querySelector('[data-comms="channel"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onToggleVoiceChannel();
+    });
+    this.commsDockEl.querySelector('[data-comms="chat"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.chatOpen = !this.chatOpen;
+      this.lastCommsSig = '';
+      if (this.chatOpen) this.openChatInput();
+    });
+    this.commsDockEl.querySelector('[data-chat-chan]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.chatChannel = this.chatChannel === 'team' ? 'all' : 'team';
+      this.lastCommsSig = '';
+      this.openChatInput();
+    });
+
+    const sendNow = (): void => {
+      const inp = this.commsDockEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
+      const text = inp?.value.trim() ?? '';
+      if (text) {
+        this.callbacks.onSendChat(this.chatChannel, text);
+        if (inp) inp.value = '';
+      }
+      inp?.blur();
+      this.chatOpen = false;
+      this.lastCommsSig = '';
+    };
+
+    this.commsDockEl.querySelector('[data-chat-send]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      sendNow();
+    });
+    const chatInput = this.commsDockEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
+    chatInput?.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendNow();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        chatInput.blur();
+        this.chatOpen = false;
+        this.lastCommsSig = '';
+      }
+    });
+  }
+
+  private renderChatLogHtml(chatMessages: ChatMessage[]): string {
+    if (chatMessages.length === 0) {
+      return `<div style="color:#64748b;font-size:10px;padding:4px 0;">No messages yet. Press Enter to chat with TEAM or ALL!</div>`;
+    }
+    return chatMessages
+      .slice(-24)
+      .map(
+        (m) => `
+      <div class="aaa-chat-line">
+        <span class="aaa-chat-chan ${m.channel}">${m.channel.toUpperCase()}</span>
+        <strong class="${m.faction === 'order' ? 'c-order' : 'c-outlaw'}">${this.escapeHtml(m.senderCallsign)}:</strong>
+        <span>${this.escapeHtml(m.text)}</span>
+      </div>`
+      )
+      .join('');
+  }
+
   public applySettings(next: GameSettings): void {
     this.settings = next;
     this.minimapFrameEl.classList.toggle('hidden', !next.showMinimap);
@@ -469,6 +832,8 @@ export class TacticalHUD {
     netState: NetClientState
   ): void {
     this.renderScoreboard(snapshot);
+    this.renderPlanningBar(snapshot);
+    this.renderCaptainOrderBanner(snapshot);
     this.renderSquadRoster(snapshot, mode);
     if (this.settings.showMinimap) {
       this.renderMinimap(snapshot);
@@ -580,6 +945,96 @@ export class TacticalHUD {
       </div>
       <div class="aaa-sb-obj-pill ${objCls}">${objIcon} <span>${this.escapeHtml(objText)}</span></div>
     `;
+  }
+
+  private renderPlanningBar(snapshot: MatchSnapshot): void {
+    if (snapshot.phase !== 'planning' || snapshot.roundOver) {
+      if (!this.planningBarEl.classList.contains('hidden')) {
+        this.planningBarEl.classList.add('hidden');
+        this.lastPlanningSig = '';
+      }
+      return;
+    }
+    this.planningBarEl.classList.remove('hidden');
+
+    const secs = Math.max(0, Math.ceil(snapshot.planningTimer));
+    const tStr = `00:${String(secs).padStart(2, '0')}`;
+    const humans = snapshot.humanPlayerIds.length || 1;
+    const readyCount = snapshot.readyPlayerIds.length;
+    const amReady = snapshot.readyPlayerIds.includes(snapshot.commanderId);
+    const sig = `${tStr}|${readyCount}/${humans}|${amReady}|${snapshot.playerFaction}`;
+    if (sig === this.lastPlanningSig) return;
+    this.lastPlanningSig = sig;
+
+    this.planningBarEl.innerHTML = `
+      <div class="aaa-plan-top">
+        <span class="aaa-plan-kicker">PLANNING PHASE</span>
+        <span class="aaa-plan-timer">${tStr}</span>
+        <span class="aaa-plan-ready-count">READY: ${readyCount} / ${humans}</span>
+      </div>
+      <div class="aaa-plan-actions">
+        <button class="aaa-ready-btn ${amReady ? 'is-ready' : ''}" data-plan="ready">
+          ${amReady ? '✓ READY — WAITING [F4]' : '✓ READY UP [F4]'}
+        </button>
+        <button class="aaa-plan-team-btn order ${snapshot.playerFaction === 'order' ? 'active' : ''}" data-plan-team="order">
+          ${getIconSvg('enforcerShield', 12)} ENFORCERS
+        </button>
+        <button class="aaa-plan-team-btn outlaw ${snapshot.playerFaction === 'outlaw' ? 'active' : ''}" data-plan-team="outlaw">
+          ${getIconSvg('ratEmblem', 12)} RATS
+        </button>
+      </div>
+      <div class="aaa-plan-hint">Plan routes [Tab] • Buy gear [U] • Talk to team [I/O/Enter] • Ready up to breach!</div>
+    `;
+
+    this.planningBarEl.querySelector('[data-plan="ready"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onReadyUp(!amReady);
+    });
+    this.planningBarEl.querySelectorAll('[data-plan-team]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const fac = (btn as HTMLElement).dataset.planTeam as Faction;
+        if (fac === 'order' || fac === 'outlaw') {
+          this.callbacks.onSwitchTeam(fac);
+        }
+      });
+    });
+  }
+
+  private renderCaptainOrderBanner(snapshot: MatchSnapshot): void {
+    const order = snapshot.captainOrders.find(
+      (o) => o.targetUnitId === snapshot.commanderId && o.status === 'pending'
+    );
+    if (!order || snapshot.roundOver) {
+      if (!this.captainOrderEl.classList.contains('hidden')) {
+        this.captainOrderEl.classList.add('hidden');
+        this.lastCaptainOrderSig = '';
+      }
+      return;
+    }
+    this.captainOrderEl.classList.remove('hidden');
+
+    const sig = `${order.id}|${order.label}|${order.status}`;
+    if (sig === this.lastCaptainOrderSig) return;
+    this.lastCaptainOrderSig = sig;
+
+    this.captainOrderEl.innerHTML = `
+      <div class="aaa-cap-kicker">★ CAPTAIN ${this.escapeHtml(order.issuerCallsign)} ORDERS YOU</div>
+      <div class="aaa-cap-body">${this.escapeHtml(order.label)}</div>
+      <div class="aaa-cap-sub">Voluntary tactical suggestion — follow the 3D beacon or respond below.</div>
+      <div class="aaa-cap-actions">
+        <button class="re-btn emerald" data-cap-resp="roger" style="padding:4px 10px;">[Y] ROGER</button>
+        <button class="re-btn" data-cap-resp="declined" style="padding:4px 10px;">[N] IGNORE</button>
+      </div>
+    `;
+
+    this.captainOrderEl.querySelectorAll('[data-cap-resp]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const resp = (btn as HTMLElement).dataset.capResp as 'roger' | 'declined';
+        this.callbacks.onCaptainOrderResponse(resp);
+      });
+    });
   }
 
   private renderMinimap(snapshot: MatchSnapshot): void {

@@ -9,6 +9,8 @@ import {
   type GameSettings,
 } from './input/keybinds';
 import { NetClient } from './net/netClient';
+import type { ChatChannel, ChatMessage } from './net/protocol';
+import { VoiceChatManager } from './net/voiceChat';
 import { TacticalAudio } from './render/audio';
 import { CameraController } from './render/cameraController';
 import { EffectsRenderer } from './render/effects';
@@ -74,6 +76,8 @@ function bootstrap(): void {
   const effects = new EffectsRenderer(scene);
   const audio = new TacticalAudio();
   const netClient = new NetClient();
+  const voiceChat = new VoiceChatManager(netClient);
+  const localChatMessages: ChatMessage[] = [];
 
   const seedPresets = MAP_CATALOG.map((m) => m.seed);
   let seedIdx = Math.max(0, seedPresets.indexOf(sim.map.seed));
@@ -209,6 +213,7 @@ function bootstrap(): void {
     graphics.setQuality(next.graphicsQuality);
     cameraCtrl.setBaseFov(next.fov);
     audio.setMasterVolume(next.masterVolume);
+    voiceChat.setMasterVolume(next.masterVolume);
     input.applySettings(next);
     hud?.applySettings(next);
     settingsPanel?.sync(next);
@@ -422,6 +427,31 @@ function bootstrap(): void {
     onCycleMapSeed: cycleMapSeed,
     onGhostRehearsal: triggerGhostRehearsal,
     onUnlockAudio: () => audio.unlock(),
+    onRadialCommit: (radialState) => {
+      const snap = netClient.isConnected()
+        ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
+        : sim.getSnapshot();
+      const target = hud.resolveRadialTarget(
+        snap,
+        radialState.cursorX,
+        radialState.cursorY
+      );
+      if (target === 'cancel') return;
+      if (netClient.isConnected()) {
+        netClient.sendCaptainOrder(
+          target,
+          radialState.lockedDoorId,
+          radialState.lockedPoint
+        );
+      } else {
+        sim.issueOrderToUnit(
+          snap.commanderId,
+          target,
+          radialState.lockedDoorId,
+          radialState.lockedPoint
+        );
+      }
+    },
   });
 
   hud = new TacticalHUD(hudRoot, sim, {
@@ -512,6 +542,58 @@ function bootstrap(): void {
     onCompleteRound: () => {
       if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'complete_round' });
       else sim.tournament.completeRound();
+    },
+    onReadyUp: (ready) => {
+      if (netClient.isConnected()) {
+        netClient.sendReadyUp(ready);
+      } else {
+        sim.setPlayerReady(sim.getSnapshot().commanderId, ready);
+      }
+    },
+    onSwitchTeam: (faction) => {
+      if (netClient.isConnected()) {
+        netClient.sendSwitchTeam(faction);
+      } else if (sim.getSnapshot().playerFaction !== faction) {
+        sim.swapPlayerFaction();
+        input.syncAimFromCommander();
+      }
+    },
+    onCaptainOrderResponse: (response) => {
+      if (netClient.isConnected()) {
+        netClient.sendOrderResponse(response);
+      } else {
+        sim.respondToCaptainOrder(sim.getSnapshot().commanderId, response);
+      }
+    },
+    onToggleMic: () => {
+      const st = voiceChat.getLocalState();
+      if (!st.micEnabled && !st.listenOnly) {
+        void voiceChat.enableMic();
+      } else {
+        voiceChat.toggleMute();
+      }
+    },
+    onToggleVoiceChannel: () => {
+      voiceChat.toggleChannel();
+    },
+    onSendChat: (channel: ChatChannel, text: string) => {
+      if (netClient.isConnected()) {
+        netClient.sendChat(channel, text);
+      } else {
+        const snap = sim.getSnapshot();
+        const cmd = snap.units.find((u) => u.id === snap.commanderId);
+        localChatMessages.push({
+          id: `local_${Date.now()}_${localChatMessages.length}`,
+          senderClientId: 'local',
+          senderUnitId: snap.commanderId,
+          senderCallsign: cmd?.callsign ?? 'YOU',
+          faction: snap.playerFaction,
+          channel,
+          text,
+          ts: Date.now(),
+        });
+        if (localChatMessages.length > 50) localChatMessages.shift();
+      }
     },
     onPointerLockRequest: () => input.requestPointerLock(),
   });
@@ -634,6 +716,47 @@ function bootstrap(): void {
     } else if (e.code === 'F3' && !e.repeat) {
       e.preventDefault();
       hud.toggleDebugTelemetry();
+    } else if (e.code === 'F4' && !e.repeat) {
+      const snap = netClient.isConnected()
+        ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
+        : sim.getSnapshot();
+      if (snap.phase === 'planning') {
+        e.preventDefault();
+        const myId = netClient.state.assignedUnitId ?? snap.commanderId;
+        const nextReady = !snap.readyPlayerIds.includes(myId);
+        if (netClient.isConnected()) netClient.sendReadyUp(nextReady);
+        else sim.setPlayerReady(myId, nextReady);
+      }
+    } else if (e.code === 'KeyI' && !e.repeat && !aaaMenu.isOpen()) {
+      e.preventDefault();
+      const st = voiceChat.getLocalState();
+      if (!st.micEnabled && !st.listenOnly) void voiceChat.enableMic();
+      else voiceChat.toggleMute();
+    } else if (e.code === 'KeyO' && !e.repeat && !aaaMenu.isOpen()) {
+      e.preventDefault();
+      voiceChat.toggleChannel();
+    } else if (e.code === 'CapsLock' && !e.repeat && !aaaMenu.isOpen()) {
+      const st = voiceChat.getLocalState();
+      if (!st.micEnabled && !st.listenOnly) void voiceChat.enableMic();
+      voiceChat.setPushToTalkHeld(true);
+    } else if (e.code === 'Enter' && !e.repeat && !aaaMenu.isOpen()) {
+      e.preventDefault();
+      input.releasePointerLock();
+      hud.openChatInput();
+    } else if ((e.code === 'KeyY' || e.code === 'KeyN') && !e.repeat && !aaaMenu.isOpen()) {
+      const snap = netClient.isConnected()
+        ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
+        : sim.getSnapshot();
+      const myId = netClient.state.assignedUnitId ?? snap.commanderId;
+      const pendingOrder = snap.captainOrders.find(
+        (o) => o.targetUnitId === myId && o.status === 'pending'
+      );
+      if (pendingOrder) {
+        e.preventDefault();
+        const resp = e.code === 'KeyY' ? 'roger' : 'declined';
+        if (netClient.isConnected()) netClient.sendOrderResponse(resp);
+        else sim.respondToCaptainOrder(myId, resp);
+      }
     } else if (e.code === gameSettings.keybinds.creator && !e.repeat) {
       e.preventDefault();
       toggleCreator();
@@ -670,6 +793,12 @@ function bootstrap(): void {
         e.preventDefault();
         setMenuOpen(!aaaMenu.isOpen());
       }
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'CapsLock') {
+      voiceChat.setPushToTalkHeld(false);
     }
   });
 
@@ -745,6 +874,17 @@ function bootstrap(): void {
       window.innerWidth,
       window.innerHeight,
       netClient.state
+    );
+    hud.updateRadialWheel(snapshot, input.getRadialState());
+    const cmdUnit = snapshot.units.find((u) => u.id === snapshot.commanderId);
+    if (cmdUnit) {
+      voiceChat.setLocalFaction(snapshot.playerFaction);
+      voiceChat.updateSpatialPositions(cmdUnit.position, cmdUnit.yaw, snapshot.units);
+    }
+    hud.updateComms(
+      voiceChat.getLocalState(),
+      voiceChat.getPeers(),
+      netClient.isConnected() ? netClient.state.chatMessages : localChatMessages
     );
     tutorialPanel.update(snapshot, cameraCtrl.mode);
     if (aaaMenu.isOpen()) {

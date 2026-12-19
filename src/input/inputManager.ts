@@ -4,8 +4,17 @@ import type { CameraController } from '../render/cameraController';
 import type { UnitRenderer } from '../render/unitRenderer';
 import type { WorldVisuals } from '../render/worldBuilder';
 import type { TacticalSimulation } from '../sim/gameLoop';
-import type { InputIntent } from '../sim/types';
+import type { InputIntent, Vec2 } from '../sim/types';
 import { loadSettings, type GameSettings } from './keybinds';
+
+export interface RadialWheelState {
+  open: boolean;
+  cursorX: number;
+  cursorY: number;
+  lockedDoorId: string | null;
+  lockedDoorLabel: string | null;
+  lockedPoint: Vec2 | null;
+}
 
 export interface InputCallbacks {
   onToggleMode: () => void;
@@ -16,6 +25,7 @@ export interface InputCallbacks {
   onCycleMapSeed: () => void;
   onGhostRehearsal: () => void;
   onUnlockAudio: () => void;
+  onRadialCommit?: (state: RadialWheelState) => void;
 }
 
 /**
@@ -56,6 +66,15 @@ export class InputManager {
   private adsHeld = false;
   private draggingLook = false;
 
+  // Hold-[F] Radial Squad Command Wheel state
+  private fHoldStartMs: number | null = null;
+  private radialOpen = false;
+  private radialCursorX = 0;
+  private radialCursorY = 0;
+  private radialLockedDoorId: string | null = null;
+  private radialLockedDoorLabel: string | null = null;
+  private radialLockedPoint: Vec2 | null = null;
+
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly sim: TacticalSimulation,
@@ -78,6 +97,27 @@ export class InputManager {
 
   public applySettings(next: GameSettings): void {
     this.settings = next;
+  }
+
+  public getRadialState(): RadialWheelState {
+    if (
+      this.fHoldStartMs !== null &&
+      !this.radialOpen &&
+      !this.isModalOpen() &&
+      performance.now() - this.fHoldStartMs >= 180
+    ) {
+      this.radialOpen = true;
+      this.radialCursorX = 0;
+      this.radialCursorY = 0;
+    }
+    return {
+      open: this.radialOpen,
+      cursorX: this.radialCursorX,
+      cursorY: this.radialCursorY,
+      lockedDoorId: this.radialLockedDoorId,
+      lockedDoorLabel: this.radialLockedDoorLabel,
+      lockedPoint: this.radialLockedPoint,
+    };
   }
 
   public releasePointerLock(): void {
@@ -237,7 +277,16 @@ export class InputManager {
         if (e.code === kb.regroup) this.regroupPressed = true;
         if (e.code === kb.reload) this.reloadPressed = true;
         if (e.code === kb.interact) this.interactPressed = true;
-        if (e.code === kb.squadOrder) this.squadOrderPressed = true;
+        if (e.code === kb.squadOrder) {
+          const snap = this.netClient.getLatestSnapshot() ?? this.sim.getSnapshot();
+          this.fHoldStartMs = performance.now();
+          this.radialOpen = false;
+          this.radialCursorX = 0;
+          this.radialCursorY = 0;
+          this.radialLockedDoorId = snap.aimedDoorId ?? null;
+          this.radialLockedDoorLabel = snap.aimedDoorLabel ?? null;
+          this.radialLockedPoint = snap.aimedPoint ? { ...snap.aimedPoint } : null;
+        }
         if (e.code === kb.seatSwap) this.seatSwapPressed = true;
 
         if (this.cameraCtrl.mode === 'fps') {
@@ -277,6 +326,27 @@ export class InputManager {
 
     window.addEventListener('keyup', (e) => {
       this.keys.delete(e.code);
+      if (e.code === this.settings.keybinds.squadOrder && this.fHoldStartMs !== null) {
+        const wasRadial =
+          this.radialOpen || performance.now() - this.fHoldStartMs >= 180;
+        const commitState: RadialWheelState = {
+          open: false,
+          cursorX: this.radialCursorX,
+          cursorY: this.radialCursorY,
+          lockedDoorId: this.radialLockedDoorId,
+          lockedDoorLabel: this.radialLockedDoorLabel,
+          lockedPoint: this.radialLockedPoint,
+        };
+        this.fHoldStartMs = null;
+        this.radialOpen = false;
+        this.radialCursorX = 0;
+        this.radialCursorY = 0;
+        if (wasRadial) {
+          this.callbacks.onRadialCommit?.(commitState);
+        } else if (!this.isModalOpen()) {
+          this.squadOrderPressed = true;
+        }
+      }
     });
 
     window.addEventListener('blur', () => {
@@ -284,6 +354,10 @@ export class InputManager {
       this.fireHeld = false;
       this.adsHeld = false;
       this.draggingLook = false;
+      this.fHoldStartMs = null;
+      this.radialOpen = false;
+      this.radialCursorX = 0;
+      this.radialCursorY = 0;
     });
 
     this.canvas.addEventListener('contextmenu', (e) => {
@@ -352,6 +426,19 @@ export class InputManager {
 
     window.addEventListener('mousemove', (e) => {
       if (this.isModalOpen()) return;
+
+      // While Hold-[F] Radial Wheel is open, route raw pointer movement into 2D radial cursor without releasing lock!
+      if (this.radialOpen) {
+        this.radialCursorX += e.movementX * 0.85;
+        this.radialCursorY += e.movementY * 0.85;
+        const dist = Math.hypot(this.radialCursorX, this.radialCursorY);
+        const maxR = 126;
+        if (dist > maxR) {
+          this.radialCursorX = (this.radialCursorX / dist) * maxR;
+          this.radialCursorY = (this.radialCursorY / dist) * maxR;
+        }
+        return;
+      }
 
       if (this.cameraCtrl.mode === 'fps') {
         if (this.pointerLocked || this.draggingLook) {
