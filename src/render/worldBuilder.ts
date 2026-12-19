@@ -1715,8 +1715,17 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   root.add(ezMesh);
   const ezPulseRing = buildExtractionPerimeter(ez.minX, ez.maxX, ez.minZ, ez.maxZ);
 
-  // 5. Orange Hinged Doors (#f97316) + Recessed Steel Door Frames/Lintels + Stack-Up Markers
+  // 5. Orange Hinged Doors (#f97316) + Recessed Steel Door Frames/Lintels + 3D LOS Aim Highlights
   const doorVisuals = new Map<string, DoorVisual>();
+  const doorHighlightExtras = new Map<
+    string,
+    {
+      trimMat: THREE.MeshStandardMaterial;
+      stackRingMat: THREE.MeshBasicMaterial;
+      stackPegMat: THREE.MeshBasicMaterial;
+      stackAnchorsGroup: THREE.Group;
+    }
+  >();
   const doorHitMeshes: THREE.Object3D[] = [];
   const doorBaseMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.56, metalness: 0.15 })
@@ -1726,18 +1735,10 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.7 })
   );
   const invisibleHitMat = trackMat(new THREE.MeshBasicMaterial({ visible: false }));
-  const stackRingGeo = trackGeo(new THREE.RingGeometry(0.24, 0.36, 16));
-  const stackRingMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xf97316,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.92,
-    })
-  );
+  const stackRingGeo = trackGeo(new THREE.RingGeometry(0.24, 0.38, 20));
   const stackDotGeo = trackGeo(new THREE.CircleGeometry(0.11, 12));
   const stackDotMat = trackMat(
-    new THREE.MeshBasicMaterial({ color: 0xfef08a, side: THREE.DoubleSide })
+    new THREE.MeshBasicMaterial({ color: 0xe0f2fe, side: THREE.DoubleSide })
   );
 
   for (const d of map.doors) {
@@ -1770,6 +1771,9 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     pivot.add(panel);
     root.add(pivot);
 
+    // Per-door emissive frame trim material (illuminates bright cyan/amber when aimed up to 28m in FPS!)
+    const doorTrimMat = trackMat(doorStatusMat.clone());
+
     // Recessed architectural steel door frame jambs & overhead lintel header (pure visual, zero collision change)
     const frameDepth = Math.max(0.46, d.thickness + 0.24);
     const jambThick = 0.12;
@@ -1787,7 +1791,16 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       addScaledBox(root, d.width + jambThick * 2, lintelH, frameDepth, d.centerPos.x, lintelY, d.centerPos.z, doorFrameMat, {
         edges: null,
       });
-      addScaledBox(root, Math.min(0.85, d.width * 0.5), 0.055, frameDepth + 0.04, d.centerPos.x, d.height + 0.08, d.centerPos.z, doorStatusMat, {
+      // Illuminated lintel bar + twin vertical jamb accent trims (visible from across courtyard/lobby!)
+      addScaledBox(root, d.width + 0.12, 0.075, frameDepth + 0.06, d.centerPos.x, d.height + 0.08, d.centerPos.z, doorTrimMat, {
+        edges: null,
+        cast: false,
+      });
+      addScaledBox(root, 0.045, d.height, frameDepth + 0.05, leftX, d.height * 0.5, d.centerPos.z, doorTrimMat, {
+        edges: null,
+        cast: false,
+      });
+      addScaledBox(root, 0.045, d.height, frameDepth + 0.05, rightX, d.height * 0.5, d.centerPos.z, doorTrimMat, {
         edges: null,
         cast: false,
       });
@@ -1803,7 +1816,15 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       addScaledBox(root, frameDepth, lintelH, d.width + jambThick * 2, d.centerPos.x, lintelY, d.centerPos.z, doorFrameMat, {
         edges: null,
       });
-      addScaledBox(root, frameDepth + 0.04, 0.055, Math.min(0.85, d.width * 0.5), d.centerPos.x, d.height + 0.08, d.centerPos.z, doorStatusMat, {
+      addScaledBox(root, frameDepth + 0.06, 0.075, d.width + 0.12, d.centerPos.x, d.height + 0.08, d.centerPos.z, doorTrimMat, {
+        edges: null,
+        cast: false,
+      });
+      addScaledBox(root, frameDepth + 0.05, d.height, 0.045, d.centerPos.x, d.height * 0.5, topZ, doorTrimMat, {
+        edges: null,
+        cast: false,
+      });
+      addScaledBox(root, frameDepth + 0.05, d.height, 0.045, d.centerPos.x, d.height * 0.5, botZ, doorTrimMat, {
         edges: null,
         cast: false,
       });
@@ -1823,24 +1844,56 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     root.add(hitBox);
     doorHitMeshes.push(hitBox);
 
-    // Stack-up anchor markers (left & right on both sides, visible on hover / aim)
+    // Stack-up anchor markers (floor rings + subtle vertical holographic pegs visible at 28m in FPS!)
     const stackMarkers = new THREE.Group();
     stackMarkers.visible = false;
+    const perDoorStackRingMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.94,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const perDoorStackPegMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
     const anchors = [...d.stackAnchors.sideA, ...d.stackAnchors.sideB];
     for (const a of anchors) {
-      const ring = new THREE.Mesh(stackRingGeo, stackRingMat);
+      const ring = new THREE.Mesh(stackRingGeo, perDoorStackRingMat);
       ring.rotation.x = -Math.PI / 2;
-      ring.position.set(a.x, 0.05, a.z);
+      ring.position.set(a.x, 0.055, a.z);
       stackMarkers.add(ring);
 
       const dot = new THREE.Mesh(stackDotGeo, stackDotMat);
       dot.rotation.x = -Math.PI / 2;
-      dot.position.set(a.x, 0.055, a.z);
+      dot.position.set(a.x, 0.06, a.z);
       stackMarkers.add(dot);
+
+      // Subtle vertical beacon post so stack-up spots read cleanly at eye level from 28m in FPS
+      addScaledBox(stackMarkers, 0.055, 0.65, 0.055, a.x, 0.34, a.z, perDoorStackPegMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
     }
     root.add(stackMarkers);
 
     doorVisuals.set(d.id, { id: d.id, pivot, panel, hitBox, stackMarkers });
+    doorHighlightExtras.set(d.id, {
+      trimMat: doorTrimMat,
+      stackRingMat: perDoorStackRingMat,
+      stackPegMat: perDoorStackPegMat,
+      stackAnchorsGroup: stackMarkers,
+    });
   }
 
   // 6. Bright Green Vault Bag Objective (#22c55e) + Dual Emissive Pulsing Floor Rings
@@ -2463,17 +2516,45 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
-    // Update doors swing & hover highlight
+    // Update doors swing & bright 3D LOS aim/hover highlight (cyan/amber glowing frame trim + stack markers)
     for (const d of snapshot.doors) {
       const vis = doorVisuals.get(d.id);
       if (!vis) continue;
       vis.pivot.rotation.y = computeDoorPivotAngle(d);
 
-      const highlighted = hoveredDoorId === d.id || snapshot.aimedDoorId === d.id;
+      const isAimed = snapshot.aimedDoorId === d.id;
+      const isHovered = hoveredDoorId === d.id;
+      const highlighted = isHovered || isAimed;
       vis.stackMarkers.visible = highlighted;
+
       const mat = vis.panel.material as THREE.MeshStandardMaterial;
-      mat.emissive.setHex(highlighted ? 0xea580c : d.breached ? 0x431407 : 0x000000);
-      mat.emissiveIntensity = highlighted ? 0.65 : d.breached ? 0.2 : 0;
+      if (highlighted) {
+        const pulse = 0.5 + 0.5 * Math.sin(time * 8.5);
+        mat.emissive.setHex(isAimed ? 0xf59e0b : 0xea580c);
+        mat.emissiveIntensity = 0.62 + pulse * 0.38;
+      } else {
+        mat.emissive.setHex(d.breached ? 0x431407 : 0x000000);
+        mat.emissiveIntensity = d.breached ? 0.2 : 0;
+      }
+
+      const extra = doorHighlightExtras.get(d.id);
+      if (extra) {
+        if (highlighted) {
+          const pulse = 0.5 + 0.5 * Math.sin(time * 9.0);
+          const accentHex = isAimed ? 0x38bdf8 : 0xfb923c;
+          extra.trimMat.color.setHex(accentHex);
+          extra.trimMat.emissive.setHex(accentHex);
+          extra.trimMat.emissiveIntensity = 1.9 + pulse * 0.95;
+          extra.stackRingMat.color.setHex(accentHex);
+          extra.stackRingMat.opacity = 0.72 + pulse * 0.26;
+          extra.stackPegMat.color.setHex(accentHex);
+          extra.stackPegMat.opacity = 0.38 + pulse * 0.34;
+        } else {
+          extra.trimMat.color.setHex(0xf97316);
+          extra.trimMat.emissive.setHex(0xf97316);
+          extra.trimMat.emissiveIntensity = 0.75;
+        }
+      }
     }
 
     // Hide ground Vault Bag while carried (unitRenderer renders carrier backpack)
@@ -2533,6 +2614,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     vehicleMeshes.clear();
     rampMeshes.clear();
     roadblockVisuals.clear();
+    doorHighlightExtras.clear();
     for (const g of ownedGeometries) g.dispose();
     for (const m of ownedMaterials) m.dispose();
     for (const t of ownedTextures) t.dispose();

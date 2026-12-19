@@ -90,6 +90,7 @@ interface GameRoom {
   isOfficial: boolean;
   createdAt: number;
   emptySince: number | null;
+  hadHumanPlayer: boolean;
   sim: TacticalSimulation;
   clients: Map<string, ConnectedClient>;
   rewindHistory: RewindFrame[];
@@ -160,13 +161,15 @@ function createRoom(cfg: CreateRoomRequest & { isOfficial?: boolean }): GameRoom
     console.log(`[HOST][${id}][OnGetawayTriggered]`, JSON.stringify(payload));
   });
 
+  const now = Date.now();
   const room: GameRoom = {
     id,
     name: cfg.name.trim().slice(0, 36) || `TACTICAL ROOM #${roomCounter}`,
     hostName: cfg.hostName.trim().slice(0, 20) || 'HOST',
     isOfficial: Boolean(cfg.isOfficial),
-    createdAt: Date.now(),
-    emptySince: null,
+    createdAt: now,
+    emptySince: now,
+    hadHumanPlayer: false,
     sim,
     clients: new Map(),
     rewindHistory: [],
@@ -181,9 +184,17 @@ function createRoom(cfg: CreateRoomRequest & { isOfficial?: boolean }): GameRoom
   return room;
 }
 
+const NEW_ROOM_GRACE_MS = 12_000;
+const EMPTY_ROOM_PRUNE_MS = 10_000;
+
 function getServerListings(): ServerListing[] {
+  const now = Date.now();
   const list: ServerListing[] = [];
   for (const r of rooms.values()) {
+    // Only advertise real active rooms with >= 1 human player (or freshly created within 12s before host joins)
+    if (r.clients.size === 0 && (r.hadHumanPlayer || now - r.createdAt > NEW_ROOM_GRACE_MS)) {
+      continue;
+    }
     const snap = r.sim.getSnapshot();
     const activePlayers = Array.from(r.clients.values()).filter((c) => !c.isSpectator).length;
     const spectators = Array.from(r.clients.values()).filter((c) => c.isSpectator).length;
@@ -206,7 +217,7 @@ function getServerListings(): ServerListing[] {
       createdAt: r.createdAt,
     });
   }
-  return list.sort((a, b) => Number(b.isOfficial) - Number(a.isOfficial) || b.totalConnected - a.totalConnected);
+  return list.sort((a, b) => b.totalConnected - a.totalConnected || b.createdAt - a.createdAt);
 }
 
 function sendMsg(ws: WebSocket, msg: ServerMessage): void {
@@ -378,7 +389,7 @@ function removeClientFromCurrentRoom(client: ConnectedClient): void {
     }
     prev.clients.delete(client.id);
     assignSlotsForRoom(prev);
-    if (!prev.isOfficial && prev.clients.size === 0) {
+    if (prev.clients.size === 0) {
       prev.emptySince = Date.now();
     }
   }
@@ -394,6 +405,7 @@ function joinClientToRoom(client: ConnectedClient, roomId: string): void {
   removeClientFromCurrentRoom(client);
   client.roomId = target.id;
   target.emptySince = null;
+  target.hadHumanPlayer = true;
   target.clients.set(client.id, client);
   assignSlotsForRoom(target);
 
@@ -940,31 +952,7 @@ function serveStaticFrontend(
   return true;
 }
 
-// Seed 3 clean official public rooms so the Server Browser is immediately populated & ready!
-createRoom({
-  name: 'OFFICIAL #01 // HEIST EXTRACT CQB',
-  hostName: 'DEDICATED-HOST',
-  scenarioId: 'heist_extract',
-  squadsPerFaction: 1,
-  mapSeed: 404,
-  isOfficial: true,
-});
-createRoom({
-  name: 'OFFICIAL #02 // HOT PURSUIT CHASE',
-  hostName: 'DEDICATED-HOST',
-  scenarioId: 'hot_pursuit',
-  squadsPerFaction: 4,
-  mapSeed: 404,
-  isOfficial: true,
-});
-createRoom({
-  name: 'OFFICIAL #03 // MODULAR RAID #777',
-  hostName: 'DEDICATED-HOST',
-  scenarioId: 'tactical_raid',
-  squadsPerFaction: 2,
-  mapSeed: 777,
-  isOfficial: true,
-});
+// Start with 0 rooms — only real player-hosted rooms with connected humans are listed.
 
 // Unified HTTP (Static Frontend + REST API) + WebSocket (Real-time Simulation Host) server
 const httpServer = http.createServer(async (req, res) => {
@@ -1186,8 +1174,19 @@ wss.on('connection', (ws) => {
       } else if (msg.type === 'join') {
         authenticateClientSocket(client, msg.accountSub, msg.name);
         client.name = msg.name.slice(0, 20) || client.name;
-        const defaultRoomId = msg.roomId ?? rooms.keys().next().value;
-        if (defaultRoomId) joinClientToRoom(client, defaultRoomId);
+        const targetRoomId = msg.roomId ?? rooms.keys().next().value;
+        if (targetRoomId && rooms.has(targetRoomId)) {
+          joinClientToRoom(client, targetRoomId);
+        } else {
+          const room = createRoom({
+            name: `${client.name}'S LIVE ROOM`,
+            hostName: client.name,
+            scenarioId: 'heist_extract',
+            squadsPerFaction: 1,
+            mapSeed: 404,
+          });
+          joinClientToRoom(client, room.id);
+        }
       } else if (msg.type === 'join_room') {
         authenticateClientSocket(client, msg.accountSub, msg.name);
         client.name = msg.name.slice(0, 20) || client.name;
@@ -1265,12 +1264,20 @@ const tickInterval = setInterval(() => {
   lastTickMs = now;
   accum += dt;
 
-  // Prune empty non-official custom rooms after 2 minutes idle
+  // Auto-delete empty rooms 10s after last player leaves (or 12s after creation if nobody joined)
+  let pruned = false;
   for (const [rid, room] of rooms.entries()) {
-    if (!room.isOfficial && room.clients.size === 0 && room.emptySince && now - room.emptySince > 120_000) {
-      rooms.delete(rid);
-      broadcastRoomList();
+    if (room.clients.size === 0) {
+      const idleSince = room.emptySince ?? room.createdAt;
+      const timeoutMs = room.hadHumanPlayer ? EMPTY_ROOM_PRUNE_MS : NEW_ROOM_GRACE_MS;
+      if (now - idleSince >= timeoutMs) {
+        rooms.delete(rid);
+        pruned = true;
+      }
     }
+  }
+  if (pruned) {
+    broadcastRoomList();
   }
 
   while (accum >= FIXED_DT) {

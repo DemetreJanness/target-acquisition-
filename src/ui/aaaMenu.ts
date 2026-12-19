@@ -2,6 +2,7 @@ import './aaaTheme.css';
 import type { GraphicsQuality } from '../render/lighting';
 import { MAP_CATALOG, type MapCatalogEntry } from '../sim/modularMap';
 import type { Faction, MatchSnapshot, ScenarioId } from '../sim/types';
+import { getIconSvg, renderMapBlueprintSvg } from './uiIcons';
 
 export interface AAAMenuOnlineStatus {
   connected: boolean;
@@ -27,6 +28,7 @@ export interface AAAMenuCallbacks {
   onOpenCreator: () => void;
   onOpenLeaderboard: () => void;
   onOpenGuide: () => void;
+  onOpenSettings?: () => void;
   onSelectMap: (seed: number) => void;
   onSelectFaction: (faction: Faction) => void;
   onInstallPWA: () => void;
@@ -50,7 +52,7 @@ export class AAAMenu {
   private copiedInvite = false;
 
   private lastSnapshot: MatchSnapshot | null = null;
-  private lastOnline: AAAMenuOnlineStatus = { connected: false, serverCount: 3 };
+  private lastOnline: AAAMenuOnlineStatus = { connected: false, serverCount: 0 };
   private lastAccount: AAAMenuAccountInfo = { signedIn: false };
   private lastRenderSig = '';
 
@@ -171,13 +173,14 @@ export class AAAMenu {
         </div>
 
         <nav class="aaa-menu-tabs">
-          <button class="aaa-menu-tab active" data-aaa="deploy">PLAY</button>
-          <button class="aaa-menu-tab" data-aaa="servers">SERVERS [B]</button>
-          <button class="aaa-menu-tab" data-aaa="creator">OPERATORS [K]</button>
-          <button class="aaa-menu-tab" data-aaa="ranks">RANKS &amp; 470 [L]</button>
-          <button class="aaa-menu-tab" data-aaa="guide">GUIDE [F1]</button>
+          <button class="aaa-menu-tab active" data-aaa="deploy">${getIconSvg('play', 13)} PLAY</button>
+          <button class="aaa-menu-tab" data-aaa="servers">${getIconSvg('servers', 13)} SERVERS</button>
+          <button class="aaa-menu-tab" data-aaa="creator">${getIconSvg('operator', 13)} OPERATORS</button>
+          <button class="aaa-menu-tab" data-aaa="ranks">${getIconSvg('trophy', 13)} RANKS</button>
+          <button class="aaa-menu-tab" data-aaa="settings">${getIconSvg('settings', 13)} SETTINGS</button>
+          <button class="aaa-menu-tab" data-aaa="guide">${getIconSvg('guide', 13)} GUIDE</button>
           <button class="aaa-menu-tab install-accent" data-aaa="install-pwa">
-            ${isInstalled ? 'APP INSTALLED ✓' : 'INSTALL APP'}
+            ${getIconSvg('download', 13)} ${isInstalled ? 'INSTALLED' : 'INSTALL'}
           </button>
         </nav>
 
@@ -193,7 +196,7 @@ export class AAAMenu {
             ${
               online.connected
                 ? `${online.roomName ?? 'ONLINE'} • ${online.playerCount ?? 1}P`
-                : `${online.serverCount ?? 3} SERVERS READY`
+                : `${online.serverCount ?? 0} LIVE SERVERS`
             }
           </div>
           <button class="aaa-menu-account-pill" data-aaa="ranks" title="Open Profile & Ranks">
@@ -207,11 +210,11 @@ export class AAAMenu {
         <section class="aaa-menu-left">
           <div class="aaa-menu-cta-row">
             <button class="aaa-menu-deploy-btn" data-aaa="deploy">
-              <span>▶ ${this.hasDeployedOnce ? 'RESUME MATCH' : 'QUICK DEPLOY'}</span>
+              <span>${getIconSvg('play', 16)} ${this.hasDeployedOnce ? 'RESUME MATCH' : 'QUICK DEPLOY'}</span>
               <small>${activeMap.code} • ${activeMap.name}</small>
             </button>
             <button class="aaa-menu-servers-btn" data-aaa="servers">
-              <span>🌐 ONLINE SERVERS</span>
+              <span>${getIconSvg('servers', 15)} ONLINE SERVERS</span>
               <small>JOIN OR HOST LOBBY [B]</small>
             </button>
           </div>
@@ -225,19 +228,29 @@ export class AAAMenu {
             </div>
             <div class="aaa-menu-faction-split">
               <button class="aaa-menu-fac-btn order ${activeFaction === 'order' ? 'active' : ''}" data-aaa-fac="order">
-                <strong>ENFORCERS</strong>
-                <span>SWAT • Secure Normies • Intercept</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span style="color:#60a5fa;display:flex;">${getIconSvg('enforcerShield', 24)}</span>
+                  <div>
+                    <strong>ENFORCERS</strong>
+                    <span>SWAT • Rescue • Intercept</span>
+                  </div>
+                </div>
               </button>
               <button class="aaa-menu-fac-btn outlaw ${activeFaction === 'outlaw' ? 'active' : ''}" data-aaa-fac="outlaw">
-                <strong>RATS</strong>
-                <span>Heist Crew • Vault Bag • Hot Pursuit</span>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span style="color:#f87171;display:flex;">${getIconSvg('ratEmblem', 24)}</span>
+                  <div>
+                    <strong>RATS</strong>
+                    <span>Heist Crew • Vault • Pursuit</span>
+                  </div>
+                </div>
               </button>
             </div>
           </div>
 
           <div class="aaa-menu-card">
             <div class="aaa-menu-card-head">
-              <span class="aaa-menu-kicker">25-MAP MISSION SELECTOR</span>
+              <span class="aaa-menu-kicker">25-MAP BLUEPRINT SELECTOR</span>
               <span style="font-size:10px;color:#38bdf8;font-weight:800;">${filteredMaps.length} / ${MAP_CATALOG.length} LOCATIONS</span>
             </div>
             <input
@@ -251,9 +264,12 @@ export class AAAMenu {
                 .map(
                   (m) => `
                 <button class="aaa-menu-map-item ${m.seed === activeSeed ? 'active' : ''}" data-aaa-seed="${m.seed}">
-                  <span class="aaa-menu-map-code">${m.code} • SEED #${m.seed}</span>
-                  <span class="aaa-menu-map-name">${m.name}</span>
-                  <span class="aaa-menu-map-sub">${m.subtitle}</span>
+                  <div class="aaa-map-thumb">${renderMapBlueprintSvg(m.seed, { width: 48, height: 48 })}</div>
+                  <div class="aaa-map-meta">
+                    <span class="aaa-menu-map-code">${m.code} • #${m.seed}</span>
+                    <span class="aaa-menu-map-name">${m.name}</span>
+                    <span class="aaa-menu-map-sub">${m.subtitle}</span>
+                  </div>
                 </button>`
                 )
                 .join('')}
@@ -262,7 +278,7 @@ export class AAAMenu {
 
           <div class="aaa-menu-card aaa-menu-installer">
             <div class="aaa-menu-card-head" style="margin-bottom:4px;">
-              <span class="aaa-menu-installer-title">INSTALL TARGET ACQUISITION</span>
+              <span class="aaa-menu-installer-title">${getIconSvg('download', 13)} INSTALL TARGET ACQUISITION</span>
               <span style="font-size:9px;color:#86efac;font-weight:800;">FREE STANDALONE APP</span>
             </div>
             <div class="aaa-menu-installer-desc">
@@ -270,16 +286,16 @@ export class AAAMenu {
             </div>
             <div class="aaa-menu-installer-btns">
               <button class="aaa-menu-inst-btn primary" data-aaa="install-pwa">
-                ${isInstalled ? '✓ INSTALLED' : canPWA ? '⬇ 1-CLICK WEB APP' : '⬇ INSTALL WEB APP'}
+                ${getIconSvg('download', 12)} ${isInstalled ? 'INSTALLED' : canPWA ? '1-CLICK WEB APP' : 'INSTALL WEB APP'}
               </button>
               <a class="aaa-menu-inst-btn" href="/api/download-installer" download="Install-Target-Acquisition.cmd">
-                ⊞ WINDOWS (.CMD)
+                ${getIconSvg('windows', 12)} WINDOWS (.CMD)
               </a>
               <a class="aaa-menu-inst-btn" href="/api/download-installer-mac" download="Install-Target-Acquisition.command">
-                ⌘ MAC / LINUX
+                ${getIconSvg('apple', 12)} MAC / LINUX
               </a>
               <button class="aaa-menu-inst-btn" data-aaa="copy-invite">
-                ${this.copiedInvite ? '✓ LINK COPIED!' : '🔗 COPY INVITE LINK'}
+                ${getIconSvg('copy', 12)} ${this.copiedInvite ? 'COPIED!' : 'COPY INVITE'}
               </button>
             </div>
           </div>
@@ -382,6 +398,9 @@ export class AAAMenu {
         } else if (act === 'guide') {
           this.setOpen(false);
           this.callbacks.onOpenGuide();
+        } else if (act === 'settings') {
+          this.setOpen(false);
+          this.callbacks.onOpenSettings?.();
         } else if (act === 'install-pwa') {
           this.callbacks.onInstallPWA();
         } else if (act === 'copy-invite') {
@@ -458,9 +477,12 @@ export class AAAMenu {
             .map(
               (m) => `
             <button class="aaa-menu-map-item ${m.seed === activeSeed ? 'active' : ''}" data-aaa-seed="${m.seed}">
-              <span class="aaa-menu-map-code">${m.code} • SEED #${m.seed}</span>
-              <span class="aaa-menu-map-name">${m.name}</span>
-              <span class="aaa-menu-map-sub">${m.subtitle}</span>
+              <div class="aaa-map-thumb">${renderMapBlueprintSvg(m.seed, { width: 48, height: 48 })}</div>
+              <div class="aaa-map-meta">
+                <span class="aaa-menu-map-code">${m.code} • #${m.seed}</span>
+                <span class="aaa-menu-map-name">${m.name}</span>
+                <span class="aaa-menu-map-sub">${m.subtitle}</span>
+              </div>
             </button>`
             )
             .join('');

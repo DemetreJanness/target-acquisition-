@@ -5,6 +5,7 @@ import type { UnitRenderer } from '../render/unitRenderer';
 import type { WorldVisuals } from '../render/worldBuilder';
 import type { TacticalSimulation } from '../sim/gameLoop';
 import type { InputIntent } from '../sim/types';
+import { loadSettings, type GameSettings } from './keybinds';
 
 export interface InputCallbacks {
   onToggleMode: () => void;
@@ -27,6 +28,7 @@ export class InputManager {
   private readonly keys = new Set<string>();
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2();
+  private settings: GameSettings = loadSettings();
 
   public pointerLocked = false;
   public hoveredDoorId: string | null = null;
@@ -51,6 +53,7 @@ export class InputManager {
   private seatSwapPressed = false;
   private flashbangPressed = false;
   private smokePressed = false;
+  private adsHeld = false;
   private draggingLook = false;
 
   constructor(
@@ -71,6 +74,10 @@ export class InputManager {
     this.yaw = cmd.yaw;
     this.pitch = cmd.pitch;
     this.crouchToggle = cmd.crouching;
+  }
+
+  public applySettings(next: GameSettings): void {
+    this.settings = next;
   }
 
   public releasePointerLock(): void {
@@ -107,6 +114,7 @@ export class InputManager {
       this.pointerLocked = document.pointerLockElement === this.canvas;
       if (!this.pointerLocked) {
         this.fireHeld = false;
+        this.adsHeld = false;
       }
     });
 
@@ -120,7 +128,9 @@ export class InputManager {
         return;
       }
 
-      if (e.code === 'Tab') {
+      const kb = this.settings.keybinds;
+
+      if (e.code === kb.toggleView) {
         e.preventDefault();
         if (!this.isModalOpen()) this.callbacks.onToggleMode();
         return;
@@ -134,7 +144,7 @@ export class InputManager {
         return;
       }
 
-      if (e.code === 'KeyB' && !e.repeat) {
+      if (e.code === kb.serverBrowser && !e.repeat) {
         e.preventDefault();
         this.callbacks.onToggleServerBrowser();
         return;
@@ -146,7 +156,7 @@ export class InputManager {
         return;
       }
 
-      if (e.code === 'KeyU' && !e.repeat) {
+      if (e.code === kb.buyMenu && !e.repeat) {
         e.preventDefault();
         this.callbacks.onToggleBuyMenu();
         return;
@@ -218,17 +228,24 @@ export class InputManager {
       this.keys.add(e.code);
 
       if (!e.repeat) {
-        if (e.code === 'KeyG') this.goCodePressed = true;
-        if (e.code === 'KeyQ') this.regroupPressed = true;
-        if (e.code === 'KeyR') this.reloadPressed = true;
-        if (e.code === 'KeyE') this.interactPressed = true;
-        if (e.code === 'KeyF') this.squadOrderPressed = true;
-        if (e.code === 'KeyV') this.seatSwapPressed = true;
+        if (e.code === 'Digit1') this.dispatchSelectSlot(1);
+        else if (e.code === 'Digit2') this.dispatchSelectSlot(2);
+        else if (e.code === 'Digit3') this.dispatchSelectSlot(3);
+        else if (e.code === 'Digit0' || e.code === 'Backquote') this.dispatchSelectSlot(0);
+
+        if (e.code === kb.goCode) this.goCodePressed = true;
+        if (e.code === kb.regroup) this.regroupPressed = true;
+        if (e.code === kb.reload) this.reloadPressed = true;
+        if (e.code === kb.interact) this.interactPressed = true;
+        if (e.code === kb.squadOrder) this.squadOrderPressed = true;
+        if (e.code === kb.seatSwap) this.seatSwapPressed = true;
 
         if (this.cameraCtrl.mode === 'fps') {
-          if (e.code === 'KeyC') {
+          if (e.code === kb.crouchSlide) {
             const isSprinting =
-              this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+              this.keys.has(kb.sprint) ||
+              this.keys.has('ShiftLeft') ||
+              this.keys.has('ShiftRight');
             if (!isSprinting) {
               this.crouchToggle = !this.crouchToggle;
             }
@@ -237,21 +254,18 @@ export class InputManager {
           if (e.code === 'ControlLeft' || e.code === 'ControlRight') {
             this.crouchJustPressed = true;
           }
-          if (e.code === 'Space') {
+          if (e.code === kb.jumpVault) {
             e.preventDefault();
             this.jumpPressed = true;
           }
-          if (e.code === 'KeyX') {
+          if (e.code === kb.flashbang) {
             this.flashbangPressed = true;
           }
-          if (e.code === 'KeyH') {
+          if (e.code === kb.smoke) {
             this.smokePressed = true;
           }
         } else {
           // Top-Down planning hotkeys
-          if (e.code === 'Digit1') this.dispatchSelect('all');
-          if (e.code === 'Digit2') this.dispatchSelect('mate1');
-          if (e.code === 'Digit3') this.dispatchSelect('mate2');
           if (e.code === 'KeyH') this.callbacks.onGhostRehearsal();
           if (e.code === 'KeyC') {
             if (this.netClient.isConnected()) this.netClient.sendTacticalCmd({ cmd: 'clear_paths' });
@@ -268,6 +282,7 @@ export class InputManager {
     window.addEventListener('blur', () => {
       this.keys.clear();
       this.fireHeld = false;
+      this.adsHeld = false;
       this.draggingLook = false;
     });
 
@@ -288,22 +303,37 @@ export class InputManager {
       this.callbacks.onUnlockAudio();
 
       if (this.cameraCtrl.mode === 'fps') {
+        if (e.button === 1) {
+          e.preventDefault();
+          this.dispatchCycleSquadmate();
+          return;
+        }
         if (!this.pointerLocked) {
           this.requestPointerLock();
-          // Also allow firing immediately or dragging look if pointer lock isn't active yet
           if (e.button === 2) {
             this.draggingLook = true;
+            this.adsHeld = true;
           }
           return;
         }
         if (e.button === 0) {
           this.fireHeld = true;
           this.fireJustPressed = true;
+        } else if (e.button === 2) {
+          this.adsHeld = true;
         }
         return;
       }
 
+      // In Hot Pursuit Gunner seat (even if mode is topdown), RMB zooms/ADS instead of floor waypoint
+      const chaseSnap = this.sim.getSnapshot().chase;
+      if (chaseSnap.active && chaseSnap.seat === 'gunner' && e.button === 2) {
+        this.adsHeld = true;
+        return;
+      }
+
       // Top-Down mouse commands
+      this.adsHeld = false;
       this.updatePointerNDC(e);
       if (e.button === 0) {
         this.handleTopDownLeftClick();
@@ -314,7 +344,10 @@ export class InputManager {
 
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) this.fireHeld = false;
-      if (e.button === 2) this.draggingLook = false;
+      if (e.button === 2) {
+        this.draggingLook = false;
+        this.adsHeld = false;
+      }
     });
 
     window.addEventListener('mousemove', (e) => {
@@ -322,9 +355,17 @@ export class InputManager {
 
       if (this.cameraCtrl.mode === 'fps') {
         if (this.pointerLocked || this.draggingLook) {
-          const sens = 0.0022;
+          let sens = 0.0022 * this.settings.mouseSensitivity;
+          if (this.adsHeld) {
+            const cmd = this.sim.getCommander();
+            sens *=
+              cmd?.weaponId === 'sniper'
+                ? this.settings.adsSensitivity * 0.52
+                : this.settings.adsSensitivity;
+          }
+          const ySign = this.settings.invertY ? 1 : -1;
           this.yaw -= e.movementX * sens;
-          this.pitch -= e.movementY * sens;
+          this.pitch += e.movementY * sens * ySign;
           this.pitch = Math.max(-1.42, Math.min(1.42, this.pitch));
         }
         this.hoveredDoorId = null;
@@ -351,6 +392,51 @@ export class InputManager {
       this.netClient.sendTacticalCmd({ cmd: 'select', mode, unitId });
     } else {
       this.sim.selectUnits(mode, unitId);
+    }
+  }
+
+  private dispatchSelectSlot(slot: number): void {
+    if (!this.netClient.isConnected()) {
+      this.sim.selectSquadmateBySlot(slot);
+      return;
+    }
+    if (slot === 0) {
+      this.netClient.sendTacticalCmd({ cmd: 'select', mode: 'all' });
+      return;
+    }
+    const snap = this.netClient.getLatestSnapshot() ?? this.sim.getSnapshot();
+    const cmdId = this.netClient.state.assignedUnitId ?? snap.commanderId;
+    const sq = snap.squads.find((s) => s.memberIds.includes(cmdId)) ?? snap.squads[0];
+    const mates = sq ? sq.memberIds.filter((id) => id !== cmdId) : [];
+    const targetId = mates[slot - 1];
+    if (targetId) {
+      this.netClient.sendTacticalCmd({ cmd: 'select', mode: 'unit', unitId: targetId });
+    }
+  }
+
+  private dispatchCycleSquadmate(): void {
+    if (!this.netClient.isConnected()) {
+      this.sim.cycleSelectedSquadmate();
+      return;
+    }
+    const snap = this.netClient.getLatestSnapshot() ?? this.sim.getSnapshot();
+    const cmdId = this.netClient.state.assignedUnitId ?? snap.commanderId;
+    const sq = snap.squads.find((s) => s.memberIds.includes(cmdId)) ?? snap.squads[0];
+    const aliveMates = sq
+      ? sq.memberIds
+          .filter((id) => id !== cmdId)
+          .filter((id) => snap.units.find((u) => u.id === id)?.alive)
+      : [];
+    if (aliveMates.length === 0) return;
+    if (snap.selectedUnitId === 'all' || snap.selectedUnitIds.length > 1) {
+      this.netClient.sendTacticalCmd({ cmd: 'select', mode: 'unit', unitId: aliveMates[0] });
+      return;
+    }
+    const curIdx = aliveMates.indexOf(snap.selectedUnitIds[0] ?? '');
+    if (curIdx >= 0 && curIdx < aliveMates.length - 1) {
+      this.netClient.sendTacticalCmd({ cmd: 'select', mode: 'unit', unitId: aliveMates[curIdx + 1] });
+    } else {
+      this.netClient.sendTacticalCmd({ cmd: 'select', mode: 'all' });
     }
   }
 
@@ -400,12 +486,13 @@ export class InputManager {
    */
   public updateTopDownCamera(dt: number): void {
     if (this.cameraCtrl.mode !== 'topdown' || this.isModalOpen()) return;
+    const kb = this.settings.keybinds;
     let dx = 0;
     let dz = 0;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) dx -= 1;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) dx += 1;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) dz -= 1;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) dz += 1;
+    if (this.keys.has(kb.moveLeft) || this.keys.has('ArrowLeft')) dx -= 1;
+    if (this.keys.has(kb.moveRight) || this.keys.has('ArrowRight')) dx += 1;
+    if (this.keys.has(kb.moveForward) || this.keys.has('ArrowUp')) dz -= 1;
+    if (this.keys.has(kb.moveBack) || this.keys.has('ArrowDown')) dz += 1;
     if (dx !== 0 || dz !== 0) {
       this.cameraCtrl.panTopDown(dx, dz, dt);
     }
@@ -415,19 +502,26 @@ export class InputManager {
    * Samples & consumes one-shot triggers into a clean deterministic `InputIntent` for `sim.step()`.
    */
   public consumeIntent(): InputIntent {
+    const kb = this.settings.keybinds;
     const forward =
-      (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
+      (this.keys.has(kb.moveForward) ? 1 : 0) - (this.keys.has(kb.moveBack) ? 1 : 0);
     const right =
-      (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
+      (this.keys.has(kb.moveRight) ? 1 : 0) - (this.keys.has(kb.moveLeft) ? 1 : 0);
     const crouchHeld =
       this.keys.has('ControlLeft') || this.keys.has('ControlRight');
 
     const blocked = this.isModalOpen();
     const inFps = this.cameraCtrl.mode === 'fps';
     const inChase = this.sim.getSnapshot().chase.active;
-    const leanLeft = inFps && !blocked && this.keys.has('KeyZ');
+    const inGunner = inChase && this.sim.getSnapshot().chase.seat === 'gunner';
+    if (!inFps && !inGunner) {
+      this.adsHeld = false;
+    }
+    const leanLeft = inFps && !blocked && this.keys.has(kb.leanLeft);
     const leanRight =
-      inFps && !blocked && (this.keys.has('KeyN') || (!inChase && this.keys.has('KeyV')));
+      inFps &&
+      !blocked &&
+      (this.keys.has('KeyN') || (!inChase && this.keys.has(kb.leanRight)));
     const leanInput: -1 | 0 | 1 =
       leanLeft && !leanRight ? -1 : leanRight && !leanLeft ? 1 : 0;
 
@@ -436,11 +530,14 @@ export class InputManager {
       moveRight: blocked ? 0 : right,
       yaw: this.yaw,
       pitch: this.pitch,
-      sprint: this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'),
+      sprint:
+        this.keys.has(kb.sprint) ||
+        this.keys.has('ShiftLeft') ||
+        this.keys.has('ShiftRight'),
       crouch: crouchHeld || this.crouchToggle,
       crouchJustPressed: !blocked && this.crouchJustPressed,
       jumpPressed: !blocked && this.jumpPressed,
-      handbrake: this.keys.has('Space'),
+      handbrake: this.keys.has(kb.jumpVault) || this.keys.has('Space'),
       fireHeld: !blocked && this.fireHeld,
       fireJustPressed: !blocked && this.fireJustPressed,
       reloadPressed: !blocked && this.reloadPressed,
@@ -451,6 +548,7 @@ export class InputManager {
       seatSwapPressed: !blocked && this.seatSwapPressed,
       flashbangPressed: !blocked && this.flashbangPressed,
       smokePressed: !blocked && this.smokePressed,
+      adsHeld: !blocked && (inFps || inGunner) && this.adsHeld,
       leanInput,
       aimDoorId: this.hoveredDoorId,
     };

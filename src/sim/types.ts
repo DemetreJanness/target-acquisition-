@@ -261,6 +261,8 @@ export interface UnitState {
   flashbangs: number;
   smokes: number;
   lean: number; // -1 (left) .. 0 (center) .. +1 (right)
+  ads?: boolean;
+  adsBlend?: number; // 0..1 smooth Right-Click ADS / zoom blend
   adrenalineTimer: number; // >0 grants 2x reload speed & movement boost (3 kills within 10s)
   hostageFollowingId?: string | null;
   hostageRescued?: boolean;
@@ -286,6 +288,7 @@ export interface UnitState {
   waypoints: Waypoint[];
   path: Vec2[];
   pathIndex: number;
+  hasManualOrder?: boolean;
   targetUnitId: string | null;
   stackedDoorId: string | null;
   stackSlotIndex: number;
@@ -604,6 +607,7 @@ export interface InputIntent {
   handbrake: boolean;
   fireHeld: boolean;
   fireJustPressed: boolean;
+  adsHeld?: boolean;
   reloadPressed: boolean;
   interactPressed: boolean;
   squadOrderPressed: boolean;
@@ -629,6 +633,7 @@ export interface MatchSnapshot {
   playerFaction: Faction;
   commanderId: string;
   selectedUnitIds: string[];
+  selectedUnitId?: string | 'all';
   units: UnitState[];
   squads: SquadState[];
   doors: DoorState[];
@@ -646,6 +651,9 @@ export interface MatchSnapshot {
   goCodePulseTimer: number;
   contextualPrompt: string | null;
   aimedDoorId: string | null;
+  aimedDoorLabel?: string | null;
+  aimedDoorDist?: number | null;
+  aimedPoint?: Vec2 | null;
   playerHitMarker: { active: boolean; killed: boolean; headshot: boolean; timer: number };
   breachedWallIds: string[];
   aimedSoftWallId: string | null;
@@ -656,6 +664,8 @@ export interface MatchSnapshot {
   smokes: SmokeGrenadeEvent[];
   playerBlindedTimer: number;
   playerLean: number;
+  playerAds?: boolean;
+  playerAdsBlend?: number;
   playerAdrenalineTimer: number;
   playerSmokes: number;
   roundSummary: RoundSummary | null;

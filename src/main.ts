@@ -2,6 +2,12 @@ import './style.css';
 import './ui/aaaTheme.css';
 import * as THREE from 'three';
 import { InputManager } from './input/inputManager';
+import {
+  loadSettings,
+  saveSettings,
+  subscribeSettings,
+  type GameSettings,
+} from './input/keybinds';
 import { NetClient } from './net/netClient';
 import { TacticalAudio } from './render/audio';
 import { CameraController } from './render/cameraController';
@@ -17,6 +23,7 @@ import type { ScenarioId } from './sim/types';
 import { AAAMenu } from './ui/aaaMenu';
 import { PlayerCreatorPanel } from './ui/creatorPanel';
 import { TacticalHUD } from './ui/hud';
+import { SettingsPanel } from './ui/settingsPanel';
 import { TutorialGuidePanel } from './ui/tutorialPanel';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -47,23 +54,16 @@ function bootstrap(): void {
   const cameraCtrl = new CameraController(window.innerWidth / window.innerHeight);
   scene.add(cameraCtrl.camera);
 
-  const loadSavedQuality = (): GraphicsQuality => {
-    try {
-      const raw = window.localStorage.getItem('ta_graphics_quality');
-      if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
-    } catch {
-      // Ignore storage errors
-    }
-    return 'medium';
-  };
-  const graphics = setupGraphics(renderer, scene, cameraCtrl.camera, loadSavedQuality());
+  let gameSettings: GameSettings = loadSettings();
+  const graphics = setupGraphics(
+    renderer,
+    scene,
+    cameraCtrl.camera,
+    gameSettings.graphicsQuality
+  );
   const setGraphicsQuality = (q: GraphicsQuality): void => {
     graphics.setQuality(q);
-    try {
-      window.localStorage.setItem('ta_graphics_quality', q);
-    } catch {
-      // Ignore storage errors
-    }
+    gameSettings = saveSettings({ ...gameSettings, graphicsQuality: q });
   };
 
   const worldVisualsInit = buildGreyboxWorld(scene, sim.map);
@@ -135,6 +135,7 @@ function bootstrap(): void {
   let hud: TacticalHUD;
   let creatorPanel: PlayerCreatorPanel;
   let tutorialPanel: TutorialGuidePanel;
+  let settingsPanel: SettingsPanel;
   let aaaMenu: AAAMenu;
   let deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
   let pwaInstalled =
@@ -176,9 +177,41 @@ function bootstrap(): void {
     input.extraModalOpen = Boolean(
       creatorPanel?.isVisible() ||
         tutorialPanel?.isVisible() ||
+        settingsPanel?.isOpen() ||
         hud?.isRanksVisible() ||
         hud?.isInstallVisible()
     );
+  };
+
+  const toggleSettings = (): void => {
+    const next = !settingsPanel.isOpen();
+    if (next) {
+      aaaMenu?.setOpen(false);
+      hud.setMenuOpen(false);
+      creatorPanel?.setVisible(false);
+      tutorialPanel?.setVisible(false);
+      hud.setInstallVisible(false);
+      hud.setRanksVisible(false);
+      hud.setTournamentVisible(false);
+      input.tournamentOpen = false;
+      hud.setServerBrowserVisible(false);
+      input.serverBrowserOpen = false;
+      hud.setBuyMenuVisible(false);
+      input.buyMenuOpen = false;
+      input.releasePointerLock();
+    }
+    settingsPanel.setOpen(next);
+    syncInputModalFlags();
+  };
+
+  const applyGameSettings = (next: GameSettings): void => {
+    gameSettings = next;
+    graphics.setQuality(next.graphicsQuality);
+    cameraCtrl.setBaseFov(next.fov);
+    audio.setMasterVolume(next.masterVolume);
+    input.applySettings(next);
+    hud?.applySettings(next);
+    settingsPanel?.sync(next);
   };
 
   const toggleTournament = (): void => {
@@ -192,6 +225,7 @@ function bootstrap(): void {
     if (next) {
       creatorPanel?.setVisible(false);
       tutorialPanel?.setVisible(false);
+      settingsPanel?.setOpen(false);
       hud.setInstallVisible(false);
       hud.setRanksVisible(false);
       hud.setServerBrowserVisible(false);
@@ -214,6 +248,7 @@ function bootstrap(): void {
     if (next) {
       creatorPanel?.setVisible(false);
       tutorialPanel?.setVisible(false);
+      settingsPanel?.setOpen(false);
       hud.setInstallVisible(false);
       hud.setRanksVisible(false);
       hud.setTournamentVisible(false);
@@ -237,6 +272,7 @@ function bootstrap(): void {
     if (next) {
       creatorPanel?.setVisible(false);
       tutorialPanel?.setVisible(false);
+      settingsPanel?.setOpen(false);
       hud.setInstallVisible(false);
       hud.setRanksVisible(false);
       hud.setTournamentVisible(false);
@@ -280,6 +316,7 @@ function bootstrap(): void {
     if (next) {
       creatorPanel?.setVisible(false);
       tutorialPanel?.setVisible(false);
+      settingsPanel?.setOpen(false);
       hud.setInstallVisible(false);
       hud.setTournamentVisible(false);
       input.tournamentOpen = false;
@@ -322,6 +359,7 @@ function bootstrap(): void {
     if (open) {
       creatorPanel?.setVisible(false);
       tutorialPanel?.setVisible(false);
+      settingsPanel?.setOpen(false);
       hud?.setInstallVisible(false);
       hud?.setRanksVisible(false);
       hud?.setTournamentVisible(false);
@@ -414,6 +452,7 @@ function bootstrap(): void {
     onToggleGuide: toggleGuide,
     onToggleInstall: toggleInstall,
     onOpenMenu: () => setMenuOpen(true),
+    onOpenSettings: toggleSettings,
     onTriggerPwaInstall: triggerPwaInstall,
     onSignInGoogle: (tokenOrName) => void netClient.signInWithGoogle(tokenOrName),
     onPlayAsGuest: () => netClient.playAsGuest(),
@@ -495,6 +534,17 @@ function bootstrap(): void {
     syncInputModalFlags();
   });
 
+  settingsPanel = new SettingsPanel(document.body, {
+    onClose: () => {
+      syncInputModalFlags();
+    },
+    onSettingsChanged: (next) => {
+      applyGameSettings(next);
+    },
+  });
+  subscribeSettings((next) => applyGameSettings(next));
+  applyGameSettings(gameSettings);
+
   aaaMenu = new AAAMenu(document.body, {
     onDeploy: () => {
       setMenuOpen(false);
@@ -514,6 +564,10 @@ function bootstrap(): void {
     onOpenGuide: () => {
       setMenuOpen(false);
       if (!tutorialPanel.isVisible()) toggleGuide();
+    },
+    onOpenSettings: () => {
+      setMenuOpen(false);
+      if (!settingsPanel.isOpen()) toggleSettings();
     },
     onSelectMap: (seed) => {
       rebuildMapWithSeed(seed, true);
@@ -569,6 +623,7 @@ function bootstrap(): void {
     });
 
   window.addEventListener('keydown', (e) => {
+    if (settingsPanel?.isListeningForKey()) return;
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) {
       return;
@@ -576,14 +631,21 @@ function bootstrap(): void {
     if (e.code === 'F1' && !e.repeat) {
       e.preventDefault();
       toggleGuide();
-    } else if (e.code === 'KeyK' && !e.repeat) {
+    } else if (e.code === 'F3' && !e.repeat) {
+      e.preventDefault();
+      hud.toggleDebugTelemetry();
+    } else if (e.code === gameSettings.keybinds.creator && !e.repeat) {
       e.preventDefault();
       toggleCreator();
-    } else if (e.code === 'KeyL' && !e.repeat) {
+    } else if (e.code === gameSettings.keybinds.ranks && !e.repeat) {
       e.preventDefault();
       toggleRanks();
     } else if (e.code === 'Escape') {
-      if (hud.isInstallVisible()) {
+      if (settingsPanel.isOpen()) {
+        e.preventDefault();
+        settingsPanel.setOpen(false);
+        syncInputModalFlags();
+      } else if (hud.isInstallVisible()) {
         e.preventDefault();
         hud.setInstallVisible(false);
         syncInputModalFlags();

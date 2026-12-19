@@ -75,10 +75,10 @@ export interface AIContext {
 }
 
 const AI_VISION_RANGE = 24;
-const AI_FOV_COS = Math.cos((62 * Math.PI) / 180); // 124 deg cone
+const AI_FOV_COS = Math.cos((75 * Math.PI) / 180); // 150 deg cone
 const AI_WALK_SPEED = 3.55;
 const AI_BREACH_SPEED = 4.45;
-const AI_TURN_RATE = 7.5;
+const AI_TURN_RATE = 8.5;
 
 // Per-round deterministic AI comms/utility cooldown trackers (auto-cleared on round reset)
 let lastCalloutTickSeen = -1;
@@ -87,6 +87,8 @@ const unitLastCalloutTick = new Map<string, number>();
 const factionLastCalloutTick = new Map<string, number>();
 const unitLastUtilityTick = new Map<string, number>();
 const unitCoverTarget = new Map<string, Vec2>();
+const manualHoldUnits = new Set<string>();
+const doorStackSlotCursor = new Map<string, number>();
 const recentRadioCallouts: RadioCalloutEvent[] = [];
 
 export function getRecentRadioCallouts(): RadioCalloutEvent[] {
@@ -99,7 +101,22 @@ export function clearRadioCallouts(): void {
   factionLastCalloutTick.clear();
   unitLastUtilityTick.clear();
   unitCoverTarget.clear();
+  manualHoldUnits.clear();
+  doorStackSlotCursor.clear();
   calloutSeq = 0;
+}
+
+function isUnitHoldingManualOrder(unit: UnitState): boolean {
+  const ext = unit as UnitState & { manualOrder?: boolean; hasManualOrder?: boolean };
+  if (ext.manualOrder === false || ext.hasManualOrder === false) {
+    manualHoldUnits.delete(unit.id);
+    return false;
+  }
+  if (ext.manualOrder === true || ext.hasManualOrder === true) {
+    manualHoldUnits.add(unit.id);
+    return true;
+  }
+  return manualHoldUnits.has(unit.id);
 }
 
 /**
@@ -241,17 +258,27 @@ export function notifyAIOfSound(
     }
 
     if (u.faction === sourceFaction || u.faction === 'neutral') continue;
+    // Never interrupt manual player waypoints, door stacks, or active room breaches
+    if (u.waypoints.length > 0 || u.aiState === 'STACK_UP_DOOR' || u.aiState === 'BREACH_CLEAR') continue;
     const dist = Math.hypot(u.position.x - origin.x, u.position.z - origin.z);
     if (dist > radius) continue;
+
+    // Respect manual hold orders: turn to watch gunfire/breach without abandoning assigned post!
+    if (isUnitHoldingManualOrder(u) && u.aiState === 'HOLD_ANGLE') {
+      u.holdYaw = yawFromDelta(origin.x - u.position.x, origin.z - u.position.z);
+      u.alertTimer = Math.max(u.alertTimer, 8.0);
+      continue;
+    }
 
     const role = getUnitTacticalRole(u);
     const isHighTier = u.aiSkillRating >= 60;
     const isFlankRole = role === 'FLANKER' || u.aiTrait === 'POINTMAN' || isHighTier;
     const isLoudBreach = radius >= 22;
 
-    // ANCHOR units hold critical sightlines tightly instead of abandoning posts for distant noises
-    if (role === 'ANCHOR' && dist > 11.5 && !isLoudBreach && u.aiState === 'HOLD_ANGLE') {
+    // ANCHOR defenders hold strong crossfire angles behind cover instead of running straight into the player's barrel
+    if (role === 'ANCHOR' && u.aiState === 'HOLD_ANGLE') {
       u.holdYaw = yawFromDelta(origin.x - u.position.x, origin.z - u.position.z);
+      u.alertTimer = Math.max(u.alertTimer, 8.0);
       continue;
     }
 
@@ -308,6 +335,19 @@ export function notifyAIOfSound(
  * Determines which side of a door a position is on ('A' = South/West, 'B' = North/East).
  */
 export function getDoorSide(door: DoorState, pos: Vec2): 'A' | 'B' {
+  if (door.isExterior) {
+    const isOutside = Math.abs(pos.x) > 15.0 || Math.abs(pos.z) > 11.0;
+    const exteriorSide: 'A' | 'B' =
+      door.axis === 'horizontal'
+        ? door.centerPos.z >= 0
+          ? 'A'
+          : 'B'
+        : door.centerPos.x <= 0
+        ? 'A'
+        : 'B';
+    if (isOutside) return exteriorSide;
+    return exteriorSide === 'A' ? 'B' : 'A';
+  }
   if (door.axis === 'horizontal') {
     return pos.z >= door.centerPos.z ? 'A' : 'B';
   }
@@ -324,13 +364,18 @@ export function assignStackUpOrder(
   navGrid: NavGrid,
   append = false
 ): void {
+  const startSlot = unitsToOrder.length === 1 ? (doorStackSlotCursor.get(door.id) ?? 0) : 0;
+
   for (let i = 0; i < unitsToOrder.length; i++) {
     const u = unitsToOrder[i];
     if (!u.alive || u.isPlayerControlled) continue;
+    // Clear any previous stationary manual hold since unit now has a stack-up / breach order
+    manualHoldUnits.delete(u.id);
     const side = getDoorSide(door, { x: u.position.x, z: u.position.z });
     const anchors = side === 'A' ? door.stackAnchors.sideA : door.stackAnchors.sideB;
-    const slot = i % 2;
+    const slot = (startSlot + i) % 2;
     const row = Math.floor(i / 2);
+    doorStackSlotCursor.set(door.id, (slot + 1) % 2);
     const baseAnchor = anchors[slot];
     // Stagger 3rd+ stacked units cleanly behind the front breach pair
     let anchor: Vec2 = { x: baseAnchor.x, z: baseAnchor.z };
@@ -354,12 +399,20 @@ export function assignStackUpOrder(
       reached: false,
     };
 
+    const computeStackPath = (): Vec2[] => {
+      const stealthPath = navGrid.findPath({ x: u.position.x, z: u.position.z }, anchor, doors, true);
+      if (stealthPath.length > 1 || Math.hypot(anchor.x - u.position.x, anchor.z - u.position.z) < 2.5) {
+        return stealthPath;
+      }
+      return navGrid.findPath({ x: u.position.x, z: u.position.z }, anchor, doors, false);
+    };
+
     if (!append) {
       u.waypoints = [wp];
       u.stackedDoorId = door.id;
       u.stackSlotIndex = slot;
       u.aiState = 'FOLLOW_WAYPOINT';
-      u.path = navGrid.findPath({ x: u.position.x, z: u.position.z }, anchor, doors, false);
+      u.path = computeStackPath();
       u.pathIndex = 0;
     } else {
       u.waypoints.push(wp);
@@ -367,7 +420,7 @@ export function assignStackUpOrder(
         u.stackedDoorId = door.id;
         u.stackSlotIndex = slot;
         u.aiState = 'FOLLOW_WAYPOINT';
-        u.path = navGrid.findPath({ x: u.position.x, z: u.position.z }, anchor, doors, false);
+        u.path = computeStackPath();
         u.pathIndex = 0;
       }
     }
@@ -415,6 +468,8 @@ export function executeGoCodeForFaction(
           u.waypoints.shift();
         }
         u.stackedDoorId = null;
+        u.hasManualOrder = false;
+        manualHoldUnits.delete(u.id);
         affected++;
         continue;
       }
@@ -686,17 +741,21 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     unit.lastSeenTargetPos = { x: visibleEnemy.position.x, z: visibleEnemy.position.z };
     if (!hadTarget) {
       emitRadioCallout(unit, 'Contact front!', ctx);
+      // Only trigger initial human reaction delay on FRESH acquisition (never re-arm once counted down,
+      // and don't reset from scratch if LOS just flickered during an active firefight!)
+      if (unit.aiState !== 'ENGAGE' && unit.suppressionTimer <= 0) {
+        const baseReact = 0.28 - skillNorm * 0.15;
+        unit.reactionTimer = Math.max(0.12, Math.min(0.30, baseReact + (ctx.rand() - 0.4) * 0.06));
+      }
     }
-    // Realistic human reaction delay scaled by evolving AI skill tier (ROOKIE ~0.42s -> ELITE ~0.16s)
-    if (unit.reactionTimer <= 0 && unit.aiState !== 'ENGAGE') {
-      const baseReact = 0.44 - skillNorm * 0.27;
-      unit.reactionTimer = Math.max(0.14, baseReact + (ctx.rand() - 0.3) * 0.12);
-    }
+    // Keep a brief combat-memory window so brief LOS flickers don't re-apply full cold reaction delay
+    unit.suppressionTimer = 1.6;
   } else {
     if (unit.targetUnitId) {
       unit.targetUnitId = null;
     }
     unit.reactionTimer = Math.max(0, unit.reactionTimer - ctx.dt);
+    unit.suppressionTimer = Math.max(0, unit.suppressionTimer - ctx.dt);
   }
 
   // 2. State machine execution: ALL NPCs can autonomously defend, protect carriers, or secure objectives!
@@ -704,8 +763,10 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
   const commanderAlive = ctx.units.some((u) => u.isPlayerControlled && u.alive);
 
   // Autonomous NPC Protect Carrier: when a teammate carries the Vault Bag, free friendlies escort & protect them!
+  const hasManualHold = isUnitHoldingManualOrder(unit);
   if (
     isFriendlyToPlayer &&
+    !hasManualHold &&
     ctx.objective.carrierId &&
     ctx.objective.carrierId !== unit.id &&
     unit.waypoints.length === 0 &&
@@ -720,6 +781,7 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
   // push to grab the Vault Bag and extract to the Getaway Bay!
   if (
     isFriendlyToPlayer &&
+    !hasManualHold &&
     (unit.squadId !== 'sq_atk_0' || !commanderAlive) &&
     (ctx.objective.type === 'vault_bag' || ctx.objective.type === 'vehicle_escape') &&
     !ctx.objective.extracted &&
@@ -833,12 +895,14 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     const dx = visibleEnemy.position.x - unit.position.x;
     const dz = visibleEnemy.position.z - unit.position.z;
     const aimYaw = yawFromDelta(dx, dz);
-    const turnMult = 1.45 + skillNorm * 0.48 + (unit.aiTrait === 'POINTMAN' ? 0.18 : 0);
+    const alertBoost = unit.alertTimer > 0 || unit.hitFlashTimer > 0 ? 0.45 : 0;
+    const turnMult = 1.85 + skillNorm * 0.55 + alertBoost + (unit.aiTrait === 'POINTMAN' ? 0.2 : 0);
     turnToward(unit, aimYaw, AI_TURN_RATE * turnMult, ctx.dt);
 
     if (unit.reactionTimer > 0) {
       unit.reactionTimer = Math.max(0, unit.reactionTimer - ctx.dt);
-    } else {
+    }
+    if (unit.reactionTimer <= 0) {
       // Friendly units mid-BREACH_CLEAR keep pushing into room while firing so they don't clog doorways!
       if (unit.aiState !== 'BREACH_CLEAR') {
         unit.aiState = 'ENGAGE';
@@ -896,16 +960,16 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
       unit.alertTimer = 7.5;
       unit.pathIndex = 0;
     } else {
-      unit.aiState = isFriendlyToPlayer ? 'IDLE' : 'HOLD_ANGLE';
+      unit.aiState = isFriendlyToPlayer && !hasManualHold ? 'IDLE' : 'HOLD_ANGLE';
     }
   }
 
   switch (unit.aiState) {
     case 'IDLE': {
-      unit.velocity.x = 0;
-      unit.velocity.z = 0;
       unit.crouching = false;
       if (unit.waypoints.length > 0) {
+        unit.velocity.x = 0;
+        unit.velocity.z = 0;
         const wp = unit.waypoints[0];
         if (!wp.holdForGoCode || wp.kind === 'stack_door') {
           unit.aiState = 'FOLLOW_WAYPOINT';
@@ -917,7 +981,118 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
           );
           unit.pathIndex = 0;
         }
+        break;
       }
+
+      // Cover-to-Cover Bounding Overwatch: un-ordered friendly squadmates advance deliberately with the commander,
+      // snapping to nearby cover/corners while an overwatch partner holds security on the doorway/flank!
+      // (Never pull back squadmates that are holding a manual point-and-direct position!)
+      if (isFriendlyToPlayer && !hasManualHold) {
+        const commander = ctx.units.find((m) => m.isPlayerControlled && m.alive);
+        if (commander) {
+          const distCmd = Math.hypot(
+            commander.position.x - unit.position.x,
+            commander.position.z - unit.position.z
+          );
+          const teamThreat = ctx.units.find(
+            (m) => m.alive && m.faction === unit.faction && m.lastSeenTargetPos !== null
+          )?.lastSeenTargetPos;
+          const teamCombat = ctx.objective.alarmTriggered || teamThreat !== undefined;
+
+          // Bounding overwatch: if a teammate is already mid-bound nearby, ANCHOR holds security on the threat/flank!
+          const teammateBounding = ctx.units.some(
+            (m) =>
+              m.alive &&
+              !m.isPlayerControlled &&
+              m.id !== unit.id &&
+              m.faction === unit.faction &&
+              Math.hypot(m.velocity.x, m.velocity.z) > 0.75
+          );
+          const shouldHoldOverwatch =
+            teamCombat &&
+            tacticalRole === 'ANCHOR' &&
+            teammateBounding &&
+            distCmd < 9.0 &&
+            distCmd > 2.2;
+
+          if (shouldHoldOverwatch) {
+            unit.velocity.x = 0;
+            unit.velocity.z = 0;
+            const watchPt: Vec2 = teamThreat ?? {
+              x: commander.position.x - Math.sin(commander.yaw) * 6.0,
+              z: commander.position.z - Math.cos(commander.yaw) * 6.0,
+            };
+            turnToward(unit, yawFromDelta(watchPt.x - unit.position.x, watchPt.z - unit.position.z), AI_TURN_RATE * 0.85, ctx.dt);
+            emitRadioCallout(unit, 'Covering!', ctx);
+            break;
+          }
+
+          if (distCmd > 4.8 || (teamCombat && distCmd > 3.6)) {
+            openBlockingDoorIfNeeded(unit, null, ctx);
+            if (
+              unit.path.length === 0 ||
+              unit.pathIndex >= unit.path.length ||
+              ctx.tick % 36 === (unit.id.charCodeAt(unit.id.length - 1) % 36)
+            ) {
+              const slotSign = unit.id.charCodeAt(unit.id.length - 1) % 2 === 0 ? 1 : -1;
+              const rightX = Math.cos(commander.yaw);
+              const rightZ = -Math.sin(commander.yaw);
+              const backX = Math.sin(commander.yaw);
+              const backZ = Math.cos(commander.yaw);
+              const rawGoal: Vec2 = {
+                x: Math.max(-18.5, Math.min(18.5, commander.position.x + rightX * slotSign * 2.1 + backX * 1.9)),
+                z: Math.max(-18.5, Math.min(18.5, commander.position.z + rightZ * slotSign * 2.1 + backZ * 1.9)),
+              };
+              // Prefer snapping to nearby cover relative to threat / forward direction instead of open hallway center!
+              const lookThreat: Vec2 = teamThreat ?? {
+                x: commander.position.x - Math.sin(commander.yaw) * 8.0,
+                z: commander.position.z - Math.cos(commander.yaw) * 8.0,
+              };
+              const coverNearCmd = findBestCoverPosition(
+                { ...unit, position: { x: rawGoal.x, y: 0, z: rawGoal.z } },
+                lookThreat,
+                ctx
+              );
+              const chosenGoal =
+                coverNearCmd && Math.hypot(coverNearCmd.x - commander.position.x, coverNearCmd.z - commander.position.z) < 5.5
+                  ? coverNearCmd
+                  : isCircleClear(rawGoal.x, rawGoal.z, 0.4, ctx.colliders, ctx.doors, true)
+                  ? rawGoal
+                  : { x: commander.position.x, z: commander.position.z };
+
+              unit.path =
+                tacticalRole === 'FLANKER' && teamThreat
+                  ? ctx.navGrid.findFlankPath(
+                      { x: unit.position.x, z: unit.position.z },
+                      chosenGoal,
+                      ctx.doors,
+                      collectTeammateChokes(unit, chosenGoal, ctx),
+                      3.6
+                    )
+                  : ctx.navGrid.findPath(
+                      { x: unit.position.x, z: unit.position.z },
+                      chosenGoal,
+                      ctx.doors,
+                      false
+                    );
+              unit.pathIndex = 0;
+            }
+            // Deliberate tactical CQB bounding speed (weapon up, clearing corners)
+            steerAlongPath(unit, AI_WALK_SPEED * 0.86, ctx);
+            break;
+          } else {
+            // Holding tactical security near commander -> orient along commander's sector or threat
+            const watchPt: Vec2 = teamThreat ?? {
+              x: commander.position.x - Math.sin(commander.yaw) * 6.0,
+              z: commander.position.z - Math.cos(commander.yaw) * 6.0,
+            };
+            turnToward(unit, yawFromDelta(watchPt.x - unit.position.x, watchPt.z - unit.position.z), AI_TURN_RATE * 0.65, ctx.dt);
+          }
+        }
+      }
+
+      unit.velocity.x = 0;
+      unit.velocity.z = 0;
       break;
     }
 
@@ -930,17 +1105,30 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
       }
 
       const wp = unit.waypoints[0];
+      if (wp.id.startsWith('wp_regroup_')) {
+        manualHoldUnits.delete(unit.id);
+      }
 
       // Auto-open unlocked doors along normal movement paths unless this waypoint specifically stacks on that door
       openBlockingDoorIfNeeded(unit, wp.kind === 'stack_door' ? wp.doorId ?? null : null, ctx);
 
       if (unit.path.length === 0) {
-        unit.path = ctx.navGrid.findPath(
+        const avoidClosed = wp.kind === 'stack_door';
+        const p = ctx.navGrid.findPath(
           { x: unit.position.x, z: unit.position.z },
           { x: wp.x, z: wp.z },
           ctx.doors,
-          false
+          avoidClosed
         );
+        unit.path =
+          avoidClosed && p.length <= 1 && Math.hypot(wp.x - unit.position.x, wp.z - unit.position.z) > 2.5
+            ? ctx.navGrid.findPath(
+                { x: unit.position.x, z: unit.position.z },
+                { x: wp.x, z: wp.z },
+                ctx.doors,
+                false
+              )
+            : p;
         unit.pathIndex = 0;
       }
 
@@ -995,10 +1183,21 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
               unit.pathIndex = 0;
             }
           } else {
-            unit.aiState = 'HOLD_ANGLE';
-            unit.holdPos = { x: unit.position.x, z: unit.position.z };
-            unit.holdYaw = unit.yaw;
-            unit.path = [];
+            if (wp.id.startsWith('wp_regroup_')) {
+              // Regroup complete -> clear manual hold and resume bounding with commander
+              manualHoldUnits.delete(unit.id);
+              unit.aiState = 'IDLE';
+              unit.path = [];
+            } else {
+              // Manual Move/Hold order complete -> lock onto assigned position & cover angle until Regroup or new order!
+              manualHoldUnits.add(unit.id);
+              unit.aiState = 'HOLD_ANGLE';
+              unit.holdPos = { x: unit.position.x, z: unit.position.z };
+              unit.holdYaw = unit.yaw;
+              unit.alertTimer = 999;
+              unit.path = [];
+              emitRadioCallout(unit, 'Holding angle!', ctx);
+            }
           }
         }
       }
@@ -1071,17 +1270,16 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     case 'HOLD_ANGLE': {
       unit.velocity.x = 0;
       unit.velocity.z = 0;
-      unit.crouching =
-        unit.aiTrait === 'OFF-ANGLE' ||
-        (tacticalRole === 'ANCHOR' && isNearHalfCover(unit.position, ctx.colliders)) ||
-        (unit.aiSkillRating >= 60 && isNearHalfCover(unit.position, ctx.colliders));
+      // Stay standing near waist-high cover so AI eye height (1.56m) clears 1.12m desks to spot & shoot targets!
+      unit.crouching = unit.aiTrait === 'OFF-ANGLE' && !isNearHalfCover(unit.position, ctx.colliders);
       // Subtle scanning sweep on hold yaw so defenders watch doorways naturally
       const sweep = Math.sin(ctx.tick * 0.015 + unit.id.charCodeAt(unit.id.length - 1)) * 0.24;
       turnToward(unit, unit.holdYaw + sweep, AI_TURN_RATE * 0.55, ctx.dt);
 
       // Friendly squadmates do NOT stay frozen passively after breach-clear:
       // once their brief security hold expires, they bound forward toward active squad threats or follow the commander!
-      if (isFriendlyToPlayer && unit.waypoints.length === 0) {
+      // However, squadmates holding an explicit manual Move/Hold order stay put until Regroup ([Q]) or a new order.
+      if (isFriendlyToPlayer && unit.waypoints.length === 0 && !hasManualHold) {
         if (unit.alertTimer > 0) {
           unit.alertTimer -= ctx.dt;
         } else if (ctx.tick % 45 === (unit.id.charCodeAt(unit.id.length - 1) % 45)) {
@@ -1198,11 +1396,9 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
       }
 
       const invSpeed =
-        unit.aiTrait === 'POINTMAN' || tacticalRole === 'ROAMER'
-          ? AI_BREACH_SPEED * 1.04
-          : tacticalRole === 'FLANKER' || unit.aiSkillRating >= 60
-          ? AI_WALK_SPEED * 1.06
-          : AI_WALK_SPEED * 0.92;
+        tacticalRole === 'FLANKER' || unit.aiSkillRating >= 60
+          ? AI_WALK_SPEED * 0.96
+          : AI_WALK_SPEED * 0.88;
       const arrived = steerAlongPath(unit, invSpeed, ctx);
       if (arrived || unit.alertTimer <= 0) {
         unit.aiState = 'HOLD_ANGLE';
@@ -1245,17 +1441,23 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
           }
         }
 
-        // Active retreat to nearest cover block relative to threat direction when injured or reloading
-        if (needsCover && !shieldedNow) {
+        // Active cover seeking: injured/reloading units ALWAYS retreat to cover, and healthy bots caught
+        // in the open slide tactically into nearby cover (<4.8m) instead of standing exposed in hallways!
+        const wantsTacticalCover = needsCover || (!nearCover && !shieldedNow && (tacticalRole === 'ANCHOR' || isHighTier));
+        if (wantsTacticalCover && !shieldedNow) {
           let coverSpot = unitCoverTarget.get(unit.id) ?? null;
           if (!coverSpot || ctx.tick % 30 === 0) {
-            coverSpot = findBestCoverPosition(unit, threatPos, ctx);
-            if (coverSpot) {
+            const candidateCover = findBestCoverPosition(unit, threatPos, ctx);
+            const maxSlideDist = needsCover ? 7.8 : 4.8;
+            if (
+              candidateCover &&
+              Math.hypot(candidateCover.x - unit.position.x, candidateCover.z - unit.position.z) <= maxSlideDist
+            ) {
+              coverSpot = candidateCover;
               unitCoverTarget.set(unit.id, coverSpot);
-              if (injured) {
-                emitRadioCallout(unit, 'Taking cover!', ctx);
-              }
+              emitRadioCallout(unit, needsCover ? 'Taking cover!' : 'Holding angle!', ctx);
             } else {
+              coverSpot = null;
               unitCoverTarget.delete(unit.id);
             }
           }
@@ -1263,9 +1465,10 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
             const cdx = coverSpot.x - unit.position.x;
             const cdz = coverSpot.z - unit.position.z;
             const cdist = Math.hypot(cdx, cdz);
-            if (cdist > 0.35) {
-              unit.crouching = cdist < 1.1;
-              const retreatSpd = AI_WALK_SPEED * 1.08;
+            if (cdist > 0.38) {
+              // Stand to return suppressive fire while moving to cover unless actively reloading!
+              unit.crouching = unit.reloading;
+              const retreatSpd = needsCover ? AI_WALK_SPEED * 1.02 : AI_WALK_SPEED * 0.85;
               const sep = computeSeparationVector(unit, ctx.units);
               const mx = (cdx / cdist) * retreatSpd + sep.x * 1.1;
               const mz = (cdz / cdist) * retreatSpd + sep.z * 1.1;
@@ -1281,8 +1484,8 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
               unit.position.z = resolved.z;
               break;
             } else {
-              // Arrived behind cover -> duck low!
-              unit.crouching = true;
+              // Arrived behind cover -> duck only while reloading or between bursts, stand cleanly to shoot!
+              unit.crouching = unit.reloading || unit.burstPauseTimer > 0.15;
               unit.velocity.x = 0;
               unit.velocity.z = 0;
               break;
@@ -1292,39 +1495,32 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
           unitCoverTarget.delete(unit.id);
         }
 
-        if (unit.reloading || (injured && shieldedNow)) {
-          // Duck behind cover while reloading or recovering from heavy fire
+        // Always STAND UP to shoot over waist-high cover when actively bursting;
+        // only crouch behind cover while reloading or during burst-pause dips!
+        if (unit.reloading) {
           unit.crouching = true;
-        } else if (nearCover && (isHighTier || tacticalRole === 'ANCHOR' || unit.aiTrait === 'OFF-ANGLE' || unit.aiTrait === 'SHARPSHOOTER')) {
-          // Cover crouch-peek: stand to fire burst over waist-high cover, duck during burst pause!
-          unit.crouching = unit.burstPauseTimer > 0;
-        } else if (isHighTier || unit.aiTrait === 'OFF-ANGLE') {
-          // Open CQB crouch-peek cadence: dip briefly during burst transitions to break headshot line
-          unit.crouching = unit.burstPauseTimer > 0.14;
+        } else if (unit.burstPauseTimer > 0.15) {
+          unit.crouching = nearCover || isHighTier || tacticalRole === 'ANCHOR' || unit.aiTrait === 'OFF-ANGLE';
         } else {
-          unit.crouching = unit.burstTimer > 0 && !isFriendlyToPlayer;
+          unit.crouching = false;
         }
 
         const dist = Math.hypot(
           visibleEnemy.position.x - unit.position.x,
           visibleEnemy.position.z - unit.position.z
         );
-        const strafeBase = dist < 4.5 ? 1.65 : isHighTier ? 1.35 : 1.1;
+        // Stay anchored behind cover (tight peek micro-strafe) instead of drifting out into open fire;
+        // never suicidally charge straight down the center of a hallway!
+        const strafeBase = nearCover ? 0.45 : dist < 4.5 ? 1.35 : isHighTier ? 1.15 : 0.95;
         const strafeSpeed =
-          tacticalRole === 'FLANKER'
-            ? strafeBase * 1.45
-            : unit.aiTrait === 'SHARPSHOOTER'
-            ? strafeBase * 0.72
+          tacticalRole === 'FLANKER' && !nearCover
+            ? strafeBase * 1.25
+            : unit.aiTrait === 'SHARPSHOOTER' || tacticalRole === 'ANCHOR'
+            ? strafeBase * 0.65
             : strafeBase;
         const sideYaw = unit.yaw + (Math.PI / 2) * unit.peekOffsetSign;
-        let vx = -Math.sin(sideYaw) * strafeSpeed;
-        let vz = -Math.cos(sideYaw) * strafeSpeed;
-
-        // POINTMAN / ROAMER maintains aggressive forward pressure in close-mid CQB when healthy
-        if ((unit.aiTrait === 'POINTMAN' || tacticalRole === 'ROAMER') && !injured && dist > 3.2 && dist < 10.5 && !unit.reloading) {
-          vx += -Math.sin(unit.yaw) * 1.15;
-          vz += -Math.cos(unit.yaw) * 1.15;
-        }
+        const vx = -Math.sin(sideYaw) * strafeSpeed;
+        const vz = -Math.cos(sideYaw) * strafeSpeed;
 
         const sep = computeSeparationVector(unit, ctx.units);
         const desiredStepX = (vx + sep.x * 1.4) * ctx.dt;
@@ -1470,8 +1666,9 @@ function findBestVisibleEnemy(unit: UnitState, ctx: AIContext): UnitState | null
     const dist = Math.hypot(dx, dz);
     if (dist > bestDist || dist < 0.01) continue;
 
-    // 360 awareness at point-blank (<3.5m), otherwise FOV cone check
-    if (dist > 3.5) {
+    // 360 awareness at point-blank (6.0m normally, 10.0m when alerted/alarm active), otherwise 150-deg FOV cone
+    const sense360Dist = unit.alertTimer > 0 || ctx.objective.alarmTriggered ? 10.0 : 6.0;
+    if (dist > sense360Dist) {
       const dot = (dx * fwdX + dz * fwdZ) / dist;
       if (dot < AI_FOV_COS) continue;
     }
@@ -1505,16 +1702,16 @@ function fireBurstAtTarget(unit: UnitState, target: UnitState, ctx: AIContext): 
   }
 
   if (unit.burstTimer <= 0) {
-    // Start a controlled 2-3 shot burst (tighter cadence for OPERATIVE/ELITE)
+    // Start a lively 3-5 round tactical burst
     const skillNorm = Math.max(0, Math.min(1, unit.aiSkillRating / 100));
-    unit.burstTimer = 0.26 + ctx.rand() * (0.22 - skillNorm * 0.05);
+    unit.burstTimer = 0.38 + ctx.rand() * (0.24 - skillNorm * 0.04);
     unit.peekOffsetSign = ctx.rand() > 0.5 ? 1 : -1;
   }
 
   unit.burstTimer -= ctx.dt;
   if (unit.burstTimer <= 0) {
     const skillNorm = Math.max(0, Math.min(1, unit.aiSkillRating / 100));
-    unit.burstPauseTimer = Math.max(0.22, 0.42 - skillNorm * 0.14 + ctx.rand() * 0.28);
+    unit.burstPauseTimer = Math.max(0.20, 0.36 - skillNorm * 0.10 + ctx.rand() * 0.14);
     return;
   }
 

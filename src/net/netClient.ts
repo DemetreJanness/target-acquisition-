@@ -370,7 +370,8 @@ export class NetClient {
   }
 
   /**
-   * Fetches all active servers from the Master/Host HTTP directory (`GET /api/servers`).
+   * Fetches ONLY genuine live servers from the Host HTTP directory (`GET /api/servers`).
+   * Never returns mock/fake fallback servers.
    */
   public async refreshServerList(): Promise<ServerListing[]> {
     this.state.fetchingServers = true;
@@ -382,7 +383,7 @@ export class NetClient {
       const res = await fetch(`${this.getHttpBaseUrl()}/api/servers`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { rooms?: ServerListing[] };
-      this.state.availableServers = data.rooms ?? [];
+      this.state.availableServers = Array.isArray(data.rooms) ? data.rooms : [];
       if (this.state.status !== 'connected') {
         this.state.rttMs = Math.max(1, Math.round(performance.now() - t0));
       }
@@ -390,11 +391,16 @@ export class NetClient {
       this.onStateChanged?.();
       return this.state.availableServers;
     } catch {
+      this.state.availableServers = [];
       this.state.fetchingServers = false;
       this.state.lastError = `Host unreachable at ${this.state.hostAddress} (run npm run server)`;
       this.onStateChanged?.();
       return [];
     }
+  }
+
+  public fetchServerList(): Promise<ServerListing[]> {
+    return this.refreshServerList();
   }
 
   private getActiveAccountSub(): string | null {

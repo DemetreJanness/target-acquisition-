@@ -10,6 +10,8 @@ import type { WeaponId } from '../sim/weapons';
 export class TacticalAudio {
   private ctx: AudioContext | null = null;
   private masterBus: GainNode | null = null;
+  private outputGain: GainNode | null = null;
+  private masterVolume = 0.8;
   private noiseBuffer: AudioBuffer | null = null;
   private activeWeaponId: WeaponId = 'carbine';
 
@@ -46,9 +48,10 @@ export class TacticalAudio {
       compressor.release.value = 0.12;
 
       const master = this.ctx.createGain();
-      master.gain.value = 0.85;
+      master.gain.value = this.masterVolume * 0.85;
       compressor.connect(master);
       master.connect(this.ctx.destination);
+      this.outputGain = master;
 
       this.masterBus = this.ctx.createGain();
       this.masterBus.gain.value = 1.0;
@@ -58,6 +61,15 @@ export class TacticalAudio {
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
+    }
+  }
+
+  public setMasterVolume(volume: number): void {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.8));
+    this.masterVolume = clamped;
+    this.muted = clamped <= 0.001;
+    if (this.outputGain && this.ctx) {
+      this.outputGain.gain.setTargetAtTime(clamped * 0.85, this.ctx.currentTime, 0.02);
     }
   }
 

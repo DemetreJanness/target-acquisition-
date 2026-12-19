@@ -8,9 +8,10 @@ import {
 import {
   findVaultableCoverAhead,
   forwardFromYawPitch,
+  getDoorInteractionAABB,
   getUnitEyePos,
   hasLineOfSight,
-  raycastAimedDoor,
+  raycastAABB,
   raycastAimedSoftWall,
   raycastHitscan,
   resolveCircleWorldCollision,
@@ -115,6 +116,9 @@ export class TacticalSimulation {
   private goCodePulseTimer = 0;
   private contextualPrompt: string | null = null;
   private aimedDoorId: string | null = null;
+  private aimedDoorLabel: string | null = null;
+  private aimedDoorDist: number | null = null;
+  private aimedPoint: Vec2 | null = null;
   private aimedSoftWallId: string | null = null;
   private blackoutTimer = 0;
   private spectatorCooldown = 0;
@@ -197,6 +201,9 @@ export class TacticalSimulation {
     this.goCodeActiveCount = 0;
     this.goCodePulseTimer = 0;
     this.aimedDoorId = null;
+    this.aimedDoorLabel = null;
+    this.aimedDoorDist = null;
+    this.aimedPoint = null;
     this.aimedSoftWallId = null;
     this.blackoutTimer = 0;
     this.spectatorCooldown = 0;
@@ -386,9 +393,10 @@ export class TacticalSimulation {
       });
     }
 
-    // Select player's AI squadmates by default for quick Top-Down planning
+    // Select first AI squadmate individually by default (NOT grouped!) so player can split-stack doors effortlessly
     this.commanderId = 'u_p_0';
-    this.selectedUnitIds = this.squads[0].memberIds.filter((id) => id !== this.commanderId);
+    const initialMates = this.squads[0].memberIds.filter((id) => id !== this.commanderId);
+    this.selectedUnitIds = initialMates[0] ? [initialMates[0]] : [];
 
     // Spawn Defending Squads
     let defCursor = 0;
@@ -817,6 +825,8 @@ export class TacticalSimulation {
       flashbangs: params.isPlayerControlled || params.role === 'breacher' ? 2 : 0,
       smokes: params.isPlayerControlled || params.role === 'breacher' ? 2 : 0,
       lean: 0,
+      ads: false,
+      adsBlend: 0,
       adrenalineTimer: 0,
       hostageFollowingId: null,
       hostageRescued: false,
@@ -840,6 +850,7 @@ export class TacticalSimulation {
       waypoints: [],
       path: [],
       pathIndex: 0,
+      hasManualOrder: false,
       targetUnitId: null,
       stackedDoorId: null,
       stackSlotIndex: 0,
@@ -865,7 +876,7 @@ export class TacticalSimulation {
 
   // ==================== TACTICAL PLANNING API (TOP-DOWN & FPS) ====================
 
-  public selectUnits(mode: 'all' | 'mate1' | 'mate2' | 'unit', unitId?: string): void {
+  public selectUnits(mode: 'all' | 'mate1' | 'mate2' | 'mate3' | 'unit', unitId?: string): void {
     const playerSquad = this.squads[0];
     if (!playerSquad) return;
     const mates = playerSquad.memberIds.filter((id) => id !== this.commanderId);
@@ -876,12 +887,85 @@ export class TacticalSimulation {
       this.selectedUnitIds = mates[0] ? [mates[0]] : [];
     } else if (mode === 'mate2') {
       this.selectedUnitIds = mates[1] ? [mates[1]] : [];
+    } else if (mode === 'mate3') {
+      this.selectedUnitIds = mates[2] ? [mates[2]] : [];
     } else if (mode === 'unit' && unitId) {
       const target = this.units.find((u) => u.id === unitId && u.faction === this.playerFaction);
       if (target && !target.isPlayerControlled) {
         this.selectedUnitIds = [target.id];
       }
     }
+  }
+
+  public selectUnit(id: string | 'all'): void {
+    if (id === 'all') {
+      this.selectUnits('all');
+    } else {
+      this.selectUnits('unit', id);
+    }
+  }
+
+  /**
+   * Slot-based squadmate selection: 0 = 'all', 1 = 1st AI mate, 2 = 2nd AI mate, 3 = 3rd AI mate.
+   */
+  public selectSquadmateBySlot(slot: number): void {
+    const playerSquad = this.squads[0];
+    if (!playerSquad) return;
+    const mates = playerSquad.memberIds.filter((id) => id !== this.commanderId);
+    if (slot === 0) {
+      this.selectedUnitIds = [...mates];
+      return;
+    }
+    const idx = slot - 1;
+    if (idx >= 0 && idx < mates.length) {
+      this.selectedUnitIds = [mates[idx]];
+    }
+  }
+
+  /**
+   * Cycles selection cleanly through living individual AI squadmates (1 -> 2 -> ... -> ALL -> 1).
+   */
+  public cycleSelectedSquadmate(): void {
+    const playerSquad = this.squads[0];
+    if (!playerSquad) return;
+    const livingMates = playerSquad.memberIds.filter((id) => {
+      if (id === this.commanderId) return false;
+      const u = this.units.find((unit) => unit.id === id);
+      return Boolean(u && u.alive);
+    });
+    if (livingMates.length === 0) {
+      this.selectedUnitIds = [];
+      return;
+    }
+    if (livingMates.length === 1) {
+      this.selectedUnitIds = [livingMates[0]];
+      return;
+    }
+    const isAllSelected =
+      this.selectedUnitIds.length >= livingMates.length &&
+      livingMates.every((id) => this.selectedUnitIds.includes(id));
+    if (isAllSelected) {
+      this.selectedUnitIds = [livingMates[0]];
+      return;
+    }
+    const curIdx = livingMates.findIndex((id) => this.selectedUnitIds.includes(id));
+    if (curIdx < 0) {
+      this.selectedUnitIds = [livingMates[0]];
+    } else if (curIdx + 1 < livingMates.length) {
+      this.selectedUnitIds = [livingMates[curIdx + 1]];
+    } else {
+      this.selectedUnitIds = [...livingMates];
+    }
+  }
+
+  private getSelectedUnitIdValue(): string | 'all' {
+    const playerSquad = this.squads[0];
+    if (!playerSquad) return 'all';
+    const mates = playerSquad.memberIds.filter((id) => id !== this.commanderId);
+    if (mates.length === 0) return 'all';
+    if (this.selectedUnitIds.length === 1) return this.selectedUnitIds[0];
+    if (this.selectedUnitIds.length >= mates.length) return 'all';
+    return this.selectedUnitIds[0] ?? 'all';
   }
 
   public issueMoveWaypoint(worldPos: Vec2, chainShift: boolean, holdForGoCode = false): void {
@@ -896,6 +980,7 @@ export class TacticalSimulation {
       { x: 0, z: 1.05 },
     ];
 
+    const cmd = this.getCommander();
     for (let i = 0; i < targets.length; i++) {
       const u = targets[i];
       const off = targets.length > 1 ? offsets[i % offsets.length] : { x: 0, z: 0 };
@@ -914,6 +999,10 @@ export class TacticalSimulation {
         holdForGoCode,
         reached: false,
       };
+
+      u.hasManualOrder = true;
+      u.holdPos = { x: goal.x, z: goal.z };
+      if (cmd) u.holdYaw = cmd.yaw;
 
       if (!chainShift) {
         u.waypoints = [wp];
@@ -943,6 +1032,9 @@ export class TacticalSimulation {
     const targets = this.getSelectedAIUnits();
     if (targets.length === 0) return;
 
+    for (const u of targets) {
+      u.hasManualOrder = true;
+    }
     assignStackUpOrder(targets, door, this.doors, this.navGrid, chainShift);
     this.squads[0].goCodePending = true;
   }
@@ -954,11 +1046,17 @@ export class TacticalSimulation {
       u.path = [];
       u.pathIndex = 0;
       u.stackedDoorId = null;
+      u.hasManualOrder = false;
       if (u.alive) u.aiState = 'IDLE';
     }
   }
 
   public triggerGoCode(): void {
+    for (const u of this.units) {
+      if (u.alive && u.faction === this.playerFaction && u.stackedDoorId) {
+        u.hasManualOrder = false;
+      }
+    }
     const affected = executeGoCodeForFaction(
       this.playerFaction,
       this.units,
@@ -996,6 +1094,7 @@ export class TacticalSimulation {
         this.activeColliders,
         this.doors
       );
+      m.hasManualOrder = false;
       m.stackedDoorId = null;
       m.waypoints = [
         {
@@ -1028,10 +1127,101 @@ export class TacticalSimulation {
       (u) => u.alive && !u.isPlayerControlled && this.selectedUnitIds.includes(u.id)
     );
     if (list.length > 0) return list;
-    // Fallback to all living player squadmates if none explicitly selected
-    return this.units.filter(
+    // Fallback to first living player squadmate if selected unit went down
+    const fallback = this.units.find(
       (u) => u.alive && !u.isPlayerControlled && u.squadId === this.squads[0]?.id
     );
+    if (fallback) {
+      this.selectedUnitIds = [fallback.id];
+      return [fallback];
+    }
+    return [];
+  }
+
+  /**
+   * True 28m Line-of-Sight door & floor/cover aiming for FPS tactical squad orders.
+   * Ignores the aimed door itself so closed doors across courtyards/lobbies can be targeted cleanly,
+   * while checking LOS against walls and other closed doors.
+   */
+  private getAimedDoorAndPoint(
+    eye: Vec3,
+    aimDir: Vec3
+  ): { door: DoorState | null; doorDist: number | null; aimedPoint: Vec2 | null } {
+    const maxRange = 28.0;
+
+    // 1. Distance to nearest blocking wall/cover collider
+    let wallDist = maxRange;
+    for (let i = 0; i < this.activeColliders.length; i++) {
+      const c = this.activeColliders[i];
+      if (!c.blocksSight && !c.blocksMovement) continue;
+      const t = raycastAABB(eye, aimDir, c, wallDist);
+      if (t !== null && t < wallDist) {
+        wallDist = t;
+      }
+    }
+
+    // 2. Find nearest door intersected by aim ray within LOS (ignoring candidate door itself)
+    let bestDoor: DoorState | null = null;
+    let bestDoorDist = wallDist + 0.35;
+    for (let i = 0; i < this.doors.length; i++) {
+      const d = this.doors[i];
+      const box = getDoorInteractionAABB(d);
+      const t = raycastAABB(eye, aimDir, box, Math.min(maxRange, bestDoorDist));
+      if (t !== null && t < bestDoorDist) {
+        const hitPt: Vec3 = {
+          x: eye.x + aimDir.x * Math.max(0.05, t - 0.15),
+          y: Math.max(0.25, Math.min(d.height - 0.1, eye.y + aimDir.y * t)),
+          z: eye.z + aimDir.z * Math.max(0.05, t - 0.15),
+        };
+        const otherDoors = this.doors.filter((od) => od.id !== d.id);
+        if (hasLineOfSight(eye, hitPt, this.activeColliders, otherDoors)) {
+          bestDoorDist = t;
+          bestDoor = d;
+        }
+      }
+    }
+
+    if (bestDoor) {
+      return {
+        door: bestDoor,
+        doorDist: Math.round(bestDoorDist * 10) / 10,
+        aimedPoint: null,
+      };
+    }
+
+    // 3. No door aimed -> compute walkable floor/cover LOS point up to 28m for [F] Move & Hold
+    let floorDist = maxRange + 1;
+    if (aimDir.y < -0.02) {
+      const tf = -eye.y / aimDir.y;
+      if (tf >= 0.8 && tf <= maxRange) {
+        floorDist = tf;
+      }
+    }
+
+    const hitWallBeforeFloor = wallDist < floorDist && wallDist < maxRange;
+    const hitT = hitWallBeforeFloor ? Math.max(0.8, wallDist - 0.55) : floorDist;
+    if (hitT <= maxRange) {
+      const rawPt: Vec2 = {
+        x: eye.x + aimDir.x * hitT,
+        z: eye.z + aimDir.z * hitT,
+      };
+      const safePt = resolveCircleWorldCollision(
+        rawPt,
+        0.42,
+        this.activeColliders,
+        this.doors
+      );
+      return {
+        door: null,
+        doorDist: null,
+        aimedPoint: {
+          x: Math.round(safePt.x * 100) / 100,
+          z: Math.round(safePt.z * 100) / 100,
+        },
+      };
+    }
+
+    return { door: null, doorDist: null, aimedPoint: null };
   }
 
   /**
@@ -1591,6 +1781,8 @@ export class TacticalSimulation {
   private updatePlayerCommander(intent: InputIntent, mode: 'topdown' | 'fps', dt: number): void {
     const cmd = this.getCommander();
     if (!cmd.alive) {
+      cmd.ads = false;
+      cmd.adsBlend = 0;
       this.contextualPrompt = 'COMMANDER DOWN — PRESS [F5] TO RESET OR [TAB] FOR OVERVIEW';
       this.aimedDoorId = null;
       return;
@@ -1706,6 +1898,7 @@ export class TacticalSimulation {
               !cmd.crouching &&
               intent.moveForward > 0.2 &&
               !intent.fireHeld &&
+              !intent.adsHeld &&
               cmd.grounded;
             cmd.stance = !cmd.grounded
               ? 'airborne'
@@ -1715,15 +1908,28 @@ export class TacticalSimulation {
                   ? 'sprinting'
                   : 'standing';
 
+            // Update Right-Click ADS / Tactical Zoom state before speed & spread calculations
+            const adsCanHold =
+              !cmd.sprinting && cmd.slideTimer <= 0 && cmd.vaultTimer <= 0 && !cmd.reloading;
+            const adsActive = Boolean(intent.adsHeld) && adsCanHold;
+            cmd.ads = adsActive;
+            const prevAdsBlend = Number.isFinite(cmd.adsBlend) ? (cmd.adsBlend as number) : 0;
+            const adsInRate = cmd.weaponId === 'sniper' ? 5.2 : 7.5;
+            cmd.adsBlend = adsActive
+              ? Math.min(1, prevAdsBlend + dt * adsInRate)
+              : Math.max(0, prevAdsBlend - dt * 9.0);
+
             const baseSpeed = cmd.crouching
               ? PLAYER_CROUCH_SPEED
               : cmd.sprinting
                 ? PLAYER_SPRINT_SPEED
                 : PLAYER_WALK_SPEED;
             const adrenalineMult = cmd.adrenalineTimer > 0 ? 1.14 : 1.0;
+            const adsSpeedMult = 1 - 0.25 * cmd.adsBlend;
             const speed =
               (cmd.carryingObjective ? baseSpeed * BAG_CARRY_MULTIPLIER : baseSpeed) *
-              adrenalineMult;
+              adrenalineMult *
+              adsSpeedMult;
 
             let mx = fwd.x * intent.moveForward + right.x * intent.moveRight;
             let mz = fwd.z * intent.moveForward + right.z * intent.moveRight;
@@ -1749,14 +1955,23 @@ export class TacticalSimulation {
         }
       }
 
-      // Dynamic CS-style weapon spread based on equipped WeaponSpec
+      // Ensure ADS smoothly cancels during slide or vault frames
+      if (cmd.slideTimer > 0 || cmd.vaultTimer > 0) {
+        cmd.ads = false;
+        const prevAdsBlend = Number.isFinite(cmd.adsBlend) ? (cmd.adsBlend as number) : 0;
+        cmd.adsBlend = Math.max(0, prevAdsBlend - dt * 9.0);
+      }
+
+      // Dynamic CS-style weapon spread based on equipped WeaponSpec + ADS tightening
       const wSpec = getWeapon(cmd.weaponId);
+      const adsBlend = Number.isFinite(cmd.adsBlend) ? (cmd.adsBlend as number) : 0;
       const moveSpeed = Math.hypot(cmd.velocity.x, cmd.velocity.z);
       const baseSpread = cmd.crouching ? wSpec.baseSpread * 0.55 : wSpec.baseSpread;
       const airSpread = !cmd.grounded ? 0.024 : 0;
       const moveSpread = (moveSpeed / PLAYER_SPRINT_SPEED) * 0.022 * wSpec.moveSpreadMult;
       const burstSpread = Math.min(0.028, cmd.shotsFiredBurst * 0.0045);
-      cmd.spreadRad = baseSpread + moveSpread + burstSpread + airSpread;
+      const rawSpread = baseSpread + moveSpread + burstSpread + airSpread;
+      cmd.spreadRad = adsBlend > 0.1 ? rawSpread * (1 - 0.6 * adsBlend) : rawSpread;
 
       if (cmd.blindedTimer > 0) {
         cmd.blindedTimer = Math.max(0, cmd.blindedTimer - dt);
@@ -1804,10 +2019,11 @@ export class TacticalSimulation {
             cmd.pitch + cmd.recoilPitch + jitterPitch
           );
           cmd.shotsFiredBurst = Math.min(8, cmd.shotsFiredBurst + 1);
-          // Crisp controllable vertical recoil kick scaled by equipped weapon
-          const rKick = wSpec.recoilPitch;
+          // Crisp controllable vertical recoil kick scaled by equipped weapon & ADS stabilization
+          const adsRecoilMult = adsBlend > 0.1 ? 1 - 0.35 * adsBlend : 1.0;
+          const rKick = wSpec.recoilPitch * adsRecoilMult;
           cmd.recoilPitch = Math.min(0.11, cmd.recoilPitch + (cmd.crouching ? rKick * 0.72 : rKick));
-          cmd.recoilYaw += (this.rand() - 0.5) * 0.009;
+          cmd.recoilYaw += (this.rand() - 0.5) * 0.009 * adsRecoilMult;
         } else if (cmd.reserveAmmo > 0) {
           cmd.reloading = true;
           cmd.reloadTimer = cmd.reloadDuration;
@@ -1815,11 +2031,16 @@ export class TacticalSimulation {
         }
       }
 
-      // Contextual Door, Soft Wall, Hostage, Normie & Objective detection
+      // Contextual Long-Range (28m LOS) Door, Floor Point, Soft Wall, Hostage, Normie & Objective detection
       const eye = this.getEffectiveEyePos(cmd);
       const aimDir = forwardFromYawPitch(cmd.yaw, cmd.pitch);
-      const aimedDoor = raycastAimedDoor(eye, aimDir, 4.4, this.activeColliders, this.doors);
+      const aimResult = this.getAimedDoorAndPoint(eye, aimDir);
+      const aimedDoor = aimResult.door;
       this.aimedDoorId = aimedDoor ? aimedDoor.id : null;
+      this.aimedDoorLabel = aimedDoor ? aimedDoor.label : null;
+      this.aimedDoorDist = aimResult.doorDist;
+      this.aimedPoint = aimResult.aimedPoint;
+      const canManuallyToggleDoor = aimedDoor !== null && (aimResult.doorDist ?? 99) <= 2.6;
 
       const aimedSoftWall = raycastAimedSoftWall(eye, aimDir, 3.2, this.activeColliders, this.doors);
       this.aimedSoftWallId = aimedSoftWall ? aimedSoftWall.id : null;
@@ -1880,6 +2101,12 @@ export class TacticalSimulation {
           ) < 2.2
       );
 
+      const selectedTargets = this.getSelectedAIUnits();
+      const selectedLabel =
+        selectedTargets.length > 1
+          ? 'SQUAD'
+          : selectedTargets[0]?.callsign ?? 'SQUAD';
+
       if (nearbyHostage) {
         this.contextualPrompt =
           nearbyHostage.hostageFollowingId === cmd.id
@@ -1898,19 +2125,21 @@ export class TacticalSimulation {
               ? `${nearbyNormie.callsign} SECURED`
               : `[E] SECURE ${nearbyNormie.callsign} (+8 ENFORCER MORAL)`
             : `[E] INTIMIDATE ${nearbyNormie.callsign} DOWN (DELAY ALARM)`;
-      } else if (cmd.carryingObjective && aimedDoor) {
-        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK UP  |  [G] GO-CODE`;
+      } else if (cmd.carryingObjective && canManuallyToggleDoor && aimedDoor) {
+        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK ${selectedLabel}  |  [G] GO-CODE`;
       } else if (cmd.carryingObjective) {
         this.contextualPrompt = '[E] DROP VAULT BAG  |  SPRINT TO GREEN EXTRACTION BAY';
+      } else if (canManuallyToggleDoor && aimedDoor) {
+        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK ${selectedLabel}  |  [G] GO-CODE`;
       } else if (aimedDoor) {
-        this.contextualPrompt = `[E] ${aimedDoor.isOpen ? 'CLOSE' : 'OPEN'} ${aimedDoor.label}  |  [F] STACK UP  |  [G] GO-CODE`;
+        this.contextualPrompt = `[F] STACK ${selectedLabel} → ${aimedDoor.label} (${Math.round(aimResult.doorDist ?? 0)}m)  |  [G] GO-CODE`;
       } else if (vaultPrompt) {
         this.contextualPrompt = '[SPACE] VAULT COVER';
       } else {
         this.contextualPrompt = null;
       }
 
-      // [E] Interact: Hostage Escort, Vault Bag, Soft Wall Breach, Normie Secure/Intimidate, or Door
+      // [E] Interact: Hostage Escort, Vault Bag, Soft Wall Breach, Normie Secure/Intimidate, or Close-Range Door (<= 2.6m)
       if (intent.interactPressed) {
         if (nearbyHostage) {
           nearbyHostage.hostageFollowingId =
@@ -1936,22 +2165,26 @@ export class TacticalSimulation {
             this.awardCash(250);
             this.moralStanding.applyShift(+8, `Secured ${nearbyNormie.callsign}`, this.tick);
           }
-        } else if (aimedDoor) {
+        } else if (canManuallyToggleDoor && aimedDoor) {
           this.toggleDoorManual(aimedDoor, cmd);
         } else if (cmd.carryingObjective) {
           this.dropObjective(cmd);
         }
       }
 
-      // [F] Contextual Squad Command: Stack Up on aimed door (or move/clear aimed room)
-      if (intent.squadOrderPressed) {
+      // [F] Point-and-Direct Squad Command: Stack ONLY selected squadmate(s) on aimed door (up to 28m LOS),
+      // OR Move & Hold Angle at aimed floor/cover point!
+      if (intent.squadOrderPressed && selectedTargets.length > 0) {
         if (aimedDoor) {
-          const mates = this.units.filter(
-            (u) => u.alive && u.squadId === cmd.squadId && !u.isPlayerControlled
-          );
-          assignStackUpOrder(mates, aimedDoor, this.doors, this.navGrid, false);
+          for (const u of selectedTargets) {
+            u.hasManualOrder = true;
+          }
+          assignStackUpOrder(selectedTargets, aimedDoor, this.doors, this.navGrid, false);
           this.squads[0].goCodePending = true;
-          this.pushAudio('go_code', cmd.position, 0.5);
+          this.pushAudio('go_code', cmd.position, 0.55);
+        } else if (this.aimedPoint) {
+          this.issueMoveWaypoint(this.aimedPoint, false, false);
+          this.pushAudio('go_code', cmd.position, 0.45);
         }
       }
     } else {
@@ -1959,8 +2192,13 @@ export class TacticalSimulation {
       cmd.velocity.x = 0;
       cmd.velocity.z = 0;
       cmd.sprinting = false;
+      cmd.ads = false;
+      cmd.adsBlend = 0;
       this.contextualPrompt = null;
       this.aimedDoorId = null;
+      this.aimedDoorLabel = null;
+      this.aimedDoorDist = null;
+      this.aimedPoint = null;
       this.aimedSoftWallId = null;
     }
   }
@@ -2089,6 +2327,25 @@ export class TacticalSimulation {
             this.moralStanding.applyShift(-12, `Injured Hostage (${victim.callsign})`, this.tick);
           }
 
+          // Make living non-player combatants immediately snap toward & shoot back at attackers!
+          if (!victim.isPlayerControlled && !isCivilian && victim.health > 0) {
+            victim.lastSeenTargetPos = { x: shooter.position.x, z: shooter.position.z };
+            victim.investigatePos = { x: shooter.position.x, z: shooter.position.z };
+            victim.targetUnitId = shooter.id;
+            victim.holdYaw = Math.atan2(
+              -(shooter.position.x - victim.position.x),
+              -(shooter.position.z - victim.position.z)
+            );
+            victim.alertTimer = Math.max(victim.alertTimer, 10.0);
+            victim.reactionTimer = Math.min(
+              victim.reactionTimer > 0 ? victim.reactionTimer : 0.18,
+              0.18
+            );
+            if (victim.aiState === 'IDLE' || victim.aiState === 'HOLD_ANGLE') {
+              victim.aiState = 'ALERT_INVESTIGATE';
+            }
+          }
+
           if (victim.health <= 0) {
             victim.alive = false;
             victim.aiState = 'DEAD';
@@ -2194,7 +2451,7 @@ export class TacticalSimulation {
     this.pushAudio(
       shooter.isPlayerControlled ? 'gunshot_player' : 'gunshot_ai',
       shooter.position,
-      shooter.isPlayerControlled ? 1.0 : 0.72
+      shooter.isPlayerControlled ? 1.0 : 0.88
     );
 
     notifyAIOfSound(
@@ -2464,6 +2721,16 @@ export class TacticalSimulation {
       this.pushAudio('reload', cmd.position, 0.85);
     }
 
+    // Right-Click ADS / Zoom in Hot Pursuit Gunner seat
+    const gunnerAdsActive =
+      this.chase.seat === 'gunner' && Boolean(intent.adsHeld) && !cmd.reloading;
+    cmd.ads = gunnerAdsActive;
+    const prevAdsBlend = Number.isFinite(cmd.adsBlend) ? (cmd.adsBlend as number) : 0;
+    const adsInRate = cmd.weaponId === 'sniper' ? 5.2 : 7.5;
+    cmd.adsBlend = gunnerAdsActive
+      ? Math.min(1, prevAdsBlend + dt * adsInRate)
+      : Math.max(0, prevAdsBlend - dt * 9.0);
+
     const res = stepGetawayChase(
       this.chase,
       intent,
@@ -2694,6 +2961,7 @@ export class TacticalSimulation {
       playerFaction: this.playerFaction,
       commanderId: this.commanderId,
       selectedUnitIds: [...this.selectedUnitIds],
+      selectedUnitId: this.getSelectedUnitIdValue(),
       units: this.units,
       squads: this.squads,
       doors: this.doors,
@@ -2711,6 +2979,9 @@ export class TacticalSimulation {
       goCodePulseTimer: this.goCodePulseTimer,
       contextualPrompt: this.contextualPrompt,
       aimedDoorId: this.aimedDoorId,
+      aimedDoorLabel: this.aimedDoorLabel,
+      aimedDoorDist: this.aimedDoorDist,
+      aimedPoint: this.aimedPoint ? { ...this.aimedPoint } : null,
       playerHitMarker: { ...this.playerHitMarker },
       breachedWallIds: this.activeColliders.filter((c) => c.breached).map((c) => c.id),
       aimedSoftWallId: this.aimedSoftWallId,
@@ -2721,6 +2992,8 @@ export class TacticalSimulation {
       smokes: this.smokes,
       playerBlindedTimer: cmd.blindedTimer,
       playerLean: cmd.lean,
+      playerAds: Boolean(cmd.ads),
+      playerAdsBlend: Number.isFinite(cmd.adsBlend) ? (cmd.adsBlend as number) : 0,
       playerAdrenalineTimer: cmd.adrenalineTimer,
       playerSmokes: cmd.smokes,
       roundSummary: this.roundSummary ? { ...this.roundSummary } : null,

@@ -13,6 +13,7 @@ export class CameraController {
 
   private topDownTarget = new THREE.Vector3(0, 0, 2);
   private topDownHeight = 36;
+  private baseFov = 74;
   private currentEyeY = 1.56;
   private currentRoll = 0;
   private currentLean = 0;
@@ -84,12 +85,21 @@ export class CameraController {
         );
       }
     } else {
-      this.camera.fov = 74;
+      this.camera.fov = this.baseFov;
       this.camera.updateProjectionMatrix();
       this.weaponRig.visible = true;
       if (cmd) {
         this.currentEyeY = cmd.crouching ? 1.0 : 1.56;
       }
+    }
+  }
+
+  public setBaseFov(fov: number): void {
+    const clamped = Math.max(65, Math.min(100, Number.isFinite(fov) ? fov : 74));
+    this.baseFov = clamped;
+    if (this.mode === 'fps') {
+      this.camera.fov = clamped;
+      this.camera.updateProjectionMatrix();
     }
   }
 
@@ -298,12 +308,16 @@ export class CameraController {
         return;
       }
 
-      // Gunner seat: rock-steady gyro-stabilized 360-degree roof mount with weapon viewmodel!
+      // Gunner seat: rock-steady gyro-stabilized 360-degree roof mount with Right-Click ADS Zoom (76° -> 44°)!
       this.chaseCamInitialized = false;
       this.weaponRig.visible = true;
-      const targetGunnerFov = 70;
-      if (Math.abs(this.camera.fov - targetGunnerFov) > 0.1) {
-        this.camera.fov += (targetGunnerFov - this.camera.fov) * Math.min(1, dt * 12);
+      const rawGunnerAds = Number.isFinite(snapshot.playerAdsBlend)
+        ? (snapshot.playerAdsBlend as number)
+        : (cmd?.adsBlend ?? 0);
+      const gunnerAds = Number.isFinite(rawGunnerAds) ? Math.max(0, Math.min(1, rawGunnerAds)) : 0;
+      const targetGunnerFov = 76 + (44 - 76) * gunnerAds;
+      if (Math.abs(this.camera.fov - targetGunnerFov) > 0.05) {
+        this.camera.fov += (targetGunnerFov - this.camera.fov) * Math.min(1, dt * 14);
         this.camera.updateProjectionMatrix();
       }
       this.camera.up.set(0, 1, 0);
@@ -314,10 +328,18 @@ export class CameraController {
       this.camera.rotation.x = cmd ? cmd.pitch + cmd.recoilPitch * 0.35 : 0;
       this.camera.rotation.z = 0;
 
-      const targetKick = cmd && cmd.fireCooldown > 0.06 ? 0.044 : 0;
+      const targetKick = cmd && cmd.fireCooldown > 0.06 ? 0.044 * (1 - 0.5 * gunnerAds) : 0;
       this.recoilKickZ += (targetKick - this.recoilKickZ) * Math.min(1, dt * 28);
-      const rumble = snapshot.chase.cameraShake > 0 ? Math.sin(snapshot.timeSeconds * 42) * snapshot.chase.cameraShake * 0.006 : 0;
-      this.weaponRig.position.set(rumble, cmd?.reloading ? -0.09 : 0, this.recoilKickZ);
+      const rumbleScale = 1 - 0.75 * gunnerAds;
+      const rumble =
+        snapshot.chase.cameraShake > 0
+          ? Math.sin(snapshot.timeSeconds * 42) * snapshot.chase.cameraShake * 0.006 * rumbleScale
+          : 0;
+      this.weaponRig.position.set(
+        rumble - gunnerAds * 0.12,
+        (cmd?.reloading ? -0.09 : 0) + gunnerAds * 0.04,
+        this.recoilKickZ
+      );
       this.weaponRig.rotation.x = cmd?.reloading ? -0.45 : (cmd ? cmd.recoilPitch * 0.45 : 0);
       return;
     }
@@ -339,7 +361,22 @@ export class CameraController {
     }
 
     if (!cmd) return;
-    this.weaponRig.visible = cmd.alive;
+
+    // Right-Click ADS / Tactical Zoom (74° -> 46° standard, 74° -> 22° AWP Marksman scope!)
+    const rawAds = Number.isFinite(snapshot.playerAdsBlend)
+      ? (snapshot.playerAdsBlend as number)
+      : (cmd.adsBlend ?? 0);
+    const adsBlend = cmd.alive && Number.isFinite(rawAds) ? Math.max(0, Math.min(1, rawAds)) : 0;
+    const isSniper = cmd.weaponId === 'sniper';
+    const adsTargetFov = isSniper ? 22 : 46;
+    const targetFov = this.baseFov + (adsTargetFov - this.baseFov) * adsBlend;
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 16);
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Hide greybox viewmodel while scoped into the AWP overlay so sight picture stays crystal clear
+    this.weaponRig.visible = cmd.alive && !(isSniper && adsBlend > 0.55);
 
     const baseEye = cmd.alive
       ? cmd.stance === 'sliding'
@@ -378,12 +415,17 @@ export class CameraController {
     this.currentRoll += (targetRoll - this.currentRoll) * Math.min(1, dt * 14);
     this.camera.rotation.z = this.currentRoll;
 
-    // Subtle procedural weapon kick & reload tilt
-    const targetKick = cmd.fireCooldown > 0.06 ? 0.048 : 0;
+    // Subtle procedural weapon kick, ADS center-pull & 75% head-bob/sway dampening while ADS
+    const bobScale = 1 - 0.75 * adsBlend;
+    const targetKick = cmd.fireCooldown > 0.06 ? 0.048 * (1 - 0.4 * adsBlend) : 0;
     this.recoilKickZ += (targetKick - this.recoilKickZ) * Math.min(1, dt * 26);
     const speed = Math.hypot(cmd.velocity.x, cmd.velocity.z);
-    const bob = speed > 0.2 ? Math.sin(snapshot.timeSeconds * 11) * 0.008 : 0;
-    this.weaponRig.position.set(0, bob - (cmd.reloading ? 0.09 : 0), this.recoilKickZ);
-    this.weaponRig.rotation.x = cmd.reloading ? -0.45 : cmd.recoilPitch * 0.65;
+    const bob = speed > 0.2 ? Math.sin(snapshot.timeSeconds * 11) * 0.008 * bobScale : 0;
+    this.weaponRig.position.set(
+      -0.14 * adsBlend,
+      bob + 0.045 * adsBlend - (cmd.reloading ? 0.09 : 0),
+      this.recoilKickZ
+    );
+    this.weaponRig.rotation.x = cmd.reloading ? -0.45 : cmd.recoilPitch * 0.65 * bobScale;
   }
 }
