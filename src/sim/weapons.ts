@@ -1,4 +1,12 @@
-export type WeaponId = 'pistol' | 'smg' | 'shotgun' | 'carbine' | 'sniper';
+export type WeaponId =
+  | 'pistol'
+  | 'deagle'
+  | 'smg'
+  | 'p90'
+  | 'shotgun'
+  | 'carbine'
+  | 'lmg'
+  | 'sniper';
 
 export interface WeaponSpec {
   id: WeaponId;
@@ -16,6 +24,7 @@ export interface WeaponSpec {
   baseSpread: number;
   moveSpreadMult: number;
   recoilPitch: number;
+  moveSpeedMult?: number;
   breachesDoorsAndSoftWalls: boolean;
   penetratesSoftCover: boolean;
   penetrationDamageMult: number;
@@ -44,6 +53,27 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     penetrationDamageMult: 0,
     description: 'Razor-sharp sidearm with 1-tap headshots and tight strafe accuracy.',
   },
+  deagle: {
+    id: 'deagle',
+    name: 'D-50 HAND CANNON',
+    category: 'SIDEARM',
+    price: 700,
+    magSize: 7,
+    reserveAmmo: 35,
+    fireInterval: 0.34,
+    reloadDuration: 1.55,
+    bodyDamage: 68,
+    headDamage: 135,
+    pellets: 1,
+    pelletSpread: 0,
+    baseSpread: 0.0022,
+    moveSpreadMult: 0.72,
+    recoilPitch: 0.036,
+    breachesDoorsAndSoftWalls: false,
+    penetratesSoftCover: true,
+    penetrationDamageMult: 0.6,
+    description: 'Heavy 7-rd hand cannon. High impact & penetrates soft walls.',
+  },
   smg: {
     id: 'smg',
     name: 'MP5-SD',
@@ -64,6 +94,27 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     penetratesSoftCover: false,
     penetrationDamageMult: 0,
     description: 'Suppressed 880 RPM CQB shredder built for slide-breaching.',
+  },
+  p90: {
+    id: 'p90',
+    name: 'P90-TR PDW',
+    category: 'PDW',
+    price: 2100,
+    magSize: 50,
+    reserveAmmo: 150,
+    fireInterval: 0.066,
+    reloadDuration: 2.05,
+    bodyDamage: 25,
+    headDamage: 88,
+    pellets: 1,
+    pelletSpread: 0,
+    baseSpread: 0.0038,
+    moveSpreadMult: 0.25,
+    recoilPitch: 0.0068,
+    breachesDoorsAndSoftWalls: false,
+    penetratesSoftCover: false,
+    penetrationDamageMult: 0,
+    description: '50-rd 900 RPM PDW with ultra-tight moving accuracy for fast CQB.',
   },
   shotgun: {
     id: 'shotgun',
@@ -106,6 +157,28 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     penetratesSoftCover: true,
     penetrationDamageMult: 0.55,
     description: 'Crisp tactical 5.56 rifle. Wall-bangs soft walls & wooden doors.',
+  },
+  lmg: {
+    id: 'lmg',
+    name: 'M249 SAW',
+    category: 'LMG',
+    price: 3800,
+    magSize: 100,
+    reserveAmmo: 200,
+    fireInterval: 0.088,
+    reloadDuration: 3.4,
+    bodyDamage: 34,
+    headDamage: 104,
+    pellets: 1,
+    pelletSpread: 0,
+    baseSpread: 0.0055,
+    moveSpreadMult: 1.35,
+    recoilPitch: 0.0145,
+    moveSpeedMult: 0.86,
+    breachesDoorsAndSoftWalls: false,
+    penetratesSoftCover: true,
+    penetrationDamageMult: 0.72,
+    description: '100-rd belt-fed LMG. Heavy penetration & lane suppression.',
   },
   sniper: {
     id: 'sniper',

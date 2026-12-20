@@ -1542,27 +1542,48 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     const cz = (c.minZ + c.maxZ) / 2;
 
     if (c.kind === 'van') {
+      // Stylized low-poly parked getaway muscle coupe matching the Hot Pursuit escape car!
       const vanGroup = new THREE.Group();
-      vanGroup.position.set(cx, cy, cz);
-      const vanBody = addScaledBox(vanGroup, w, h, d, 0, 0, 0, vanBodyMat);
+      vanGroup.position.set(cx, 0, cz);
+      const carW = Math.min(w, 2.25);
+      const carL = Math.min(d, 4.75);
+      const vanBody = addScaledBox(vanGroup, carW, 0.62, carL, 0, 0.64, 0, vanBodyMat);
       staticVanMesh = vanBody;
-      addScaledBox(vanGroup, w * 0.86, 0.55, 0.12, 0, 0.35, -d / 2 - 0.02, windshieldMat, {
+      // Sculpted sloped hood + fastback tinted cabin + rear lip spoiler
+      const hood = addScaledBox(vanGroup, carW * 0.88, 0.2, carL * 0.34, 0, 0.96, -carL * 0.27, vanBodyMat, {
         edges: null,
       });
-      addScaledBox(vanGroup, 0.45, 0.25, 0.12, -w * 0.32, -0.35, -d / 2 - 0.03, vanLightMat, {
+      hood.rotation.x = 0.08;
+      addScaledBox(vanGroup, carW * 0.84, 0.56, carL * 0.44, 0, 1.24, 0.18, windshieldMat, {
+        edges: null,
+      });
+      addScaledBox(vanGroup, carW * 0.8, 0.12, carL * 0.34, 0, 1.54, 0.2, vanBodyMat, {
+        edges: null,
+      });
+      addScaledBox(vanGroup, carW * 0.94, 0.1, 0.32, 0, 1.16, carL * 0.46, capMat, {
+        edges: null,
+      });
+      // Headlights & roof extraction beacon (light up bright green when OnGetawayTriggered fires)
+      addScaledBox(vanGroup, 0.48, 0.18, 0.12, -carW * 0.33, 0.68, -carL * 0.5 - 0.02, vanLightMat, {
         edges: null,
         cast: false,
       });
-      addScaledBox(vanGroup, 0.45, 0.25, 0.12, w * 0.32, -0.35, -d / 2 - 0.03, vanLightMat, {
+      addScaledBox(vanGroup, 0.48, 0.18, 0.12, carW * 0.33, 0.68, -carL * 0.5 - 0.02, vanLightMat, {
         edges: null,
         cast: false,
       });
-      addScaledBox(vanGroup, 0.9, 0.22, 0.5, 0, h / 2 + 0.12, 0, vanBeaconMat, {
+      addScaledBox(vanGroup, 0.85, 0.16, 0.4, 0, 1.66, 0.15, vanBeaconMat, {
         edges: null,
       });
+      // 4 static wheels
+      for (const sx of [-carW * 0.49, carW * 0.49]) {
+        for (const sz of [-carL * 0.31, carL * 0.31]) {
+          addScaledBox(vanGroup, 0.28, 0.66, 0.66, sx, 0.33, sz, capMat, { edges: null });
+        }
+      }
       staticVanMesh.userData.vanGroup = vanGroup;
       root.add(vanGroup);
-      addContactAO(w, d, cx, cz, 0.8);
+      addContactAO(carW, carL, cx, cz, 0.85);
       continue;
     }
 
@@ -2071,30 +2092,64 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   vaultBagOuterRing.position.set(map.objectiveSpawn.x, 0.038, map.objectiveSpawn.z);
   root.add(vaultBagOuterRing);
 
-  // 7. Dynamic M2 Hot Pursuit Vehicles (Getaway Van + Order Interceptor Cruisers + Normie Traffic)
+  // 7. Dynamic M2 Hot Pursuit Stylized Low-Poly Vehicles
+  //    (Getaway Fastback Coupe + Enforcer Interceptor Cruisers + Varied Normie Commuter Traffic)
   const vehicleGroup = new THREE.Group();
   root.add(vehicleGroup);
 
-  const vehWheelGeo = trackGeo(new THREE.BoxGeometry(0.34, 0.58, 0.76));
-  const vehWheelMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.85, metalness: 0.1 })
+  // Shared cylindrical tire + silver alloy rim + visible rotating spoke geometries
+  const vehTireGeo = trackGeo(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 14));
+  vehTireGeo.rotateZ(Math.PI / 2);
+  const vehRimGeo = trackGeo(new THREE.CylinderGeometry(0.21, 0.21, 0.3, 10));
+  vehRimGeo.rotateZ(Math.PI / 2);
+  const vehSpokeGeo = trackGeo(new THREE.BoxGeometry(0.315, 0.34, 0.06));
+  const vehBeamGeo = trackGeo(new THREE.PlaneGeometry(2.1, 8.2));
+  vehBeamGeo.rotateX(-Math.PI / 2);
+
+  // Shared glowing floor navigation chevron geometry (Roadblock passable gap + CQB Extraction guide)
+  const guideChevronGeo = trackGeo(new THREE.ConeGeometry(0.7, 1.35, 3));
+  guideChevronGeo.rotateX(-Math.PI / 2); // Tip points along -Z on the floor
+
+  const vehTireMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x0b0f17, roughness: 0.9, metalness: 0.08 })
+  );
+  const vehRimMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.22, metalness: 0.88 })
+  );
+  const vehTrimDarkMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.55, metalness: 0.35 })
+  );
+  const vehChromeMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.18, metalness: 0.92 })
+  );
+  const vehBullbarMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.68 })
   );
   const vehCabMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.35, metalness: 0.25 })
+    new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.32, metalness: 0.22 })
   );
   const vehHeadlightMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xfef9c3,
       emissive: 0xfef08a,
-      emissiveIntensity: 2.1,
+      emissiveIntensity: 2.3,
       roughness: 0.1,
+    })
+  );
+  const vehHeadlightBeamMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfef9c3,
+      transparent: true,
+      opacity: 0.11,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
     })
   );
   const vehTaillightMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xef4444,
       emissive: 0xef4444,
-      emissiveIntensity: 1.8,
+      emissiveIntensity: 1.9,
       roughness: 0.15,
     })
   );
@@ -2106,26 +2161,161 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       roughness: 0.2,
     })
   );
-  const nosFlameGeo = trackGeo(new THREE.ConeGeometry(0.24, 1.5, 8));
+  const nosFlameGeo = trackGeo(new THREE.ConeGeometry(0.24, 1.7, 8));
   nosFlameGeo.rotateX(Math.PI / 2);
+  const nosCoreGeo = trackGeo(new THREE.ConeGeometry(0.13, 1.15, 8));
+  nosCoreGeo.rotateX(Math.PI / 2);
   const nosFlameMat = trackMat(
     new THREE.MeshBasicMaterial({
-      color: 0x7dd3fc,
+      color: 0x38bdf8,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.9,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     })
   );
+  const nosCoreMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfdba74,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  const gapGuideMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x4ade80,
+      transparent: true,
+      opacity: 0.82,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  const extractChevronMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x22c55e,
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+
+  // Subtle glowing green floor directional chevrons guiding players from rear building exit -> Extraction Bay
+  const ezCenterX = (ez.minX + ez.maxX) * 0.5;
+  const ezCenterZ = (ez.minZ + ez.maxZ) * 0.5;
+  let nearestExitDoor = map.doors[0];
+  let bestExitDist = Infinity;
+  for (const d of map.doors) {
+    if (!d.isExterior) continue;
+    const dist = Math.hypot(d.centerPos.x - ezCenterX, d.centerPos.z - ezCenterZ);
+    if (dist < bestExitDist) {
+      bestExitDist = dist;
+      nearestExitDoor = d;
+    }
+  }
+  const extractGuideChevrons: THREE.Mesh[] = [];
+  if (nearestExitDoor && bestExitDist > 2.2) {
+    const startX = nearestExitDoor.centerPos.x;
+    const startZ = nearestExitDoor.centerPos.z;
+    const dx = ezCenterX - startX;
+    const dz = ezCenterZ - startZ;
+    const steps = Math.min(5, Math.max(3, Math.floor(bestExitDist / 2.2)));
+    const guideYaw = Math.atan2(-dx, -dz);
+    for (let i = 1; i <= steps; i++) {
+      const frac = i / (steps + 1);
+      const chev = new THREE.Mesh(guideChevronGeo, extractChevronMat);
+      chev.scale.set(0.75, 0.08, 0.75);
+      chev.position.set(startX + dx * frac, 0.032, startZ + dz * frac);
+      chev.rotation.y = guideYaw;
+      root.add(chev);
+      extractGuideChevrons.push(chev);
+    }
+  }
+
+  // Helper: creates a crisp rotating wheel assembly (tire + silver alloy rim + cross-spoke)
+  const createWheelAssembly = (): { steerPivot: THREE.Group; spinGroup: THREE.Group } => {
+    const steerPivot = new THREE.Group();
+    const spinGroup = new THREE.Group();
+    const tire = new THREE.Mesh(vehTireGeo, vehTireMat);
+    tire.castShadow = true;
+    tire.receiveShadow = true;
+    const rim = new THREE.Mesh(vehRimGeo, vehRimMat);
+    const spokeA = new THREE.Mesh(vehSpokeGeo, vehTrimDarkMat);
+    const spokeB = new THREE.Mesh(vehSpokeGeo, vehTrimDarkMat);
+    spokeB.rotation.x = Math.PI / 2;
+    spinGroup.add(tire, rim, spokeA, spokeB);
+    steerPivot.add(spinGroup);
+    return { steerPivot, spinGroup };
+  };
+
+  // Helper: populates an aggressive Enforcer Police Interceptor silhouette (used for both chasers & roadblocks!)
+  const populatePoliceInterceptor = (
+    chassis: THREE.Group,
+    w: number,
+    l: number,
+    bodyMat: THREE.Material,
+    sirenL: THREE.Material,
+    sirenR: THREE.Material,
+    taillightMat: THREE.Material,
+    includeHeadlightBeams: boolean
+  ): void => {
+    // Low muscular cruiser lower hull + side skirts
+    addScaledBox(chassis, w, 0.56, l * 0.96, 0, 0.58, 0, bodyMat);
+    addScaledBox(chassis, w + 0.06, 0.14, l * 0.62, 0, 0.34, 0.02, vehTrimDarkMat, { edges: null });
+    // White Enforcer patrol side doors & roof livery panels
+    addScaledBox(chassis, w + 0.03, 0.44, l * 0.38, 0, 0.62, 0.04, vehCabMat, { edges: null });
+    // Sloped hood + rear trunk deck
+    const hood = addScaledBox(chassis, w * 0.9, 0.18, l * 0.3, 0, 0.88, -l * 0.3, bodyMat, {
+      edges: null,
+    });
+    hood.rotation.x = 0.06;
+    addScaledBox(chassis, w * 0.9, 0.16, l * 0.24, 0, 0.87, l * 0.34, bodyMat, { edges: null });
+    // Dark tinted greenhouse cabin + crisp white roof cap
+    addScaledBox(chassis, w * 0.84, 0.46, l * 0.44, 0, 1.12, 0.08, windshieldMat, { edges: null });
+    addScaledBox(chassis, w * 0.78, 0.1, l * 0.34, 0, 1.38, 0.09, vehCabMat, { edges: null });
+    // Heavy front steel push-bar / bullbar
+    addScaledBox(chassis, w * 0.62, 0.1, 0.16, 0, 0.74, -l * 0.52, vehBullbarMat, { edges: null });
+    addScaledBox(chassis, w * 0.66, 0.12, 0.18, 0, 0.48, -l * 0.53, vehBullbarMat, { edges: null });
+    for (const bx of [-w * 0.22, w * 0.22]) {
+      addScaledBox(chassis, 0.11, 0.46, 0.18, bx, 0.6, -l * 0.52, vehBullbarMat, { edges: null });
+    }
+    // Roof-mounted red/blue LED lightbar housing
+    addScaledBox(chassis, 1.24, 0.08, 0.32, 0, 1.46, 0.06, vehTrimDarkMat, { edges: null });
+    addScaledBox(chassis, 0.54, 0.16, 0.26, -0.32, 1.54, 0.06, sirenL, { edges: null, cast: false });
+    addScaledBox(chassis, 0.54, 0.16, 0.26, 0.32, 1.54, 0.06, sirenR, { edges: null, cast: false });
+    // Bright headlights & red taillights
+    for (const sx of [-w * 0.35, w * 0.35]) {
+      addScaledBox(chassis, 0.38, 0.16, 0.1, sx, 0.66, -l * 0.49, vehHeadlightMat, {
+        edges: null,
+        cast: false,
+      });
+      addScaledBox(chassis, 0.42, 0.16, 0.1, sx, 0.68, l * 0.49, taillightMat, {
+        edges: null,
+        cast: false,
+      });
+    }
+    if (includeHeadlightBeams) {
+      const beam = new THREE.Mesh(vehBeamGeo, vehHeadlightBeamMat);
+      beam.position.set(0, 0.05, -l * 0.5 - 4.0);
+      chassis.add(beam);
+    }
+  };
 
   const vehicleMeshes = new Map<
     string,
     {
       root: THREE.Group;
       chassis: THREE.Group;
-      frontWheels: THREE.Mesh[];
-      nosFlames: THREE.Mesh[];
+      frontWheelPivots: THREE.Group[];
+      wheelSpinners: THREE.Group[];
+      wheelSpinAngle: number;
+      nosFlames: THREE.Group[];
       bodyMat: THREE.MeshStandardMaterial;
+      taillightMat: THREE.MeshStandardMaterial;
       baseColor: number;
       sirenLeft?: THREE.MeshStandardMaterial;
       sirenRight?: THREE.MeshStandardMaterial;
@@ -2142,110 +2332,194 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     g.add(chassis);
 
     const ownedVehicleMats: THREE.Material[] = [];
-    const isVan = v.kind === 'getaway_van';
+    const isPlayerCar = v.kind === 'getaway_van';
     const isCiv = v.kind === 'civilian_traffic';
+
+    // Deterministic civilian traffic body style & warm yellow-amber Normie shade
+    let idHash = 0;
+    for (let i = 0; i < v.id.length; i++) idHash = (idHash * 31 + v.id.charCodeAt(i)) >>> 0;
+    const civColors = [0xeab308, 0xfacc15, 0xd97706];
     const baseColor = isCiv
-      ? 0xeab308
-      : isVan
+      ? civColors[idHash % civColors.length]
+      : isPlayerCar
         ? v.faction === 'order'
           ? 0x1d4ed8
           : 0xb91c1c
-        : 0x2563eb;
+        : 0x1d4ed8;
+
     const bodyMat = new THREE.MeshStandardMaterial({
       color: baseColor,
-      roughness: 0.36,
-      metalness: 0.34,
+      roughness: isPlayerCar ? 0.26 : 0.36,
+      metalness: isPlayerCar ? 0.48 : 0.34,
     });
-    ownedVehicleMats.push(bodyMat);
+    const taillightMat = vehTaillightMat.clone();
+    ownedVehicleMats.push(bodyMat, taillightMat);
 
-    const bodyH = isVan ? 1.72 : 1.08;
-    addScaledBox(chassis, v.width, bodyH, v.length, 0, bodyH / 2 + 0.25, 0, bodyMat);
+    const w = v.width;
+    const l = v.length;
 
-    addScaledBox(
-      chassis,
-      v.width * 0.84,
-      0.45,
-      0.14,
-      0,
-      bodyH - 0.15,
-      -v.length / 2 - 0.02,
-      windshieldMat,
-      { edges: null }
-    );
-
-    for (const sx of [-v.width * 0.34, v.width * 0.34]) {
-      addScaledBox(chassis, 0.36, 0.2, 0.1, sx, 0.72, -v.length / 2 - 0.03, vehHeadlightMat, {
-        edges: null,
-        cast: false,
-      });
-      addScaledBox(chassis, 0.38, 0.18, 0.1, sx, 0.72, v.length / 2 + 0.03, vehTaillightMat, {
-        edges: null,
-        cast: false,
-      });
-    }
-
-    const frontWheels: THREE.Mesh[] = [];
-    for (const sx of [-v.width * 0.5, v.width * 0.5]) {
-      for (const sz of [-v.length * 0.32, v.length * 0.32]) {
-        const wh = new THREE.Mesh(vehWheelGeo, vehWheelMat);
-        wh.position.set(sx, 0.29, sz);
-        wh.castShadow = true;
-        wh.receiveShadow = true;
-        g.add(wh);
-        if (sz < 0) frontWheels.push(wh);
+    // 4 distinct cylindrical tires + silver alloy rims + rotating spokes
+    const frontWheelPivots: THREE.Group[] = [];
+    const wheelSpinners: THREE.Group[] = [];
+    for (const sx of [-w * 0.49, w * 0.49]) {
+      for (const sz of [-l * 0.31, l * 0.31]) {
+        const wh = createWheelAssembly();
+        wh.steerPivot.position.set(sx, 0.36, sz);
+        g.add(wh.steerPivot);
+        wheelSpinners.push(wh.spinGroup);
+        if (sz < 0) frontWheelPivots.push(wh.steerPivot);
       }
     }
 
     let sirenLeft: THREE.MeshStandardMaterial | undefined;
     let sirenRight: THREE.MeshStandardMaterial | undefined;
-    const nosFlames: THREE.Mesh[] = [];
+    const nosFlames: THREE.Group[] = [];
 
-    if (isVan) {
-      addScaledBox(chassis, 0.85, 0.22, 0.45, 0, bodyH + 0.36, 0.2, vehBeaconGreenMat, {
+    if (isPlayerCar) {
+      // 1. Sleek Stylized Tactical Muscle / Fastback Coupe
+      // Wide muscular lower chassis + front carbon splitter + side rocker skirts
+      addScaledBox(chassis, w * 1.02, 0.56, l * 0.96, 0, 0.62, 0, bodyMat);
+      addScaledBox(chassis, w * 1.06, 0.12, 0.55, 0, 0.34, -l * 0.48, vehTrimDarkMat, { edges: null });
+      addScaledBox(chassis, w * 1.05, 0.14, l * 0.58, 0, 0.34, 0.02, vehTrimDarkMat, { edges: null });
+      // Sculpted sloped front hood + dark intake cowl scoop
+      const hood = addScaledBox(chassis, w * 0.9, 0.18, l * 0.35, 0, 0.93, -l * 0.27, bodyMat, {
         edges: null,
       });
-      for (const sx of [-0.55, 0.55]) {
-        const fl = new THREE.Mesh(nosFlameGeo, nosFlameMat);
-        fl.position.set(sx, 0.42, v.length / 2 + 0.7);
-        fl.visible = false;
-        chassis.add(fl);
-        nosFlames.push(fl);
+      hood.rotation.x = 0.09;
+      addScaledBox(chassis, w * 0.38, 0.1, l * 0.18, 0, 1.03, -l * 0.24, vehTrimDarkMat, {
+        edges: null,
+      });
+      // Dark tinted fastback greenhouse cabin + sloped windshield + painted roof cap
+      addScaledBox(chassis, w * 0.84, 0.48, l * 0.42, 0, 1.16, 0.18, windshieldMat, { edges: null });
+      const frontGlass = addScaledBox(
+        chassis,
+        w * 0.82,
+        0.44,
+        0.16,
+        0,
+        1.14,
+        -l * 0.04,
+        windshieldMat,
+        { edges: null }
+      );
+      frontGlass.rotation.x = -0.45;
+      const rearSlope = addScaledBox(
+        chassis,
+        w * 0.82,
+        0.12,
+        l * 0.28,
+        0,
+        1.16,
+        l * 0.34,
+        windshieldMat,
+        { edges: null }
+      );
+      rearSlope.rotation.x = 0.34;
+      addScaledBox(chassis, w * 0.8, 0.1, l * 0.3, 0, 1.43, 0.16, bodyMat, { edges: null });
+      // Green roof extraction beacon bar
+      addScaledBox(chassis, 0.82, 0.12, 0.28, 0, 1.53, 0.16, vehBeaconGreenMat, {
+        edges: null,
+        cast: false,
+      });
+      // Aggressive rear deck lip spoiler on twin uprights
+      addScaledBox(chassis, w * 0.96, 0.09, 0.34, 0, 1.18, l * 0.45, vehTrimDarkMat, { edges: null });
+      addScaledBox(chassis, 0.1, 0.26, 0.2, -w * 0.34, 1.03, l * 0.44, vehTrimDarkMat, { edges: null });
+      addScaledBox(chassis, 0.1, 0.26, 0.2, w * 0.34, 1.03, l * 0.44, vehTrimDarkMat, { edges: null });
+      // Dual emissive LED headlights + subtle forward asphalt light beam
+      for (const sx of [-w * 0.35, w * 0.35]) {
+        addScaledBox(chassis, 0.46, 0.15, 0.1, sx, 0.68, -l * 0.49, vehHeadlightMat, {
+          edges: null,
+          cast: false,
+        });
+      }
+      const beam = new THREE.Mesh(vehBeamGeo, vehHeadlightBeamMat);
+      beam.position.set(0, 0.05, -l * 0.5 - 4.1);
+      chassis.add(beam);
+      // Wide glowing red LED full-width brake lightbar across rear fascia
+      addScaledBox(chassis, w * 0.88, 0.16, 0.1, 0, 0.72, l * 0.49, taillightMat, {
+        edges: null,
+        cast: false,
+      });
+      // Rear diffuser + twin chrome exhaust tips + layered cyan/amber NOS flame cones
+      addScaledBox(chassis, w * 0.84, 0.2, 0.16, 0, 0.42, l * 0.49, vehTrimDarkMat, { edges: null });
+      for (const sx of [-0.52, 0.52]) {
+        addScaledBox(chassis, 0.22, 0.16, 0.22, sx, 0.4, l * 0.52, vehChromeMat, { edges: null });
+        const flameGrp = new THREE.Group();
+        const outerFl = new THREE.Mesh(nosFlameGeo, nosFlameMat);
+        const innerFl = new THREE.Mesh(nosCoreGeo, nosCoreMat);
+        innerFl.position.z = -0.22;
+        flameGrp.add(outerFl, innerFl);
+        flameGrp.position.set(sx, 0.4, l * 0.54 + 0.72);
+        flameGrp.visible = false;
+        chassis.add(flameGrp);
+        nosFlames.push(flameGrp);
       }
     } else if (isCiv) {
-      addScaledBox(chassis, v.width * 0.82, 0.52, v.length * 0.5, 0, bodyH + 0.48, 0.08, vehCabMat);
-    } else {
-      addScaledBox(chassis, v.width * 0.82, 0.55, v.length * 0.48, 0, bodyH + 0.5, 0.1, vehCabMat);
+      // 3. Varied Normie Commuter Traffic Silhouettes (Sedan / SUV / Van)
+      const civStyle = idHash % 3;
+      // Front & rear dark bumpers
+      addScaledBox(chassis, w * 1.02, 0.2, 0.2, 0, 0.42, -l * 0.48, vehTrimDarkMat, { edges: null });
+      addScaledBox(chassis, w * 1.02, 0.2, 0.2, 0, 0.42, l * 0.48, vehTrimDarkMat, { edges: null });
 
+      if (civStyle === 0) {
+        // Commuter Sedan
+        addScaledBox(chassis, w, 0.56, l * 0.94, 0, 0.62, 0, bodyMat);
+        addScaledBox(chassis, w * 0.86, 0.48, l * 0.46, 0, 1.12, 0.08, windshieldMat, { edges: null });
+        addScaledBox(chassis, w * 0.82, 0.1, l * 0.36, 0, 1.38, 0.08, bodyMat, { edges: null });
+      } else if (civStyle === 1) {
+        // Compact Urban SUV with roof rails
+        addScaledBox(chassis, w, 0.68, l * 0.94, 0, 0.68, 0, bodyMat);
+        addScaledBox(chassis, w * 0.88, 0.56, l * 0.62, 0, 1.26, 0.24, windshieldMat, { edges: null });
+        addScaledBox(chassis, w * 0.86, 0.12, l * 0.56, 0, 1.56, 0.24, bodyMat, { edges: null });
+        for (const rx of [-w * 0.36, w * 0.36]) {
+          addScaledBox(chassis, 0.07, 0.07, l * 0.5, rx, 1.65, 0.24, vehTrimDarkMat, { edges: null });
+        }
+      } else {
+        // Boxy Normie Delivery/Commuter Van
+        addScaledBox(chassis, w, 0.78, l * 0.94, 0, 0.74, 0, bodyMat);
+        addScaledBox(chassis, w * 0.92, 0.52, l * 0.78, 0, 1.34, 0.08, windshieldMat, { edges: null });
+        addScaledBox(chassis, w * 0.92, 0.2, l * 0.78, 0, 1.64, 0.08, vehCabMat, { edges: null });
+      }
+
+      // Warm front headlights & bright red rear taillights (high visibility at speed!)
+      for (const sx of [-w * 0.34, w * 0.34]) {
+        addScaledBox(chassis, 0.36, 0.18, 0.1, sx, 0.68, -l * 0.48, vehHeadlightMat, {
+          edges: null,
+          cast: false,
+        });
+        addScaledBox(chassis, 0.4, 0.2, 0.1, sx, 0.7, l * 0.48, taillightMat, {
+          edges: null,
+          cast: false,
+        });
+      }
+    } else {
+      // 2. Aggressive Enforcer Police Interceptor Cruiser
       sirenLeft = new THREE.MeshStandardMaterial({
         color: 0xef4444,
         emissive: 0xef4444,
-        emissiveIntensity: 2.2,
+        emissiveIntensity: 2.4,
         roughness: 0.15,
       });
       sirenRight = new THREE.MeshStandardMaterial({
         color: 0x3b82f6,
         emissive: 0x38bdf8,
-        emissiveIntensity: 2.2,
+        emissiveIntensity: 2.4,
         roughness: 0.15,
       });
       ownedVehicleMats.push(sirenLeft, sirenRight);
-      addScaledBox(chassis, 0.55, 0.18, 0.26, -0.34, bodyH + 0.86, 0.05, sirenLeft, {
-        edges: null,
-        cast: false,
-      });
-      addScaledBox(chassis, 0.55, 0.18, 0.26, 0.34, bodyH + 0.86, 0.05, sirenRight, {
-        edges: null,
-        cast: false,
-      });
+      populatePoliceInterceptor(chassis, w, l, bodyMat, sirenLeft, sirenRight, taillightMat, true);
     }
 
     vehicleGroup.add(g);
     entry = {
       root: g,
       chassis,
-      frontWheels,
+      frontWheelPivots,
+      wheelSpinners,
+      wheelSpinAngle: 0,
       nosFlames,
       bodyMat,
+      taillightMat,
       baseColor,
       sirenLeft,
       sirenRight,
@@ -2258,12 +2532,27 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   // Scratch colors for smooth alarm ceiling light strobe modulation (zero per-frame allocations)
   const baseInteriorLightColor = new THREE.Color(atmosphere.interiorLightColor);
   const alarmStrobeRed = new THREE.Color(0xef4444);
+  let lastUpdateTime = 0;
 
   const update = (snapshot: MatchSnapshot, hoveredDoorId: string | null, time: number): void => {
+    const dt = lastUpdateTime > 0 ? Math.min(0.05, Math.max(0.001, time - lastUpdateTime)) : 0.016;
+    lastUpdateTime = time;
     const blackout = snapshot.blackoutTimer > 0;
     const alarmActive = snapshot.objective.alarmTriggered && !snapshot.objective.extracted;
     const graphicsRig = scene.userData?.graphicsRig as GraphicsSceneRig | undefined;
     const isLowQuality = graphicsRig?.getQuality() === 'low';
+
+    // Pulse CQB Extraction directional floor chevrons (subtle normally, bright when bag grabbed / alarm!)
+    const carryingOrAlarm = Boolean(snapshot.objective.carrierId) || alarmActive;
+    extractChevronMat.opacity = snapshot.chase.active
+      ? 0
+      : carryingOrAlarm
+        ? 0.55 + 0.35 * Math.sin(time * 6.5)
+        : 0.22 + 0.12 * Math.sin(time * 2.8);
+    for (let i = 0; i < extractGuideChevrons.length; i++) {
+      const wave = 0.72 + 0.18 * Math.sin(time * 6.0 - i * 0.9);
+      extractGuideChevrons[i].scale.set(wave, 0.08, wave);
+    }
 
     // Track active focus point for skybox centering & tight shadow frustum tracking
     const chaseVan = snapshot.chase.active
@@ -2443,17 +2732,32 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
           const cg = new THREE.Group();
           cg.position.set(cr.x, 0, cr.z);
           cg.rotation.y = cr.yaw;
-          addScaledBox(cg, 2.1, 1.05, 4.5, 0, 0.78, 0, rbCruiserMat);
-          addScaledBox(cg, 1.75, 0.52, 2.1, 0, 1.54, 0.1, vehCabMat);
-          addScaledBox(cg, 0.55, 0.18, 0.26, -0.34, 1.88, 0.05, sirenL, {
-            edges: null,
-            cast: false,
-          });
-          addScaledBox(cg, 0.55, 0.18, 0.26, 0.34, 1.88, 0.05, sirenR, {
-            edges: null,
-            cast: false,
-          });
+          populatePoliceInterceptor(cg, 2.1, 4.5, rbCruiserMat, sirenL, sirenR, vehTaillightMat, false);
+          for (const sx of [-1.02, 1.02]) {
+            for (const sz of [-1.38, 1.38]) {
+              const wh = createWheelAssembly();
+              wh.steerPivot.position.set(sx, 0.36, sz);
+              cg.add(wh.steerPivot);
+            }
+          }
           grp.add(cg);
+        }
+        // Bright glowing green floor chevron lane guide right through the passable roadblock gap!
+        const gapCx = (rbEntry.gapMinX + rbEntry.gapMaxX) * 0.5;
+        const gapW = Math.max(2.2, rbEntry.gapMaxX - rbEntry.gapMinX - 0.8);
+        for (const dz of [24, 15, 6, -4]) {
+          const chev = new THREE.Mesh(guideChevronGeo, gapGuideMat);
+          chev.scale.set(Math.min(2.6, gapW * 0.42), 0.1, 2.2);
+          chev.position.set(gapCx, 0.055, rbEntry.z + dz);
+          grp.add(chev);
+        }
+        // Glowing green side lane edge strips framing the safe passable gap
+        for (const gx of [rbEntry.gapMinX + 0.25, rbEntry.gapMaxX - 0.25]) {
+          addScaledBox(grp, 0.22, 0.06, 28, gx, 0.04, rbEntry.z + 10, extractionGlowMat, {
+            edges: null,
+            cast: false,
+            receive: false,
+          });
         }
         const sl = rbEntry.spikeLane;
         const spikeMesh = addScaledBox(
@@ -2567,7 +2871,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
-    // Sync dynamic pursuit vehicles
+    // Sync dynamic pursuit vehicles (smooth wheel spin, gentle planted body roll, brake & NOS flare)
     const activeVehIds = new Set<string>();
     for (const v of snapshot.chase.vehicles) {
       activeVehIds.add(v.id);
@@ -2575,15 +2879,31 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       vm.root.visible = snapshot.chase.active;
       vm.root.position.set(v.position.x, v.position.y, v.position.z);
       vm.root.rotation.y = v.yaw;
-      vm.chassis.rotation.z = v.bodyRoll;
-      vm.chassis.rotation.x = v.bodyPitch;
-      for (const fw of vm.frontWheels) {
-        fw.rotation.y = v.steerAngle;
+      // Gentle, planted chassis roll & pitch (damped so turns feel weighty, never wobbly)
+      const clampedRoll = Math.max(-0.14, Math.min(0.14, v.bodyRoll * 0.65));
+      const clampedPitch = Math.max(-0.1, Math.min(0.1, v.bodyPitch * 0.6));
+      vm.chassis.rotation.z = clampedRoll;
+      vm.chassis.rotation.x = clampedPitch;
+
+      // Steer front wheel pivots around Y & spin all 4 cylindrical wheels smoothly with v.speed
+      vm.wheelSpinAngle -= (v.speed * dt) / 0.36;
+      for (const fp of vm.frontWheelPivots) {
+        fp.rotation.y = v.steerAngle;
       }
+      for (const sp of vm.wheelSpinners) {
+        sp.rotation.x = vm.wheelSpinAngle;
+      }
+
+      // Flare brake lightbar brightly when drifting or braking
+      const brakingOrDrifting = v.drifting || v.bodyPitch < -0.025;
+      vm.taillightMat.emissiveIntensity = !v.alive ? 0 : brakingOrDrifting ? 3.4 : 1.75;
+
+      // Twin layered cyan/amber NOS exhaust flame cones
       for (const fl of vm.nosFlames) {
         fl.visible = v.boosting && v.alive;
         if (fl.visible) {
-          fl.scale.set(1, 1, 0.85 + Math.sin(time * 42) * 0.35);
+          const pulse = 0.88 + Math.sin(time * 42) * 0.28;
+          fl.scale.set(1.0 + Math.sin(time * 30) * 0.08, 1.0, pulse);
         }
       }
       if (!v.alive) {
@@ -2604,10 +2924,10 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         const activeSiren = v.sirenOn && v.alive;
         vm.sirenLeft.color.setHex(activeSiren && phase ? 0xef4444 : 0x1e293b);
         vm.sirenLeft.emissive.setHex(activeSiren && phase ? 0xef4444 : 0x000000);
-        vm.sirenLeft.emissiveIntensity = activeSiren && phase ? 2.4 : 0;
+        vm.sirenLeft.emissiveIntensity = activeSiren && phase ? 2.6 : 0;
         vm.sirenRight.color.setHex(activeSiren && !phase ? 0x38bdf8 : 0x1e293b);
         vm.sirenRight.emissive.setHex(activeSiren && !phase ? 0x38bdf8 : 0x000000);
-        vm.sirenRight.emissiveIntensity = activeSiren && !phase ? 2.4 : 0;
+        vm.sirenRight.emissiveIntensity = activeSiren && !phase ? 2.6 : 0;
       }
     }
     for (const [id, vm] of vehicleMeshes.entries()) {

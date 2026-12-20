@@ -24,9 +24,11 @@ import type {
 } from '../src/sim/types';
 import type {
   ChatChannel,
+  ChatMessage,
   ClientMessage,
   CreateRoomRequest,
   MatchStatsDelta,
+  QuickMatchRequest,
   ServerListing,
   ServerMessage,
   TacticalCmdPayload,
@@ -100,6 +102,7 @@ interface GameRoom {
   hadHumanPlayer: boolean;
   sim: TacticalSimulation;
   clients: Map<string, ConnectedClient>;
+  chatHistory: ChatMessage[];
   rewindHistory: RewindFrame[];
   lastRoundOver: boolean;
 }
@@ -124,6 +127,7 @@ const EMPTY_INTENT: InputIntent = {
   seatSwapPressed: false,
   flashbangPressed: false,
   smokePressed: false,
+  c4Pressed: false,
   leanInput: 0,
   adsHeld: false,
   aimDoorId: null,
@@ -176,6 +180,7 @@ function createRoom(cfg: CreateRoomRequest & { isOfficial?: boolean }): GameRoom
     hadHumanPlayer: false,
     sim,
     clients: new Map(),
+    chatHistory: [],
     rewindHistory: [],
     lastRoundOver: false,
   };
@@ -491,6 +496,12 @@ function joinClientToRoom(client: ConnectedClient, roomId: string): void {
     accountSub: client.accountSub,
   });
 
+  // Deliver recent room chat history (filtered to 'all' + player's own faction)
+  const visibleHistory = target.chatHistory.filter(
+    (m) => m.channel === 'all' || m.faction === client.faction
+  );
+  sendMsg(client.ws, { type: 'chat_history', messages: visibleHistory });
+
   broadcastRoomList();
 }
 
@@ -504,6 +515,7 @@ function clearEdgeTriggeredIntents(intent: InputIntent): void {
   intent.seatSwapPressed = false;
   intent.flashbangPressed = false;
   intent.smokePressed = false;
+  intent.c4Pressed = false;
   intent.jumpPressed = false;
   intent.crouchJustPressed = false;
 }
@@ -702,6 +714,11 @@ function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, d
       }
     }
 
+    // Secondary commander C4 breaching charge
+    if (intent.c4Pressed && snap.phase !== 'planning') {
+      room.sim.triggerC4Breach(unit);
+    }
+
     // Secondary commander interact: breach nearby soft wall or open/close nearby door
     if (intent.interactPressed) {
       const nearWall = activeCols.find((c) => {
@@ -740,6 +757,11 @@ function handleTacticalCommand(
   const sim = room.sim;
   const snap = sim.getSnapshot();
   const isPrimary = !client.isSpectator && client.assignedUnitId === snap.commanderId;
+  const isCaptain =
+    !client.isSpectator &&
+    client.assignedUnitId !== null &&
+    (snap.captains.order === client.assignedUnitId ||
+      snap.captains.outlaw === client.assignedUnitId);
   const isFriendlyCommander = !client.isSpectator && client.faction === snap.playerFaction;
 
   // Spectators / everyone may vote, trigger spectator powers, or switch team during planning
@@ -836,6 +858,25 @@ function handleTacticalCommand(
     return;
   }
 
+  // Planning Phase Map / Scenario Change (allowed for primary host or Team Captains during planning)
+  if (payload.cmd === 'map_seed' || payload.cmd === 'launch_scenario') {
+    if (!isPrimary && !(snap.phase === 'planning' && isCaptain)) return;
+    if (payload.cmd === 'map_seed') {
+      sim.loadMapSeed(payload.seed);
+      room.lastRoundOver = false;
+      assignSlotsForRoom(room);
+      broadcastRoomList();
+    } else {
+      sim.tournament.selectScenarioImmediate(payload.scenarioId);
+      const sc = getScenario(payload.scenarioId);
+      sim.resetRound(payload.scenarioId, sc.attackerFactionDefault);
+      room.lastRoundOver = false;
+      assignSlotsForRoom(room);
+      broadcastRoomList();
+    }
+    return;
+  }
+
   // Room-admin & Buy Menu commands gated strictly to the primary/host commander
   if (!isPrimary) return;
 
@@ -858,21 +899,6 @@ function handleTacticalCommand(
     case 'moral_shift':
       sim.adjustMoralStanding(payload.delta, payload.reason);
       break;
-    case 'map_seed':
-      sim.loadMapSeed(payload.seed);
-      room.lastRoundOver = false;
-      assignSlotsForRoom(room);
-      broadcastRoomList();
-      break;
-    case 'launch_scenario': {
-      sim.tournament.selectScenarioImmediate(payload.scenarioId);
-      const sc = getScenario(payload.scenarioId);
-      sim.resetRound(payload.scenarioId, sc.attackerFactionDefault);
-      room.lastRoundOver = false;
-      assignSlotsForRoom(room);
-      broadcastRoomList();
-      break;
-    }
     case 'complete_round':
       sim.tournament.completeRound();
       broadcastRoomList();
@@ -1203,6 +1229,66 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
+  // --- 1-Click Online Quick Match ---
+  if (pathname === '/api/quickmatch' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const reqData = JSON.parse(body || '{}') as QuickMatchRequest;
+      const validScenarios: ScenarioId[] = [
+        'heist_extract',
+        'vip_escort',
+        'tactical_raid',
+        'hot_pursuit',
+        'hostage_rescue',
+      ];
+      const preferredScenario =
+        reqData.preferredScenario && validScenarios.includes(reqData.preferredScenario)
+          ? reqData.preferredScenario
+          : undefined;
+      const callsign =
+        typeof reqData.callsign === 'string' && reqData.callsign.trim().length > 0
+          ? reqData.callsign.trim().slice(0, 20)
+          : 'OPERATOR';
+
+      const listings = getServerListings();
+      const candidates = listings
+        .map((listing) => {
+          const room = rooms.get(listing.id);
+          if (!room) return null;
+          const snap = room.sim.getSnapshot();
+          if (listing.activePlayers >= listing.maxActivePlayers) return null;
+          if (snap.phase === 'round_over') return null;
+          let score = 0;
+          if (preferredScenario && listing.scenarioId === preferredScenario) score += 100;
+          if (snap.phase === 'planning') score += 40;
+          else if (snap.phase === 'live') score += 20;
+          score += listing.activePlayers * 10;
+          return { listing, score };
+        })
+        .filter((x): x is { listing: ServerListing; score: number } => x !== null)
+        .sort((a, b) => b.score - a.score);
+
+      if (candidates.length > 0) {
+        const best = candidates[0].listing;
+        sendJson(res, 200, { roomId: best.id, created: false, room: best });
+        return;
+      }
+
+      const room = createRoom({
+        name: `${callsign}'S QUICK MATCH`,
+        hostName: callsign,
+        scenarioId: preferredScenario ?? 'heist_extract',
+        squadsPerFaction: 1,
+        mapSeed: 404,
+      });
+      const listing = getServerListings().find((r) => r.id === room.id);
+      sendJson(res, 201, { roomId: room.id, created: true, room: listing });
+    } catch {
+      sendJson(res, 400, { error: 'Invalid quickmatch request JSON' });
+    }
+    return;
+  }
+
   // --- Server Browser Directory ---
   if (pathname === '/api/servers' && req.method === 'GET') {
     sendJson(res, 200, { rooms: getServerListings(), serverTime: Date.now() });
@@ -1338,6 +1424,7 @@ wss.on('connection', (ws) => {
           seatSwapPressed: client.latestIntent.seatSwapPressed || msg.intent.seatSwapPressed,
           flashbangPressed: client.latestIntent.flashbangPressed || msg.intent.flashbangPressed,
           smokePressed: Boolean(client.latestIntent.smokePressed || msg.intent.smokePressed),
+          c4Pressed: Boolean(client.latestIntent.c4Pressed || msg.intent.c4Pressed),
           jumpPressed: client.latestIntent.jumpPressed || msg.intent.jumpPressed,
           crouchJustPressed:
             client.latestIntent.crouchJustPressed || msg.intent.crouchJustPressed,
@@ -1355,8 +1442,7 @@ wss.on('connection', (ws) => {
           const text = String(msg.text ?? '').trim().slice(0, 240);
           if (room && text.length > 0) {
             const channel: ChatChannel = msg.channel === 'all' ? 'all' : 'team';
-            const chatPacket: ServerMessage = {
-              type: 'chat_msg',
+            const chatEntry: ChatMessage = {
               id: `chat_${++chatCounter}`,
               senderClientId: client.id,
               senderUnitId: client.assignedUnitId,
@@ -1365,6 +1451,14 @@ wss.on('connection', (ws) => {
               channel,
               text,
               ts: Date.now(),
+            };
+            room.chatHistory.push(chatEntry);
+            if (room.chatHistory.length > 20) {
+              room.chatHistory.shift();
+            }
+            const chatPacket: ServerMessage = {
+              type: 'chat_msg',
+              ...chatEntry,
             };
             for (const peer of room.clients.values()) {
               if (channel === 'all' || peer.faction === client.faction) {

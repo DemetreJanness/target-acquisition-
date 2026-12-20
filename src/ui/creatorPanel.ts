@@ -8,12 +8,14 @@ import {
   randomizeCustomization,
   RAT_COLORS,
   SKIN_TONES,
+  WEAPON_CAMOS,
   type BackGearId,
   type DualFactionLoadout,
   type FaceStyleId,
   type HeadgearStyleId,
   type OutfitStyleId,
   type PlayerCustomization,
+  type WeaponCamoId,
 } from '../sim/customization';
 
 const STYLE_ID = 'player-creator-panel-styles';
@@ -315,6 +317,8 @@ export class PlayerCreatorPanel {
     const headLabel = HEADGEAR_STYLES.find((x) => x.id === cur.headgear)?.label ?? cur.headgear;
     const outfitLabel = OUTFIT_STYLES.find((x) => x.id === cur.outfitStyle)?.label ?? cur.outfitStyle;
     const backLabel = BACK_GEAR.find((x) => x.id === cur.backGear)?.label ?? cur.backGear;
+    const camoId: WeaponCamoId = cur.weaponCamo ?? 'matte';
+    const camoLabel = WEAPON_CAMOS.find((x) => x.id === camoId)?.label ?? 'Matte Black';
 
     this.overlayEl.innerHTML = `
       <div class="pc-modal">
@@ -347,6 +351,7 @@ export class PlayerCreatorPanel {
               <div><strong>${f === 'order' ? 'ENFORCER UNIT' : 'RAT OPERATIVE'}</strong></div>
               <div>${faceLabel} • ${headLabel}</div>
               <div>${outfitLabel} • ${backLabel}</div>
+              <div>Weapon Camo: <strong>${camoLabel}</strong></div>
             </div>
           </div>
 
@@ -415,6 +420,21 @@ export class PlayerCreatorPanel {
                   </button>`
                   )
                   .join('')}
+              </div>
+            </div>
+
+            <div>
+              <div class="pc-section-label">WEAPON CAMO FINISH (${WEAPON_CAMOS.length})</div>
+              <div class="pc-swatch-row">
+                ${WEAPON_CAMOS.map(
+                  (camo) => `
+                  <button class="pc-pal-btn ${camoId === camo.id ? 'selected' : ''}"
+                    data-pc-camo="${camo.id}">
+                    <span class="pc-pal-chip" style="background:${camo.bodyHex};"></span>
+                    <span class="pc-pal-chip" style="background:${camo.accentHex};"></span>
+                    ${camo.label}
+                  </button>`
+                ).join('')}
               </div>
             </div>
           </div>
@@ -497,6 +517,17 @@ export class PlayerCreatorPanel {
         if (el.dataset.pcAccent) this.loadout[this.activeFaction].accentColor = el.dataset.pcAccent;
         this.emitChange();
         this.render();
+      });
+    });
+
+    this.overlayEl.querySelectorAll('[data-pc-camo]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const camo = (btn as HTMLElement).dataset.pcCamo as WeaponCamoId | undefined;
+        if (camo) {
+          this.loadout[this.activeFaction].weaponCamo = camo;
+          this.emitChange();
+          this.render();
+        }
       });
     });
 
@@ -909,6 +940,35 @@ export class PlayerCreatorPanel {
       case 'clean':
         break;
     }
+
+    // Live Weapon Camo Rifle Preview Strip above faction badge
+    const camoSpec = WEAPON_CAMOS.find((x) => x.id === (c.weaponCamo ?? 'matte')) ?? WEAPON_CAMOS[0];
+    const wy = h - 62;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fillRect(10, wy, w - 20, 28);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(10.5, wy + 0.5, w - 21, 27);
+
+    // Stylized tactical rifle silhouette painted in selected weaponCamo
+    const rx = cx - 44;
+    const ry = wy + 10;
+    // Stock
+    ctx.fillStyle = camoSpec.bodyHex;
+    ctx.fillRect(rx, ry + 2, 16, 8);
+    // Receiver & handguard
+    ctx.fillRect(rx + 15, ry, 44, 10);
+    // Barrel & muzzle
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(rx + 59, ry + 3, 24, 3);
+    ctx.fillRect(rx + 81, ry + 2, 5, 5);
+    // Magazine & grip
+    ctx.fillStyle = camoSpec.accentHex;
+    ctx.fillRect(rx + 36, ry + 10, 7, 7);
+    ctx.fillRect(rx + 20, ry + 10, 5, 6);
+    // Top rail / optic accent
+    ctx.fillRect(rx + 23, ry - 4, 18, 4);
+    ctx.fillRect(rx + 46, ry + 2, 12, 3);
 
     // Faction badge pill at bottom of portrait
     ctx.fillStyle = faction === 'order' ? 'rgba(29, 78, 216, 0.9)' : 'rgba(185, 28, 28, 0.9)';

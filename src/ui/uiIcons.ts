@@ -53,6 +53,13 @@ export const UI_ICONS = {
     <path d="M3.8 12.2h16.4M10.2 12.2v2.6h3.6v-2.6" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
   </svg>`,
 
+  c4: `<svg ${SVG_BASE} viewBox="0 0 24 24">
+    <rect x="3.5" y="6.5" width="17" height="12" rx="2" fill="currentColor" fill-opacity="0.24" stroke="currentColor" stroke-width="1.8"/>
+    <rect x="7" y="9.5" width="6.5" height="5.5" rx="1" fill="currentColor" fill-opacity="0.35" stroke="currentColor" stroke-width="1.4"/>
+    <circle cx="16.8" cy="11.2" r="1.4" fill="#ef4444"/>
+    <path d="M8.5 6.5V4.2h7v2.3M15.8 14.8h2.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+  </svg>`,
+
   hostage: `<svg ${SVG_BASE} viewBox="0 0 24 24">
     <circle cx="12" cy="5.5" r="2.4" fill="currentColor"/>
     <path d="M6.2 7.8 8.8 11h6.4l2.6-3.2M9.2 11l-.8 9.2M14.8 11l.8 9.2M9.6 15.5h4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -215,6 +222,14 @@ export const WEAPON_SILHOUETTES: Record<WeaponId, string> = {
     <rect x="35" y="8.8" width="4" height="2.4" rx="0.5" fill="currentColor"/>
   </svg>`,
 
+  // D-50 Hand Cannon (Heavy .50 Cal Sidearm)
+  deagle: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" width="120" height="40" fill="none" aria-hidden="true">
+    <path d="M27 9.5h59l3 3.2v5.8h-5.5l-1.5 3.2H57l-2.4 4.8h-9.4L41.5 37H29l5.2-15.5H27v-12Z" fill="currentColor"/>
+    <path d="M47 21.8h9.2l-1.8 4.2h-7.8l.4-4.2Z" fill="#0b1120" fill-opacity="0.72"/>
+    <path d="M31 13.5h52M33 16.5h14" stroke="#0b1120" stroke-opacity="0.38" stroke-width="1.5" stroke-linecap="round"/>
+    <rect x="82" y="7.2" width="4" height="2.6" rx="0.5" fill="currentColor"/>
+  </svg>`,
+
   // MP5-SD Suppressed Submachine Gun
   smg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" width="120" height="40" fill="none" aria-hidden="true">
     <path d="M10 13.5h5v9.5h-5v-9.5Zm5 1.8h17v2.2H15v-2.2Zm0 4.6h17v1.8H15v-1.8Z" fill="currentColor" fill-opacity="0.86"/>
@@ -222,6 +237,16 @@ export const WEAPON_SILHOUETTES: Record<WeaponId, string> = {
     <path d="M84 14h24.5c1.1 0 1.8.8 1.8 1.8v2.6c0 1-.7 1.8-1.8 1.8H84V14Z" fill="currentColor" fill-opacity="0.92"/>
     <path d="M61 22.8h5.8l3.8 12.2-5.6 1.5-4-13.7Z" fill="currentColor"/>
     <rect x="44" y="8.8" width="12" height="3.4" rx="1" fill="currentColor"/>
+  </svg>`,
+
+  // P90-TR Bullpup PDW (50-rd Top Mag)
+  p90: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" width="120" height="40" fill="none" aria-hidden="true">
+    <path d="M14 14h62l6-4h14l4 5v7.5H88l-4 3.5H68l-3 5.5H54l2.5-5.5H40l-3 5.5H14V14Z" fill="currentColor"/>
+    <rect x="26" y="10.2" width="44" height="3.6" rx="1" fill="currentColor" fill-opacity="0.88"/>
+    <rect x="23" y="18.2" width="13" height="6.8" rx="2.5" fill="#0b1120" fill-opacity="0.7"/>
+    <rect x="45" y="18.5" width="11" height="6.2" rx="2" fill="#0b1120" fill-opacity="0.7"/>
+    <rect x="98" y="15.5" width="10" height="3.2" rx="0.8" fill="currentColor"/>
+    <rect x="74" y="7" width="11" height="3.4" rx="0.8" fill="currentColor"/>
   </svg>`,
 
   // M1014 Tactical Combat Shotgun
@@ -247,6 +272,17 @@ export const WEAPON_SILHOUETTES: Record<WeaponId, string> = {
     <path d="M43 8.4h13.5v4.8H43V8.4Z" fill="currentColor"/>
     <rect x="46.5" y="9.8" width="6.5" height="2" rx="0.5" fill="#0b1120" fill-opacity="0.55"/>
     <path d="M88 10.6h3v3.2h-3v-3.2Z" fill="currentColor"/>
+  </svg>`,
+
+  // M249 SAW Belt-Fed Light Machine Gun
+  lmg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40" width="120" height="40" fill="none" aria-hidden="true">
+    <path d="M5 13h18l2.5 2.5h9.5v5.5H25l-2 4.5H5V13Z" fill="currentColor"/>
+    <path d="M35 12h44v9.5H64l-2.5 11.5h-14l2.2-11.5h-4.5l-3.4 9.5h-6.4l2.6-9.5H35V12Z" fill="currentColor"/>
+    <rect x="52" y="21.5" width="15" height="12" rx="1.5" fill="currentColor" fill-opacity="0.92"/>
+    <rect x="79" y="13.5" width="24" height="6.8" rx="1" fill="currentColor"/>
+    <rect x="103" y="15.2" width="12" height="3" rx="0.6" fill="currentColor"/>
+    <path d="M46 7.5h18v4.5H46V7.5Z" stroke="currentColor" stroke-width="2" fill="none"/>
+    <path d="M90 20.5 97 32M90 20.5l-4 11.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
   </svg>`,
 
   // AWP Marksman Bolt-Action Rifle with Telescopic Scope & Bipod

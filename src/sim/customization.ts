@@ -53,6 +53,23 @@ export type BackGearId =
   | 'radio_rig'
   | 'duffel_rig';
 
+export type WeaponCamoId =
+  | 'matte'
+  | 'arctic'
+  | 'desert'
+  | 'carbon_gold'
+  | 'crimson_ops'
+  | 'cobalt_tac';
+
+export interface WeaponCamoOption {
+  id: WeaponCamoId;
+  label: string;
+  bodyHex: string;
+  bodyNum: number;
+  accentHex: string;
+  accentNum: number;
+}
+
 export interface StyleOption<T extends string = string> {
   id: T;
   label: string;
@@ -82,7 +99,10 @@ export interface PlayerCustomization {
   primaryColor: string;
   accentColor: string;
   backGear: BackGearId;
+  weaponCamo?: WeaponCamoId;
 }
+
+export type OperatorAppearance = PlayerCustomization;
 
 export interface DualFactionLoadout {
   order: PlayerCustomization;
@@ -107,7 +127,7 @@ export const FACE_STYLES: StyleOption<FaceStyleId>[] = [
 ];
 
 export const HEADGEAR_STYLES: StyleOption<HeadgearStyleId>[] = [
-  { id: 'swat_helmet', label: 'SWAT Helmet' },
+  { id: 'swat_helmet', label: 'Tactical Helmet' },
   { id: 'patrol_cap', label: 'Patrol Cap' },
   { id: 'beanie', label: 'Beanie' },
   { id: 'beret', label: 'Beret' },
@@ -123,7 +143,7 @@ export const HEADGEAR_STYLES: StyleOption<HeadgearStyleId>[] = [
 
 export const OUTFIT_STYLES: StyleOption<OutfitStyleId>[] = [
   { id: 'patrol', label: 'Patrol' },
-  { id: 'heavy_swat', label: 'Heavy SWAT' },
+  { id: 'heavy_swat', label: 'Heavy Enforcer' },
   { id: 'plate_carrier', label: 'Plate Carrier' },
   { id: 'heist_suit', label: 'Heist Suit' },
   { id: 'street_hoodie', label: 'Street Hoodie' },
@@ -153,8 +173,17 @@ export const BACK_GEAR: StyleOption<BackGearId>[] = [
   { id: 'duffel_rig', label: 'Heist Duffel' },
 ];
 
+export const WEAPON_CAMOS: WeaponCamoOption[] = [
+  { id: 'matte', label: 'Matte Black', bodyHex: '#1f2937', bodyNum: 0x1f2937, accentHex: '#64748b', accentNum: 0x64748b },
+  { id: 'arctic', label: 'Arctic Frost', bodyHex: '#e2e8f0', bodyNum: 0xe2e8f0, accentHex: '#38bdf8', accentNum: 0x38bdf8 },
+  { id: 'desert', label: 'Desert Sand', bodyHex: '#c2a278', bodyNum: 0xc2a278, accentHex: '#785a32', accentNum: 0x785a32 },
+  { id: 'carbon_gold', label: 'Carbon Gold', bodyHex: '#18181b', bodyNum: 0x18181b, accentHex: '#eab308', accentNum: 0xeab308 },
+  { id: 'crimson_ops', label: 'Crimson Ops', bodyHex: '#7f1d1d', bodyNum: 0x7f1d1d, accentHex: '#ef4444', accentNum: 0xef4444 },
+  { id: 'cobalt_tac', label: 'Cobalt Tac', bodyHex: '#1e3a8a', bodyNum: 0x1e3a8a, accentHex: '#38bdf8', accentNum: 0x38bdf8 },
+];
+
 export const ENFORCER_COLORS: ColorPaletteOption[] = [
-  { id: 'cobalt', label: 'Cobalt SWAT', primaryHex: '#2563eb', primaryNum: 0x2563eb, accentHex: '#38bdf8', accentNum: 0x38bdf8 },
+  { id: 'cobalt', label: 'Cobalt Enforcer', primaryHex: '#2563eb', primaryNum: 0x2563eb, accentHex: '#38bdf8', accentNum: 0x38bdf8 },
   { id: 'navy', label: 'Midnight Navy', primaryHex: '#1e3a8a', primaryNum: 0x1e3a8a, accentHex: '#60a5fa', accentNum: 0x60a5fa },
   { id: 'steel', label: 'Interceptor Blue', primaryHex: '#0284c7', primaryNum: 0x0284c7, accentHex: '#bae6fd', accentNum: 0xbae6fd },
   { id: 'slate', label: 'Tactical Slate', primaryHex: '#334155', primaryNum: 0x334155, accentHex: '#38bdf8', accentNum: 0x38bdf8 },
@@ -180,6 +209,7 @@ export const DEFAULT_LOADOUT: DualFactionLoadout = {
     primaryColor: ENFORCER_COLORS[0].primaryHex,
     accentColor: ENFORCER_COLORS[0].accentHex,
     backGear: 'radio_rig',
+    weaponCamo: 'matte',
   },
   outlaw: {
     faceStyle: 'clown_mask',
@@ -189,6 +219,7 @@ export const DEFAULT_LOADOUT: DualFactionLoadout = {
     primaryColor: RAT_COLORS[0].primaryHex,
     accentColor: RAT_COLORS[0].accentHex,
     backGear: 'duffel_rig',
+    weaponCamo: 'matte',
   },
 };
 
@@ -206,7 +237,7 @@ export function cloneLoadout(loadout: DualFactionLoadout): DualFactionLoadout {
 }
 
 export function customizationSignature(c: PlayerCustomization): string {
-  return `${c.faceStyle}|${c.headgear}|${c.outfitStyle}|${c.skinTone}|${c.primaryColor}|${c.accentColor}|${c.backGear}`;
+  return `${c.faceStyle}|${c.headgear}|${c.outfitStyle}|${c.skinTone}|${c.primaryColor}|${c.accentColor}|${c.backGear}|${c.weaponCamo ?? 'matte'}`;
 }
 
 export function randomizeCustomization(faction: 'order' | 'outlaw'): PlayerCustomization {
@@ -221,6 +252,7 @@ export function randomizeCustomization(faction: 'order' | 'outlaw'): PlayerCusto
     primaryColor: pal.primaryHex,
     accentColor: pal.accentHex,
     backGear: pick(BACK_GEAR).id,
+    weaponCamo: pick(WEAPON_CAMOS).id,
   };
 }
 
@@ -251,6 +283,7 @@ export function getDeterministicAICustomization(
       primaryColor: '#eab308',
       accentColor: '#f8fafc',
       backGear: 'none',
+      weaponCamo: 'matte',
     };
   }
 
@@ -282,5 +315,6 @@ export function getDeterministicAICustomization(
     primaryColor: pal.primaryHex,
     accentColor: pal.accentHex,
     backGear: backPool[(h >>> 16) % backPool.length],
+    weaponCamo: WEAPON_CAMOS[(h >>> 20) % WEAPON_CAMOS.length].id,
   };
 }

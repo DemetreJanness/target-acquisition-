@@ -50,7 +50,7 @@ export interface HudCallbacks {
   onRefreshLeaderboard: () => void;
   onGetInviteLink: (roomId?: string | null) => string;
   onBuyWeapon: (id: WeaponId) => void;
-  onBuyGear: (kind: 'armor' | 'flashbang' | 'smoke') => void;
+  onBuyGear: (kind: 'armor' | 'flashbang' | 'smoke' | 'c4') => void;
   onSelectUnits: (mode: 'all' | 'mate1' | 'mate2' | 'unit', unitId?: string) => void;
   onGoCode: () => void;
   onRegroup: () => void;
@@ -70,10 +70,10 @@ export interface HudCallbacks {
 
 /**
  * Minimal, razor-sharp tactical HUD & overlays:
- * - Top-Down Planning Overlay (squad selector 1/2/3/All, Go-Code indicator, clickable callsign labels, room tags, numbered waypoint badges)
- * - First-Person HUD (CS-style dynamic crosshair, hit-marker X, ammo/mag, HP, stance, Vault Bag status, contextual door prompt)
- * - Collapsible Debug & Match Telemetry Strip (MoralStanding score/tier, Faction, Scenario, Heat/Alarm, OnGetawayTriggered log, timer)
- * - Simulated Tournament Queue & Mode Vote Overlay (FIFO queue, no-back-to-back rotation, dynamic squadsPerFaction, 3 clickable vote cards)
+ * - Top-Down Planning Overlay (squad selector 1/2/3/0, Go-Code indicator, clickable callsign labels, room tags, numbered waypoint badges)
+ * - First-Person HUD (dynamic tactical crosshair, hit-marker X, ammo/mag, HP, stance, Vault Bag status, contextual door prompt)
+ * - Optional [F3] Debug & Match Telemetry Strip (Faction/Spectator role, Scenario, Heat/Alarm, OnGetawayTriggered log, timer)
+ * - Tournament Queue & Mode Vote Overlay (FIFO queue, no-back-to-back rotation, dynamic squadsPerFaction, 3 clickable vote cards)
  */
 export class TacticalHUD {
   private readonly root: HTMLElement;
@@ -245,7 +245,7 @@ export class TacticalHUD {
     this.captainOrderEl.className = 'aaa-captain-order hidden';
     this.root.appendChild(this.captainOrderEl);
 
-    // 2g. Fortnite-Style Hold-[F] Radial Squad Command Wheel
+    // 2g. Hold-[F] Radial Squad Command Wheel
     this.radialEl = document.createElement('div');
     this.radialEl.className = 'aaa-radial-overlay hidden';
     this.root.appendChild(this.radialEl);
@@ -381,7 +381,7 @@ export class TacticalHUD {
     this.serverBrowserEl.className = 'server-browser-overlay hidden';
     this.root.appendChild(this.serverBrowserEl);
 
-    // 8b. Counter-Strike Style Buy Menu Overlay ([U])
+    // 8b. Tactical Buy Menu Overlay ([U])
     this.buyMenuEl = document.createElement('div');
     this.buyMenuEl.className = 'tournament-overlay hidden';
     this.root.appendChild(this.buyMenuEl);
@@ -396,9 +396,9 @@ export class TacticalHUD {
     this.installEl.className = 'server-browser-overlay hidden';
     this.root.appendChild(this.installEl);
 
-    // 8c. NFS Speedometer / Tachometer / Gear / NOS Card
+    // 8c. Pursuit Speedometer / Tachometer / Gear / NOS Card
     this.nfsSpeedoEl = document.createElement('div');
-    this.nfsSpeedoEl.className = 'nfs-speedo hidden';
+    this.nfsSpeedoEl.className = 'pursuit-speedo hidden';
     this.root.appendChild(this.nfsSpeedoEl);
 
     // 9. Flashbang Whiteout Overlay
@@ -649,16 +649,21 @@ export class TacticalHUD {
     voicePeers: VoicePeerStatus[],
     chatMessages: ChatMessage[]
   ): void {
-    // Don't clobber DOM while typing in chat input
+    const now = Date.now();
+    // Don't clobber DOM while typing in chat input; just update floating lines
     const activeEl = document.activeElement as HTMLElement | null;
     if (activeEl && activeEl.id === 'hud-chat-input') {
       const logEl = this.commsDockEl.querySelector('#hud-chat-log');
       if (logEl) {
-        logEl.innerHTML = this.renderChatLogHtml(chatMessages);
+        logEl.innerHTML = this.renderChatLogHtml(chatMessages, now, true);
         logEl.scrollTop = logEl.scrollHeight;
       }
       return;
     }
+
+    const visibleMessages = this.chatOpen
+      ? chatMessages.slice(-8)
+      : chatMessages.filter((m) => now - m.ts < 10500).slice(-6);
 
     const activeSpeakers = [
       ...(voiceLocal.speaking
@@ -669,6 +674,7 @@ export class TacticalHUD {
         .map((p) => ({ label: p.callsign, channel: p.channel })),
     ];
 
+    const fadeBucket = Math.floor(now / 1000);
     const sig = JSON.stringify({
       open: this.chatOpen,
       ch: this.chatChannel,
@@ -679,7 +685,8 @@ export class TacticalHUD {
       err: voiceLocal.micError ?? '',
       lo: voiceLocal.listenOnly,
       spk: activeSpeakers.map((s) => `${s.label}:${s.channel}`),
-      msg: chatMessages.slice(-12).map((m) => m.id),
+      msg: visibleMessages.map((m) => `${m.id}:${now - m.ts > 8000 ? 1 : 0}`),
+      fb: visibleMessages.length > 0 && !this.chatOpen ? fadeBucket : 0,
     });
     if (sig === this.lastCommsSig) return;
     this.lastCommsSig = sig;
@@ -708,14 +715,13 @@ export class TacticalHUD {
             </div>`
           : ''
       }
-      <div class="aaa-chat-box ${this.chatOpen ? '' : 'hidden'}">
-        <div class="aaa-chat-log" id="hud-chat-log">${this.renderChatLogHtml(chatMessages)}</div>
-        <div class="aaa-chat-input-row">
-          <button class="mini-btn ${this.chatChannel === 'team' ? 'active' : ''}" data-chat-chan="toggle">
+      <div class="aaa-chat-overlay">
+        <div class="aaa-chat-float-list" id="hud-chat-log">${this.renderChatLogHtml(chatMessages, now, this.chatOpen)}</div>
+        <div class="aaa-chat-input-bar ${this.chatOpen ? '' : 'hidden'}">
+          <button class="mini-btn ${this.chatChannel === 'team' ? 'active' : ''}" data-chat-chan="toggle" title="Switch channel (Tab)">
             ${this.chatChannel === 'team' ? 'TEAM' : 'ALL'}
           </button>
-          <input class="aaa-chat-input" id="hud-chat-input" placeholder="Message ${this.chatChannel.toUpperCase()}... (Enter to send)" maxlength="140" />
-          <button class="mini-btn active" data-chat-send="1">SEND</button>
+          <input class="aaa-chat-input" id="hud-chat-input" placeholder="Say to ${this.chatChannel.toUpperCase()}... (Tab: toggle • Enter: send • Esc: close)" maxlength="140" />
         </div>
       </div>
       <div class="aaa-comms-pill">
@@ -725,8 +731,8 @@ export class TacticalHUD {
         <button class="aaa-comms-btn ${voiceLocal.channel === 'proximity' ? 'chan-prox' : 'chan-team'}" data-comms="channel" title="Switch Voice Channel [O]">
           [O] ${voiceLocal.channel === 'proximity' ? '🔊 PROXIMITY ALL' : '📻 TEAM RADIO'}
         </button>
-        <button class="aaa-comms-btn" data-comms="chat" title="Toggle Team/All Text Chat [Enter]">
-          [ENTER] CHAT${chatMessages.length > 0 ? ` (${chatMessages.length})` : ''}
+        <button class="aaa-comms-btn" data-comms="chat" title="Chat [Enter]">
+          [ENTER] CHAT
         </button>
       </div>
     `;
@@ -767,14 +773,15 @@ export class TacticalHUD {
       this.lastCommsSig = '';
     };
 
-    this.commsDockEl.querySelector('[data-chat-send]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      sendNow();
-    });
     const chatInput = this.commsDockEl.querySelector('#hud-chat-input') as HTMLInputElement | null;
     chatInput?.addEventListener('keydown', (e) => {
       e.stopPropagation();
-      if (e.key === 'Enter') {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        this.chatChannel = this.chatChannel === 'team' ? 'all' : 'team';
+        this.lastCommsSig = '';
+        this.openChatInput();
+      } else if (e.key === 'Enter') {
         e.preventDefault();
         sendNow();
       } else if (e.key === 'Escape') {
@@ -786,20 +793,21 @@ export class TacticalHUD {
     });
   }
 
-  private renderChatLogHtml(chatMessages: ChatMessage[]): string {
-    if (chatMessages.length === 0) {
-      return `<div style="color:#64748b;font-size:10px;padding:4px 0;">No messages yet. Press Enter to chat with TEAM or ALL!</div>`;
-    }
-    return chatMessages
-      .slice(-24)
-      .map(
-        (m) => `
-      <div class="aaa-chat-line">
+  private renderChatLogHtml(chatMessages: ChatMessage[], now: number, showAllRecent: boolean): string {
+    const items = showAllRecent
+      ? chatMessages.slice(-8)
+      : chatMessages.filter((m) => now - m.ts < 10500).slice(-6);
+    if (items.length === 0) return '';
+    return items
+      .map((m) => {
+        const fading = !showAllRecent && now - m.ts > 8000;
+        return `
+      <div class="aaa-chat-float-line ${m.channel} ${fading ? 'fading' : ''}">
         <span class="aaa-chat-chan ${m.channel}">${m.channel.toUpperCase()}</span>
         <strong class="${m.faction === 'order' ? 'c-order' : 'c-outlaw'}">${this.escapeHtml(m.senderCallsign)}:</strong>
         <span>${this.escapeHtml(m.text)}</span>
-      </div>`
-      )
+      </div>`;
+      })
       .join('');
   }
 
@@ -831,7 +839,7 @@ export class TacticalHUD {
     viewportH: number,
     netState: NetClientState
   ): void {
-    this.renderScoreboard(snapshot);
+    this.renderScoreboard(snapshot, netState);
     this.renderPlanningBar(snapshot);
     this.renderCaptainOrderBanner(snapshot);
     this.renderSquadRoster(snapshot, mode);
@@ -883,7 +891,7 @@ export class TacticalHUD {
     }
   }
 
-  private renderScoreboard(snapshot: MatchSnapshot): void {
+  private renderScoreboard(snapshot: MatchSnapshot, netState: NetClientState): void {
     const mins = Math.floor(snapshot.roundTimeRemaining / 60);
     const secs = Math.floor(snapshot.roundTimeRemaining % 60);
     const timeStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
@@ -901,7 +909,10 @@ export class TacticalHUD {
     let objIcon = getIconSvg('vaultBag', 12);
     let objText = 'VAULT BAG';
     let objCls = '';
-    if (snapshot.chase.active) {
+    if (netState.isSpectator) {
+      objIcon = getIconSvg('radar', 12);
+      objText = 'SPECTATOR';
+    } else if (snapshot.chase.active) {
       objIcon = getIconSvg('steeringWheel', 12);
       objText = `${snapshot.chase.actName ?? 'PURSUIT'} • HEAT ${snapshot.chase.heatLevel}`;
       objCls = 'hot';
@@ -920,7 +931,7 @@ export class TacticalHUD {
       objCls = 'hot';
     }
 
-    const sig = `${timeStr}|${orderAlive}/${orderUnits.length}|${outlawAlive}/${outlawUnits.length}|${alarm}|${objText}|${objCls}`;
+    const sig = `${timeStr}|${orderAlive}/${orderUnits.length}|${outlawAlive}/${outlawUnits.length}|${alarm}|${objText}|${objCls}|${netState.isSpectator}`;
     if (sig === this.lastScoreboardSig) return;
     this.lastScoreboardSig = sig;
 
@@ -1096,17 +1107,50 @@ export class TacticalHUD {
       ctx.fillRect(x, y, w, h);
     }
 
-    // Orange breach doors
-    ctx.fillStyle = '#f97316';
+    // Orange breach doors (exterior & objective doors highlighted clearly!)
     for (const d of snapshot.doors) {
       if (d.isOpen || d.breached) continue;
       const dx = toX(d.centerPos.x);
       const dy = toY(d.centerPos.z);
-      ctx.fillRect(dx - 2, dy - 2, 4, 4);
+      const isExt = d.isExterior;
+      ctx.fillStyle = isExt ? '#fb923c' : '#f97316';
+      const w = d.axis === 'horizontal' ? (isExt ? 8 : 6) : 3;
+      const h = d.axis === 'vertical' ? (isExt ? 8 : 6) : 3;
+      ctx.fillRect(dx - w / 2, dy - h / 2, w, h);
+      if (isExt) {
+        ctx.strokeStyle = '#fed7aa';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(dx - w / 2, dy - h / 2, w, h);
+      }
     }
 
-    // Objective beacon (Vault Bag)
-    if (!snapshot.objective.extracted && !snapshot.objective.carrierId) {
+    // Glowing dashed GPS Breadcrumb Line from player to active objective
+    const primaryObj = this.getPrimaryObjectiveTarget(snapshot);
+    if (primaryObj && cmd) {
+      const px = toX(cmd.position.x);
+      const py = toY(cmd.position.z);
+      const tx = toX(primaryObj.x);
+      const ty = toY(primaryObj.z);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle =
+        primaryObj.color === 'gold'
+          ? 'rgba(250, 204, 21, 0.85)'
+          : primaryObj.color === 'red'
+            ? 'rgba(248, 113, 113, 0.85)'
+            : 'rgba(74, 222, 128, 0.9)';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = primaryObj.color === 'gold' ? '#facc15' : '#22c55e';
+      ctx.beginPath();
+      ctx.arc(tx, ty, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (!snapshot.objective.extracted && !snapshot.objective.carrierId) {
       const ox = toX(snapshot.objective.position.x);
       const oy = toY(snapshot.objective.position.z);
       ctx.fillStyle = '#22c55e';
@@ -1167,6 +1211,86 @@ export class TacticalHUD {
     }
 
     this.minimapLabelEl.textContent = snapshot.mapName.split('//')[1]?.trim() ?? snapshot.mapName;
+  }
+
+  private getPrimaryObjectiveTarget(snapshot: MatchSnapshot): {
+    label: string;
+    x: number;
+    y: number;
+    z: number;
+    color: 'green' | 'gold' | 'cyan' | 'red';
+    pulse: boolean;
+  } | null {
+    if (snapshot.roundOver) return null;
+    if (snapshot.chase.active) {
+      const hwy = snapshot.chase.escapeZone;
+      return {
+        label: 'ESCAPE TUNNEL',
+        x: (hwy.minX + hwy.maxX) / 2,
+        y: 3.4,
+        z: hwy.maxZ,
+        color: 'green',
+        pulse: true,
+      };
+    }
+    const ez = snapshot.extractionZone;
+    const ezX = (ez.minX + ez.maxX) / 2;
+    const ezZ = (ez.minZ + ez.maxZ) / 2;
+    const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
+    const refX = cmd?.position.x ?? 0;
+    const refZ = cmd?.position.z ?? 0;
+
+    if (snapshot.scenario.id === 'hostage_rescue') {
+      if (snapshot.hostageStats.following > 0) {
+        return { label: 'EXTRACTION', x: ezX, y: 1.9, z: ezZ, color: 'green', pulse: true };
+      }
+      let best: { x: number; z: number; d2: number } | null = null;
+      for (const u of snapshot.units) {
+        if (u.role === 'hostage' && u.alive && !u.hostageRescued) {
+          const d2 = (u.position.x - refX) ** 2 + (u.position.z - refZ) ** 2;
+          if (!best || d2 < best.d2) best = { x: u.position.x, z: u.position.z, d2 };
+        }
+      }
+      if (best) {
+        return { label: 'HOSTAGES', x: best.x, y: 1.9, z: best.z, color: 'gold', pulse: false };
+      }
+      return { label: 'EXTRACTION', x: ezX, y: 1.9, z: ezZ, color: 'green', pulse: true };
+    }
+
+    if (snapshot.scenario.id === 'tactical_raid') {
+      let best: { x: number; z: number; d2: number } | null = null;
+      for (const u of snapshot.units) {
+        if (
+          u.alive &&
+          u.faction !== snapshot.playerFaction &&
+          u.role !== 'normie' &&
+          u.role !== 'vip' &&
+          u.role !== 'hostage'
+        ) {
+          const d2 = (u.position.x - refX) ** 2 + (u.position.z - refZ) ** 2;
+          if (!best || d2 < best.d2) best = { x: u.position.x, z: u.position.z, d2 };
+        }
+      }
+      if (best) {
+        return { label: 'ELIMINATE TARGET', x: best.x, y: 1.9, z: best.z, color: 'red', pulse: false };
+      }
+      return null;
+    }
+
+    if (snapshot.objective.carrierId) {
+      return { label: 'EXTRACTION', x: ezX, y: 1.9, z: ezZ, color: 'green', pulse: true };
+    }
+    if (!snapshot.objective.extracted) {
+      return {
+        label: 'VAULT BAG',
+        x: snapshot.objective.position.x,
+        y: 1.4,
+        z: snapshot.objective.position.z,
+        color: 'green',
+        pulse: false,
+      };
+    }
+    return null;
   }
 
   private getSelectedSquadLabel(snapshot: MatchSnapshot): string {
@@ -1309,9 +1433,16 @@ export class TacticalHUD {
     const mins = Math.floor(snapshot.roundTimeRemaining / 60);
     const secs = Math.floor(snapshot.roundTimeRemaining % 60);
     const timeStr = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-    const ms = snapshot.moralStanding;
-    const tierClass = ms.tier === 'Enforcer' ? 'tier-enforcer' : ms.tier === 'Rat' ? 'tier-rat' : 'tier-normie';
-    const facClass = snapshot.playerFaction === 'order' ? 'fac-order' : 'fac-outlaw';
+    const roleLabel = netState.isSpectator
+      ? 'SPECTATOR'
+      : snapshot.playerFaction === 'order'
+        ? 'ENFORCER'
+        : 'RAT';
+    const facClass = netState.isSpectator
+      ? 'badge-calm'
+      : snapshot.playerFaction === 'order'
+        ? 'fac-order'
+        : 'fac-outlaw';
     const alarmActive = snapshot.objective.alarmTriggered && !snapshot.objective.extracted;
     const getaway = snapshot.getawayEvent;
 
@@ -1331,7 +1462,7 @@ export class TacticalHUD {
     const hs = snapshot.hostageStats;
     const blackoutActive = snapshot.blackoutTimer > 0;
     const specCd = Math.ceil(snapshot.spectatorCooldown);
-    const sig = `${mode}|${snapshot.scenario.id}|${timeStr}|${this.debugCollapsed}|${snapshot.mapSeed}|${snapshot.playerFaction}|${snapshot.tournament.squadsPerFaction}|${ms.score}|${ms.tier}|${ms.probationActive ? Math.ceil(ms.probationTimer) : 0}|${heatStr}|${getaway?.triggered}|${netState.status}|${netState.roomName}|${netState.playerCount}|${netState.rttMs}|${netState.isSpectator}|${ns.alive}/${ns.total}/${ns.panicked}/${ns.escaped}/${ns.casualties}|${hs.rescued}/${hs.following}/${hs.alive}|${blackoutActive ? Math.ceil(snapshot.blackoutTimer) : 0}|${specCd}|${snapshot.playerCash}|${snapshot.doubleOrNothingStreak}`;
+    const sig = `${mode}|${snapshot.scenario.id}|${timeStr}|${this.debugCollapsed}|${snapshot.mapSeed}|${roleLabel}|${snapshot.tournament.squadsPerFaction}|${heatStr}|${getaway?.triggered}|${netState.status}|${netState.roomName}|${netState.playerCount}|${netState.rttMs}|${netState.isSpectator}|${ns.alive}/${ns.total}/${ns.panicked}/${ns.escaped}/${ns.casualties}|${hs.rescued}/${hs.following}/${hs.alive}|${blackoutActive ? Math.ceil(snapshot.blackoutTimer) : 0}|${specCd}|${snapshot.playerCash}|${snapshot.doubleOrNothingStreak}`;
     if (sig === this.lastTopStripSig) return;
     this.lastTopStripSig = sig;
     const hasCatalogSeed = MAP_CATALOG.some((m) => m.seed === snapshot.mapSeed);
@@ -1391,8 +1522,8 @@ export class TacticalHUD {
           <button class="mini-btn" data-act="new-seed">[M] NEXT</button>
         </div>
         <div class="tele-row">
-          <span class="tele-key">FACTION</span>
-          <span class="badge ${facClass}">${snapshot.playerFaction === 'order' ? 'ENFORCERS' : 'RATS'}</span>
+          <span class="tele-key">ROLE</span>
+          <span class="badge ${facClass}">${roleLabel}</span>
           <button class="mini-btn" data-act="swap-fac">[P] SWAP</button>
           <span class="tele-key" style="margin-left:8px;">SCALE</span>
           <span class="tele-val">${snapshot.tournament.squadsPerFaction}v${snapshot.tournament.squadsPerFaction}</span>
@@ -1416,13 +1547,6 @@ export class TacticalHUD {
           <span class="tele-key">TACTICAL</span>
           <button class="mini-btn" data-act="spec-blackout" ${specCd > 0 ? 'disabled' : ''}>BLACKOUT 5s${specCd > 0 ? ` (${specCd}s)` : ''}</button>
           <button class="mini-btn" data-act="spec-door" ${specCd > 0 ? 'disabled' : ''}>POP DOOR</button>
-        </div>
-        <div class="tele-row">
-          <span class="tele-key">MORAL</span>
-          <span class="badge ${tierClass}">${ms.tier.toUpperCase()} (${ms.score >= 0 ? '+' : ''}${ms.score})</span>
-          <button class="mini-btn" data-act="moral-down">[ -15</button>
-          <button class="mini-btn" data-act="moral-up">+15 ]</button>
-          ${ms.probationActive ? `<span class="prob-tag">PROB ${ms.probationTimer.toFixed(0)}s</span>` : ''}
         </div>
         <div class="tele-row">
           <span class="tele-key">HEAT</span>
@@ -1461,8 +1585,6 @@ export class TacticalHUD {
           this.lastTopStripSig = '';
         }
         else if (act === 'swap-fac') this.callbacks.onSwapFaction();
-        else if (act === 'moral-down') this.callbacks.onAdjustMoral(-15, 'HUD Moral Adjust (-15)');
-        else if (act === 'moral-up') this.callbacks.onAdjustMoral(+15, 'HUD Moral Adjust (+15)');
         else if (act === 'new-seed') this.callbacks.onCycleMapSeed();
         else if (act === 'spec-blackout') this.callbacks.onSpectatorPower('blackout');
         else if (act === 'spec-door') this.callbacks.onSpectatorPower('toggle_door');
@@ -1494,7 +1616,7 @@ export class TacticalHUD {
       : (cmd.adsBlend ?? 0);
     const isSniperScoped = cmd.weaponId === 'sniper' && adsBlend > 0.55;
 
-    // AWP Tactical Scope Overlay vs Dynamic CS Crosshair
+    // AWP Tactical Scope Overlay vs Dynamic Tactical Crosshair
     this.awpScopeEl.classList.toggle('hidden', !isSniperScoped);
     this.crosshairWrapEl.classList.toggle('hidden', isSniperScoped);
 
@@ -1604,7 +1726,8 @@ export class TacticalHUD {
 
     // Visual Bottom-Right Weapon Silhouette, Giant Ammo, Bullet Pips & Gear Slots
     const kb = this.settings.keybinds;
-    const wepSig = `${cmd.weaponId}|${cmd.ammo}|${cmd.reserveAmmo}|${cmd.magSize}|${cmd.flashbangs}|${snapshot.playerSmokes}|${kb.flashbang}|${kb.smoke}|${kb.buyMenu}`;
+    const c4Count = snapshot.playerC4 ?? 0;
+    const wepSig = `${cmd.weaponId}|${cmd.ammo}|${cmd.reserveAmmo}|${cmd.magSize}|${cmd.flashbangs}|${snapshot.playerSmokes}|${c4Count}|${kb.flashbang}|${kb.smoke}|${kb.buyMenu}`;
     if (wepSig !== this.lastWeaponHudSig) {
       this.lastWeaponHudSig = wepSig;
       const isLow = cmd.ammo <= Math.max(2, Math.floor(cmd.magSize * 0.2));
@@ -1633,7 +1756,12 @@ export class TacticalHUD {
           <span class="aaa-keycap">${formatKeyLabel(kb.smoke)}</span>
           <span>${snapshot.playerSmokes}</span>
         </span>
-        <span class="aaa-gear-slot" title="CS Armory Buy Menu">
+        <span class="aaa-gear-slot ${c4Count === 0 ? 'empty' : ''}" title="C4 Breach Charge [4]">
+          ${getIconSvg('c4', 13)}
+          <span class="aaa-keycap">4</span>
+          <span>${c4Count}</span>
+        </span>
+        <span class="aaa-gear-slot" title="Buy Menu">
           <span class="aaa-keycap">${formatKeyLabel(kb.buyMenu)}</span>
           <span>SHOP</span>
         </span>
@@ -1810,6 +1938,97 @@ export class TacticalHUD {
       }
     }
 
+    // 3D-Projected Floating Objective Waypoint Marker (clamps cleanly to screen edges with directional chevron!)
+    const renderWaypointMarker = (wp: {
+      label: string;
+      x: number;
+      y: number;
+      z: number;
+      color: 'green' | 'gold' | 'cyan' | 'red';
+      pulse: boolean;
+    }): void => {
+      const refUnit = snapshot.chase.active
+        ? snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van')
+        : snapshot.units.find((u) => u.id === snapshot.commanderId);
+      const rx = refUnit ? refUnit.position.x : 0;
+      const rz = refUnit ? refUnit.position.z : 0;
+      const distM = Math.round(Math.hypot(wp.x - rx, wp.z - rz));
+
+      this.tempVec.set(wp.x, wp.y, wp.z).project(camera);
+      const behind = this.tempVec.z > 1;
+      let sx = (this.tempVec.x * 0.5 + 0.5) * w;
+      let sy = (-this.tempVec.y * 0.5 + 0.5) * h;
+
+      if (behind) {
+        sx = w - sx;
+        sy = h - 72;
+      }
+
+      const padX = 56;
+      const padTop = 74;
+      const padBot = 92;
+      const offScreen =
+        behind || sx < padX || sx > w - padX || sy < padTop || sy > h - padBot;
+      const cx = Math.max(padX, Math.min(w - padX, sx));
+      const cy = Math.max(padTop, Math.min(h - padBot, sy));
+
+      let chevron = '';
+      if (offScreen) {
+        if (cx <= padX + 2) chevron = '◀ ';
+        else if (cx >= w - padX - 2) chevron = ' ▶';
+        else if (cy <= padTop + 2) chevron = '▲ ';
+        else chevron = '▼ ';
+      }
+
+      const text =
+        chevron === ' ▶'
+          ? `${wp.label} • ${distM}m${chevron}`
+          : `${chevron}${wp.label} • ${distM}m`;
+
+      fragments.push(
+        `<div class="aaa-obj-waypoint ${wp.color} ${wp.pulse ? 'pulse' : ''}" style="left:${cx.toFixed(1)}px;top:${cy.toFixed(1)}px">
+          <div class="aaa-obj-diamond"></div>
+          <div class="aaa-obj-wp-label">${this.escapeHtml(text)}</div>
+        </div>`
+      );
+    };
+
+    const primaryWp = this.getPrimaryObjectiveTarget(snapshot);
+    if (primaryWp) {
+      renderWaypointMarker(primaryWp);
+    }
+
+    // In Hot Pursuit, also project a PASS GAP marker on the nearest upcoming Heat 3+ roadblock!
+    if (snapshot.chase.active && snapshot.chase.roadblocks && snapshot.chase.roadblocks.length > 0) {
+      const van = snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van');
+      if (van) {
+        let nearestRb: { x: number; z: number; dist: number } | null = null;
+        for (const rb of snapshot.chase.roadblocks) {
+          if (!rb.active) continue;
+          const distAhead = van.position.z - rb.z;
+          if (distAhead > 4 && distAhead < 170) {
+            if (!nearestRb || distAhead < nearestRb.dist) {
+              nearestRb = {
+                x: (rb.gapMinX + rb.gapMaxX) / 2,
+                z: rb.z,
+                dist: distAhead,
+              };
+            }
+          }
+        }
+        if (nearestRb) {
+          renderWaypointMarker({
+            label: 'PASS GAP',
+            x: nearestRb.x,
+            y: 1.6,
+            z: nearestRb.z,
+            color: 'cyan',
+            pulse: true,
+          });
+        }
+      }
+    }
+
     // Floating damage numbers in BOTH modes
     for (const dmg of snapshot.recentDamage) {
       const age = snapshot.timeSeconds - dmg.timestamp;
@@ -1900,7 +2119,7 @@ export class TacticalHUD {
     const airtime = van?.airtime ?? 0;
 
     this.chaseBannerEl.innerHTML = `
-      ${snapshot.chase.eventToast ? `<div class="nfs-toast">${snapshot.chase.eventToast}</div>` : ''}
+      ${snapshot.chase.eventToast ? `<div class="pursuit-toast">${snapshot.chase.eventToast}</div>` : ''}
       <div class="chase-row">
         <span class="badge badge-alarm">HEAT ${snapshot.chase.heatLevel} ${heatStars}</span>
         <span class="chase-pill ${snapshot.chase.seat === 'driver' ? 'seat-drv' : 'seat-gun'}">
@@ -1952,16 +2171,16 @@ export class TacticalHUD {
       }
     `;
 
-    // NFS-style Speedometer / Gear / RPM / NOS Boost Card
+    // Pursuit Speedometer / Gear / RPM / NOS Boost Card
     if (van) {
       this.nfsSpeedoEl.innerHTML = `
-        <div class="nfs-spd-top">
-          <div class="nfs-kmh">${speedKmh}<span>KM/H</span></div>
-          <div class="nfs-gear">G${van.gear}</div>
+        <div class="pursuit-spd-top">
+          <div class="pursuit-kmh">${speedKmh}<span>KM/H</span></div>
+          <div class="pursuit-gear">G${van.gear}</div>
         </div>
-        <div class="nfs-bar-label">RPM ${van.drifting ? '<strong style="color:#facc15;">• DRIFTING!</strong>' : ''}</div>
+        <div class="pursuit-bar-label">RPM ${van.drifting ? '<strong style="color:#facc15;">• DRIFTING!</strong>' : ''}</div>
         <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(van.rpm * 100)}%;background:${van.rpm > 0.85 ? '#ef4444' : '#facc15'};"></div></div>
-        <div class="nfs-bar-label" style="margin-top:6px;color:#38bdf8;">[SHIFT] NOS ${Math.round(van.nitro)}% ${van.boosting ? '⚡ BOOST!' : ''}</div>
+        <div class="pursuit-bar-label" style="margin-top:6px;color:#38bdf8;">[SHIFT] NOS ${Math.round(van.nitro)}% ${van.boosting ? '⚡ BOOST!' : ''}</div>
         <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(van.nitro)}%;background:#38bdf8;"></div></div>
       `;
     }
@@ -1969,15 +2188,15 @@ export class TacticalHUD {
 
   private renderBuyMenu(snapshot: MatchSnapshot): void {
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
-    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.ownedWeapons.join(',')}`;
+    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.ownedWeapons.join(',')}`;
     if (sig === this.lastBuyMenuSig) return;
     this.lastBuyMenuSig = sig;
 
     this.buyMenuEl.innerHTML = `
-      <div class="tourney-panel" style="width:740px;">
+      <div class="tourney-panel" style="width:820px;">
         <div class="tourney-header">
           <div>
-            <div class="tourney-kicker">COUNTER-STRIKE STYLE ARMORY &amp; TACTICAL ECONOMY</div>
+            <div class="tourney-kicker">TACTICAL ARMORY &amp; LOADOUT ECONOMY (8 WEAPONS)</div>
             <h2>BUY MENU — CASH: <span style="color:#4ade80;">$${snapshot.playerCash}</span></h2>
           </div>
           <button class="re-btn" data-buy-close>CLOSE [U]</button>
@@ -1994,6 +2213,7 @@ export class TacticalHUD {
                 <span class="bc-cat">${w.category}</span>
                 <span class="bc-price">${equipped ? 'EQUIPPED' : owned ? 'OWNED' : `$${w.price}`}</span>
               </div>
+              <div style="margin:3px 0;color:#e2e8f0;opacity:0.9;">${getWeaponSilhouetteSvg(w.id, 96, 30)}</div>
               <div class="bc-name">${w.name}</div>
               <div class="bc-desc">${w.description}</div>
               <div class="bc-stats">DMG: ${w.bodyDamage}/${w.headDamage} • MAG: ${w.magSize}${w.pellets > 1 ? ` (${w.pellets}x)` : ''}</div>
@@ -2001,10 +2221,11 @@ export class TacticalHUD {
           }).join('')}
         </div>
 
-        <div class="buy-gear-row">
-          <button class="re-btn primary" data-buy-gear="armor">BUY KEVLAR ARMOR (+50 AP) — $650 (Cur: ${cmd ? Math.ceil(cmd.armor) : 0})</button>
-          <button class="re-btn emerald" data-buy-gear="flashbang">BUY FLASHBANG x2 — $300 (Cur: ${cmd?.flashbangs ?? 0}/4)</button>
-          <button class="re-btn" data-buy-gear="smoke">BUY SMOKE x2 — $250 (Cur: ${snapshot.playerSmokes}/4)</button>
+        <div class="buy-gear-row" style="flex-wrap:wrap;">
+          <button class="re-btn primary" data-buy-gear="armor">BUY KEVLAR (+50 AP) — $650 (${cmd ? Math.ceil(cmd.armor) : 0})</button>
+          <button class="re-btn emerald" data-buy-gear="flashbang">BUY FLASH x2 — $300 (${cmd?.flashbangs ?? 0}/4)</button>
+          <button class="re-btn" data-buy-gear="smoke">BUY SMOKE x2 — $250 (${snapshot.playerSmokes}/4)</button>
+          <button class="re-btn" data-buy-gear="c4" style="border-color:#f97316;color:#fed7aa;">BUY C4 CHARGE [4] — $350 (${snapshot.playerC4 ?? 0}/2)</button>
         </div>
         <div class="t-log" style="margin-top:10px;">
           EARN CASH: Kill +$300 (+$150 HS) • Vault Bag +$500 • Takedown +$400 • Near Miss +$100 • Secure Normie +$250 • Camera/Laser +$150 • Round Win +$1,500 • Fine for shooting Normies -$500
@@ -2024,7 +2245,7 @@ export class TacticalHUD {
     );
     this.buyMenuEl.querySelectorAll('[data-buy-gear]').forEach((el) =>
       el.addEventListener('click', () => {
-        const g = (el as HTMLElement).dataset.buyGear as 'armor' | 'flashbang' | 'smoke';
+        const g = (el as HTMLElement).dataset.buyGear as 'armor' | 'flashbang' | 'smoke' | 'c4';
         this.callbacks.onBuyGear(g);
         this.lastBuyMenuSig = '';
       })
@@ -2297,7 +2518,7 @@ export class TacticalHUD {
   }
 
   /**
-   * Old-School Server Browser & Host Panel (classic CS 1.6 / Rainbow Six / BF1942 style).
+   * Dedicated Server Browser & Host Panel.
    * Lists every active authoritative room on the host with live player/spectator counts,
    * scenario mode, modular map seed, ping, sorting/filtering, 1-click Join, and Host New Server.
    */

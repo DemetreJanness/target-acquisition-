@@ -63,6 +63,7 @@ export class InputManager {
   private seatSwapPressed = false;
   private flashbangPressed = false;
   private smokePressed = false;
+  private c4Pressed = false;
   private adsHeld = false;
   private draggingLook = false;
 
@@ -312,6 +313,9 @@ export class InputManager {
           }
           if (e.code === kb.smoke) {
             this.smokePressed = true;
+          }
+          if (e.code === 'Digit4') {
+            this.c4Pressed = true;
           }
         } else {
           // Top-Down planning hotkeys
@@ -635,6 +639,7 @@ export class InputManager {
       seatSwapPressed: !blocked && this.seatSwapPressed,
       flashbangPressed: !blocked && this.flashbangPressed,
       smokePressed: !blocked && this.smokePressed,
+      c4Pressed: !blocked && this.c4Pressed,
       adsHeld: !blocked && (inFps || inGunner) && this.adsHeld,
       leanInput,
       aimDoorId: this.hoveredDoorId,
@@ -650,6 +655,7 @@ export class InputManager {
     this.seatSwapPressed = false;
     this.flashbangPressed = false;
     this.smokePressed = false;
+    this.c4Pressed = false;
     this.crouchJustPressed = false;
     this.jumpPressed = false;
 

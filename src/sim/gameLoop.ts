@@ -33,6 +33,7 @@ import type {
   AABB,
   AITrait,
   AudioEvent,
+  C4ChargeEvent,
   CaptainOrder,
   ChaseState,
   DamageNumberEvent,
@@ -140,6 +141,7 @@ export class TacticalSimulation {
   private securedNormieIds = new Set<string>();
   private flashbangs: FlashbangEvent[] = [];
   private smokes: SmokeGrenadeEvent[] = [];
+  private c4Events: C4ChargeEvent[] = [];
   private roundSummary: RoundSummary | null = null;
   private readonly roundDamageByUnit = new Map<string, number>();
   private readonly roundHitsByUnit = new Map<string, { hits: number; headshots: number }>();
@@ -230,6 +232,7 @@ export class TacticalSimulation {
     this.securedNormieIds.clear();
     this.flashbangs = [];
     this.smokes = [];
+    this.c4Events = [];
     this.roundSummary = null;
     this.roundDamageByUnit.clear();
     this.roundHitsByUnit.clear();
@@ -801,7 +804,7 @@ export class TacticalSimulation {
     return { ok: true, msg: `Equipped ${spec.name}` };
   }
 
-  public buyGear(kind: 'armor' | 'flashbang' | 'smoke'): { ok: boolean; msg: string } {
+  public buyGear(kind: 'armor' | 'flashbang' | 'smoke' | 'c4'): { ok: boolean; msg: string } {
     const cmd = this.getCommander();
     if (!cmd || !cmd.alive) return { ok: false, msg: 'Commander down' };
 
@@ -830,6 +833,16 @@ export class TacticalSimulation {
       cmd.smokes = Math.min(4, cmd.smokes + 2);
       this.pushAudio('door_open', cmd.position, 0.7);
       return { ok: true, msg: '+2 Smoke Grenades purchased' };
+    }
+
+    if (kind === 'c4') {
+      const curC4 = cmd.c4Charges ?? 0;
+      if (curC4 >= 2) return { ok: false, msg: 'Max C4 charges (2)' };
+      if (this.playerCash < 350) return { ok: false, msg: 'Need $350 for C4 Breach Charge' };
+      this.playerCash -= 350;
+      cmd.c4Charges = Math.min(2, curC4 + 1);
+      this.pushAudio('go_code', cmd.position, 0.75);
+      return { ok: true, msg: '+1 C4 Breach Charge purchased' };
     }
     return { ok: false, msg: 'Unknown gear' };
   }
@@ -942,6 +955,66 @@ export class TacticalSimulation {
     });
     this.pushAudio('door_open', eye, 0.7);
     return true;
+  }
+
+  public triggerC4Breach(unit: UnitState): boolean {
+    if (this.phase === 'planning' || !unit.alive || (unit.c4Charges ?? 0) <= 0) return false;
+    const eye = this.getEffectiveEyePos(unit);
+    const dir = forwardFromYawPitch(unit.yaw, unit.pitch);
+
+    // Priority 1: Aimed unbreached soft wall within 3.0m
+    const softWall = raycastAimedSoftWall(eye, dir, 3.0, this.activeColliders, this.doors);
+    if (softWall && !this.c4Events.some((c) => !c.detonated && c.targetId === softWall.id)) {
+      unit.c4Charges = Math.max(0, (unit.c4Charges ?? 0) - 1);
+      this.c4Events.push({
+        id: `c4_${++this.eventCounter}`,
+        position: {
+          x: (softWall.minX + softWall.maxX) * 0.5,
+          y: 1.25,
+          z: (softWall.minZ + softWall.maxZ) * 0.5,
+        },
+        targetKind: 'soft_wall',
+        targetId: softWall.id,
+        planterId: unit.id,
+        planterFaction: unit.faction,
+        fuseTimer: 1.4,
+        fuseDuration: 1.4,
+        detonated: false,
+        detonateAge: 0,
+        blastRadius: 4.5,
+      });
+      this.pushAudio('go_code', unit.position, 0.9);
+      return true;
+    }
+
+    // Priority 2: Aimed closed door within 3.0m
+    const aimRes = this.getAimedDoorAndPoint(eye, dir);
+    if (
+      aimRes.door &&
+      !aimRes.door.isOpen &&
+      (aimRes.doorDist ?? 99) <= 3.0 &&
+      !this.c4Events.some((c) => !c.detonated && c.targetId === aimRes.door!.id)
+    ) {
+      const door = aimRes.door;
+      unit.c4Charges = Math.max(0, (unit.c4Charges ?? 0) - 1);
+      this.c4Events.push({
+        id: `c4_${++this.eventCounter}`,
+        position: { x: door.centerPos.x, y: 1.2, z: door.centerPos.z },
+        targetKind: 'door',
+        targetId: door.id,
+        planterId: unit.id,
+        planterFaction: unit.faction,
+        fuseTimer: 1.4,
+        fuseDuration: 1.4,
+        detonated: false,
+        detonateAge: 0,
+        blastRadius: 4.5,
+      });
+      this.pushAudio('go_code', unit.position, 0.9);
+      return true;
+    }
+
+    return false;
   }
 
   public throwSmokeGrenade(thrower: UnitState): boolean {
@@ -1059,6 +1132,7 @@ export class TacticalSimulation {
       blindedTimer: 0,
       flashbangs: params.isPlayerControlled || params.role === 'breacher' ? 2 : 0,
       smokes: params.isPlayerControlled || params.role === 'breacher' ? 2 : 0,
+      c4Charges: params.isPlayerControlled || params.role === 'breacher' ? 1 : 0,
       lean: 0,
       ads: false,
       adsBlend: 0,
@@ -1704,9 +1778,10 @@ export class TacticalSimulation {
       }
     }
 
-    // Update flashbang & smoke grenades
+    // Update flashbangs, smokes & C4 breaching charges
     this.updateFlashbangs(dt);
     this.updateSmokes(dt);
+    this.updateC4Charges(dt);
 
     // Update Hostage Rescue escort following & extraction
     if (this.scenario.objectiveType === 'hostage_rescue') {
@@ -1932,6 +2007,131 @@ export class TacticalSimulation {
           this.doors,
           this.navGrid
         );
+      }
+    }
+  }
+
+  private updateC4Charges(dt: number): void {
+    for (let i = this.c4Events.length - 1; i >= 0; i--) {
+      const c4 = this.c4Events[i];
+      if (c4.detonated) {
+        c4.detonateAge += dt;
+        if (c4.detonateAge >= 0.65) {
+          this.c4Events.splice(i, 1);
+        }
+        continue;
+      }
+
+      const prevFuse = c4.fuseTimer;
+      c4.fuseTimer -= dt;
+      if ((prevFuse > 0.9 && c4.fuseTimer <= 0.9) || (prevFuse > 0.4 && c4.fuseTimer <= 0.4)) {
+        this.pushAudio('alarm_pulse', c4.position, 0.55);
+      }
+
+      if (c4.fuseTimer <= 0) {
+        c4.detonated = true;
+        c4.detonateAge = 0;
+
+        // Shatter door or soft wall & rebake NavGrid
+        if (c4.targetKind === 'soft_wall') {
+          this.breachSoftWall(c4.targetId);
+        } else {
+          const door = this.doors.find((d) => d.id === c4.targetId);
+          if (door) {
+            door.isOpen = true;
+            door.openFraction = 1;
+            door.breached = true;
+          }
+          this.pushAudio('wall_breach', c4.position, 1.0);
+        }
+
+        notifyAIOfSound(
+          { x: c4.position.x, z: c4.position.z },
+          32.0,
+          c4.planterFaction,
+          this.units,
+          this.doors,
+          this.navGrid
+        );
+
+        const planter = this.units.find((u) => u.id === c4.planterId);
+        // Concuss & deal up to 85 blast damage to enemies within 4.5m!
+        for (const victim of this.units) {
+          if (!victim.alive || victim.faction === c4.planterFaction) continue;
+          if (victim.role === 'normie' || victim.role === 'vip' || victim.role === 'hostage') continue;
+          const dist = Math.hypot(
+            victim.position.x - c4.position.x,
+            victim.position.z - c4.position.z
+          );
+          if (dist > c4.blastRadius) continue;
+
+          const falloff = Math.max(0.4, 1 - (dist / c4.blastRadius) * 0.6);
+          const dmg = Math.round(85 * falloff);
+          victim.health = Math.max(0, victim.health - dmg);
+          victim.hitFlashTimer = 0.24;
+          victim.blindedTimer = Math.max(victim.blindedTimer, 2.4);
+
+          if (planter) {
+            this.roundDamageByUnit.set(
+              planter.id,
+              (this.roundDamageByUnit.get(planter.id) ?? 0) + dmg
+            );
+          }
+
+          let killed = false;
+          if (victim.health <= 0) {
+            victim.alive = false;
+            victim.aiState = 'DEAD';
+            killed = true;
+            if (victim.carryingObjective) this.dropObjective(victim);
+            if (planter) {
+              planter.kills++;
+              const killWindow = this.unitKillTimestamps.get(planter.id) ?? [];
+              killWindow.push(this.timeSeconds);
+              const recent = killWindow.filter((t) => this.timeSeconds - t <= 10.0);
+              if (recent.length >= 3) {
+                planter.adrenalineTimer = 8.0;
+                this.unitKillTimestamps.set(planter.id, []);
+                this.pushAudio('getaway_trigger', planter.position, 0.95);
+                if (planter.isPlayerControlled) this.awardCash(200);
+              } else {
+                this.unitKillTimestamps.set(planter.id, recent);
+              }
+              this.killFeed.unshift({
+                id: `kf_${++this.eventCounter}`,
+                time: this.timeSeconds,
+                killerCallsign: planter.callsign,
+                killerFaction: planter.faction,
+                victimCallsign: victim.callsign,
+                victimFaction: victim.faction,
+                headshot: false,
+              });
+              if (this.killFeed.length > 6) this.killFeed.length = 6;
+              if (planter.isPlayerControlled) {
+                this.awardCash(350);
+              }
+            }
+          }
+
+          this.recentDamage.push({
+            id: `dmg_${++this.eventCounter}`,
+            position: { x: victim.position.x, y: 1.4, z: victim.position.z },
+            amount: dmg,
+            headshot: false,
+            killed,
+            timestamp: this.timeSeconds,
+          });
+
+          if (planter?.isPlayerControlled) {
+            this.playerHitMarker = {
+              active: true,
+              killed,
+              headshot: false,
+              timer: killed ? 0.3 : 0.18,
+            };
+            this.pushAudio(killed ? 'kill_confirm' : 'hit_body', victim.position, 1.0);
+          }
+        }
       }
     }
   }
@@ -2179,10 +2379,12 @@ export class TacticalSimulation {
                 : PLAYER_WALK_SPEED;
             const adrenalineMult = cmd.adrenalineTimer > 0 ? 1.14 : 1.0;
             const adsSpeedMult = 1 - 0.25 * cmd.adsBlend;
+            const weaponMoveMult = getWeapon(cmd.weaponId).moveSpeedMult ?? 1.0;
             const speed =
               (cmd.carryingObjective ? baseSpeed * BAG_CARRY_MULTIPLIER : baseSpeed) *
               adrenalineMult *
-              adsSpeedMult;
+              adsSpeedMult *
+              weaponMoveMult;
 
             let mx = fwd.x * intent.moveForward + right.x * intent.moveRight;
             let mz = fwd.z * intent.moveForward + right.z * intent.moveRight;
@@ -2254,6 +2456,11 @@ export class TacticalSimulation {
       // [H] Throw Tactical Smoke Grenade (disabled during Planning Phase)
       if (!isPlanning && intent.smokePressed && cmd.smokes > 0) {
         this.throwSmokeGrenade(cmd);
+      }
+
+      // [4] Plant Tactical C4 Breaching Charge on aimed soft wall or closed door within 3.0m
+      if (!isPlanning && intent.c4Pressed && (cmd.c4Charges ?? 0) > 0) {
+        this.triggerC4Breach(cmd);
       }
 
       // Reload
@@ -2372,7 +2579,10 @@ export class TacticalSimulation {
       } else if (nearbyLaser) {
         this.contextualPrompt = '[E] DISARM LASER TRIPWIRE (+$150)  |  OR CROUCH/SLIDE UNDER';
       } else if (aimedSoftWall) {
-        this.contextualPrompt = '[E] BREACH SOFT WALL (BLOWS 2m OPENING)';
+        this.contextualPrompt =
+          !isPlanning && (cmd.c4Charges ?? 0) > 0
+            ? '[E] BREACH SOFT WALL  |  [4] PLANT C4 CHARGE'
+            : '[E] BREACH SOFT WALL (BLOWS 2m OPENING)';
       } else if (nearbyNormie) {
         this.contextualPrompt =
           this.playerFaction === 'order'
@@ -3275,12 +3485,14 @@ export class TacticalSimulation {
       normieStats,
       flashbangs: this.flashbangs,
       smokes: this.smokes,
+      c4Events: this.c4Events.map((c) => ({ ...c, position: { ...c.position } })),
       playerBlindedTimer: cmd.blindedTimer,
       playerLean: cmd.lean,
       playerAds: Boolean(cmd.ads),
       playerAdsBlend: Number.isFinite(cmd.adsBlend) ? (cmd.adsBlend as number) : 0,
       playerAdrenalineTimer: cmd.adrenalineTimer,
       playerSmokes: cmd.smokes,
+      playerC4: cmd.c4Charges ?? 0,
       roundSummary: this.roundSummary ? { ...this.roundSummary } : null,
       hostageStats,
       doubleOrNothingStreak: this.doubleOrNothingStreak,

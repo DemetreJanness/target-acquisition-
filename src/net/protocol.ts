@@ -70,6 +70,18 @@ export interface CreateRoomRequest {
   mapSeed: number;
 }
 
+export interface QuickMatchRequest {
+  preferredScenario?: ScenarioId;
+  callsign?: string;
+  faction?: Faction;
+}
+
+export interface QuickMatchResponse {
+  roomId: string;
+  created: boolean;
+  room?: ServerListing;
+}
+
 export interface AccountProfile {
   sub: string;
   name: string;
@@ -126,7 +138,7 @@ export type TacticalCmdPayload =
     }
   | { cmd: 'order_response'; response: 'roger' | 'declined' }
   | { cmd: 'buy_weapon'; weaponId: WeaponId }
-  | { cmd: 'buy_gear'; kind: 'armor' | 'flashbang' | 'smoke' }
+  | { cmd: 'buy_gear'; kind: 'armor' | 'flashbang' | 'smoke' | 'c4' }
   | { cmd: 'moral_shift'; delta: number; reason: string }
   | { cmd: 'map_seed'; seed: number }
   | { cmd: 'launch_scenario'; scenarioId: ScenarioId }
@@ -192,6 +204,10 @@ export type ServerMessage =
       channel: ChatChannel;
       text: string;
       ts: number;
+    }
+  | {
+      type: 'chat_history';
+      messages: ChatMessage[];
     }
   | {
       type: 'voice_peers';

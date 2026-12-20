@@ -33,7 +33,7 @@ export const ACHIEVEMENT_CATEGORY_LABELS: Record<AchievementCategory, string> = 
   WEAPONS: 'Weapons Arsenal',
   BREACHING: 'CQB Breaching',
   MAPS: '25-Map Mastery',
-  PURSUIT: 'NFS Hot Pursuit',
+  PURSUIT: 'Hot Pursuit',
   MORAL: 'Moral Standing & Normies',
   ECONOMY: 'Heist Economy',
   RANKED: 'Ranked Ladder',
@@ -99,6 +99,18 @@ export interface PlayerAccountStats {
   clutchesWon: number;
   squadOrdersIssued: number;
   playtimeMinutes: number;
+  hostagesRescued: number;
+  wallBangKills: number;
+  adrenalineStreaks: number;
+  smokesDeployed: number;
+  scopedSniperHeadshots: number;
+  c4Breaches: number;
+  fourActEscapes: number;
+  bigAirJumps: number;
+  maxChaseCombo: number;
+  choppersSurvived: number;
+  syncDoorBreaches: number;
+  captainOrdersIssued: number;
 }
 
 export function createDefaultStats(): PlayerAccountStats {
@@ -144,6 +156,18 @@ export function createDefaultStats(): PlayerAccountStats {
     clutchesWon: 0,
     squadOrdersIssued: 0,
     playtimeMinutes: 0,
+    hostagesRescued: 0,
+    wallBangKills: 0,
+    adrenalineStreaks: 0,
+    smokesDeployed: 0,
+    scopedSniperHeadshots: 0,
+    c4Breaches: 0,
+    fourActEscapes: 0,
+    bigAirJumps: 0,
+    maxChaseCombo: 0,
+    choppersSurvived: 0,
+    syncDoorBreaches: 0,
+    captainOrdersIssued: 0,
   };
 }
 
@@ -1037,8 +1061,176 @@ const SPECIAL_ACHIEVEMENTS: AchievementDef[] = [
   ),
 ];
 
+// ---------------------------------------------------------------------------
+// 11. EXPANDED TACTICAL & HOT PURSUIT MECHANICS (66 achievements -> 536 total)
+// ---------------------------------------------------------------------------
+const EXPANDED_ACHIEVEMENTS: AchievementDef[] = [
+  ...buildLadder(
+    'moral_hostages_rescued',
+    'MORAL',
+    'hostagesRescued',
+    (n) => `Escort and extract ${fmt(n)} ${n === 1 ? 'hostage' : 'hostages'} safely to the Extraction Bay.`,
+    [
+      { threshold: 1, title: 'Safe Hands', rarity: 'COMMON' },
+      { threshold: 3, title: 'Extraction Escort', rarity: 'COMMON' },
+      { threshold: 10, title: 'Hostage Lifesaver', rarity: 'RARE' },
+      { threshold: 25, title: 'Zero-Loss Negotiator', rarity: 'RARE' },
+      { threshold: 50, title: 'Shield of the Captives', rarity: 'EPIC' },
+      { threshold: 100, title: 'Supreme Rescue Commander', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'combat_wallbangs',
+    'COMBAT',
+    'wallBangKills',
+    (n) => `Eliminate ${fmt(n)} hostile ${n === 1 ? 'operator' : 'operators'} through soft cover or doors.`,
+    [
+      { threshold: 1, title: 'Through the Drywall', rarity: 'COMMON' },
+      { threshold: 5, title: 'X-Ray Intuition', rarity: 'COMMON' },
+      { threshold: 15, title: 'Paper-Thin Cover', rarity: 'RARE' },
+      { threshold: 35, title: 'Ballistic Penetrator', rarity: 'RARE' },
+      { threshold: 75, title: 'No Wall Is Safe', rarity: 'EPIC' },
+      { threshold: 150, title: 'Ghost of Penetration', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'combat_adrenaline',
+    'COMBAT',
+    'adrenalineStreaks',
+    (n) => `Trigger ${fmt(n)} multi-kill Adrenaline Surge ${n === 1 ? 'streak' : 'streaks'}.`,
+    [
+      { threshold: 1, title: 'Pulse Spike', rarity: 'COMMON' },
+      { threshold: 3, title: 'Flow State', rarity: 'COMMON' },
+      { threshold: 10, title: 'Adrenaline Rush', rarity: 'RARE' },
+      { threshold: 25, title: 'Hyper-Focused', rarity: 'RARE' },
+      { threshold: 60, title: 'Unstoppable Momentum', rarity: 'EPIC' },
+      { threshold: 120, title: 'Overclocked Apex', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'breach_smokes',
+    'BREACHING',
+    'smokesDeployed',
+    (n) => `Deploy ${fmt(n)} tactical smoke ${n === 1 ? 'screen' : 'screens'} to mask movement.`,
+    [
+      { threshold: 1, title: 'Smoke Out!', rarity: 'COMMON' },
+      { threshold: 5, title: 'Fog of War', rarity: 'COMMON' },
+      { threshold: 15, title: 'Line-of-Sight Breaker', rarity: 'RARE' },
+      { threshold: 40, title: 'Cloud Tactician', rarity: 'RARE' },
+      { threshold: 100, title: 'Phantom Veil', rarity: 'EPIC' },
+      { threshold: 250, title: 'Master of Obscuration', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'wpn_scoped_headshots',
+    'WEAPONS',
+    'scopedSniperHeadshots',
+    (n) => `Land ${fmt(n)} scoped AWP Marksman ${n === 1 ? 'headshot' : 'headshots'}.`,
+    [
+      { threshold: 1, title: 'Mil-Dot Bullseye', rarity: 'COMMON' },
+      { threshold: 5, title: 'Breath Held Steady', rarity: 'COMMON' },
+      { threshold: 15, title: 'Optic Precision', rarity: 'RARE' },
+      { threshold: 40, title: 'Glass-Eye Executioner', rarity: 'RARE' },
+      { threshold: 100, title: 'Long-Range Surgeon', rarity: 'EPIC' },
+      { threshold: 250, title: 'Mythic Scoped Deadeye', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'breach_c4',
+    'BREACHING',
+    'c4Breaches',
+    (n) => `Detonate ${fmt(n)} tactical C4 breaching ${n === 1 ? 'charge' : 'charges'} on doors or soft walls.`,
+    [
+      { threshold: 1, title: 'Fire in the Hole', rarity: 'COMMON' },
+      { threshold: 5, title: 'Explosive Entry', rarity: 'COMMON' },
+      { threshold: 15, title: 'Demolitions Expert', rarity: 'RARE' },
+      { threshold: 35, title: 'Shockwave Breacher', rarity: 'RARE' },
+      { threshold: 75, title: 'Blast-Door Eradicator', rarity: 'EPIC' },
+      { threshold: 150, title: 'C4 Grandmaster', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'pursuit_four_act',
+    'PURSUIT',
+    'fourActEscapes',
+    (n) => `Survive all 4 Acts of a full Hot Pursuit highway escape ${fmt(n)} ${n === 1 ? 'time' : 'times'}.`,
+    [
+      { threshold: 1, title: 'Four-Act Fugitive', rarity: 'COMMON' },
+      { threshold: 3, title: 'Full-Course Wheelman', rarity: 'RARE' },
+      { threshold: 10, title: 'Highway Marathon Ace', rarity: 'RARE' },
+      { threshold: 25, title: 'Escape Tunnel Sovereign', rarity: 'EPIC' },
+      { threshold: 50, title: 'Unbreakable Four-Act Legend', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'pursuit_big_air',
+    'PURSUIT',
+    'bigAirJumps',
+    (n) => `Launch ${fmt(n)} Big Air highway ramp ${n === 1 ? 'jump' : 'jumps'} during Hot Pursuit.`,
+    [
+      { threshold: 1, title: 'Cleared for Takeoff', rarity: 'COMMON' },
+      { threshold: 5, title: 'Ramp Runner', rarity: 'COMMON' },
+      { threshold: 15, title: 'Airborne Outlaw', rarity: 'RARE' },
+      { threshold: 40, title: 'Stunt Highwayman', rarity: 'EPIC' },
+      { threshold: 100, title: 'Gravity Optional', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'pursuit_combo',
+    'PURSUIT',
+    'maxChaseCombo',
+    (n) => `Chain a ${n}x Hot Pursuit chase combo multiplier in a single escape.`,
+    [
+      { threshold: 2, title: 'Double Multiplier', rarity: 'COMMON' },
+      { threshold: 4, title: 'Quad Chain Driver', rarity: 'RARE' },
+      { threshold: 6, title: 'Sixfold Adrenaline', rarity: 'RARE' },
+      { threshold: 8, title: 'Octane Overdrive', rarity: 'EPIC' },
+      { threshold: 12, title: 'Twelve-X Highway God', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'pursuit_chopper',
+    'PURSUIT',
+    'choppersSurvived',
+    (n) => `Evade the Heat 5 Police Chopper spotlight and escape ${fmt(n)} ${n === 1 ? 'time' : 'times'}.`,
+    [
+      { threshold: 1, title: 'Out of the Spotlight', rarity: 'COMMON' },
+      { threshold: 3, title: 'Rotor Dodger', rarity: 'RARE' },
+      { threshold: 10, title: 'Chopper Ghost', rarity: 'RARE' },
+      { threshold: 25, title: 'Sky-Watch Nemesis', rarity: 'EPIC' },
+      { threshold: 50, title: 'Untrackable From Above', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'breach_sync_doors',
+    'BREACHING',
+    'syncDoorBreaches',
+    (n) => `Execute ${fmt(n)} simultaneous multi-door Go-Code ${n === 1 ? 'breach' : 'breaches'}.`,
+    [
+      { threshold: 1, title: 'Two-Door Symphony', rarity: 'COMMON' },
+      { threshold: 5, title: 'Pincer Entry', rarity: 'COMMON' },
+      { threshold: 15, title: 'Synchronized Shock', rarity: 'RARE' },
+      { threshold: 40, title: 'Orchestrated Ambush', rarity: 'EPIC' },
+      { threshold: 100, title: 'Grandmaster of Sync Breaches', rarity: 'LEGENDARY' },
+    ]
+  ),
+  ...buildLadder(
+    'special_captain_orders',
+    'SPECIAL',
+    'captainOrdersIssued',
+    (n) => `Direct squadmates with ${fmt(n)} individual Team Captain tactical ${n === 1 ? 'order' : 'orders'}.`,
+    [
+      { threshold: 1, title: 'Squad Captain', rarity: 'COMMON' },
+      { threshold: 10, title: 'Tactical Micromanager', rarity: 'COMMON' },
+      { threshold: 35, title: 'Battlefield Conductor', rarity: 'RARE' },
+      { threshold: 100, title: 'Iron-Will Commander', rarity: 'EPIC' },
+      { threshold: 250, title: 'Supreme Tactical Captain', rarity: 'LEGENDARY' },
+    ]
+  ),
+];
+
 /**
- * Complete catalog of 470 distinct, uniquely named achievements across all 10 categories.
+ * Complete catalog of 536 distinct, uniquely named achievements across all 10 categories.
  */
 export const ACHIEVEMENTS: AchievementDef[] = [
   ...COMBAT_ACHIEVEMENTS,
@@ -1051,6 +1243,7 @@ export const ACHIEVEMENTS: AchievementDef[] = [
   ...RANKED_ACHIEVEMENTS,
   ...SPECTATOR_ACHIEVEMENTS,
   ...SPECIAL_ACHIEVEMENTS,
+  ...EXPANDED_ACHIEVEMENTS,
 ];
 
 export const ACHIEVEMENT_BY_ID: ReadonlyMap<string, AchievementDef> = new Map(

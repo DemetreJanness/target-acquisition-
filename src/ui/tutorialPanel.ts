@@ -333,8 +333,8 @@ function ensureStyles(): void {
 
 /**
  * Dual-mode Tutorial & Tactical Field Guide Panel (`[F1]` / `[?] GUIDE`):
- * 1. Full tabbed Field Guide Modal covering Controls, Factions & Normie ROE, Defenses & CS Buy Menu,
- *    NFS Hot Pursuit, and Online / 25 Maps / Creator / 470 Achievements.
+ * 1. Full tabbed Field Guide Modal covering Controls, Factions & Normie ROE, Defenses & Buy Menu,
+ *    Hot Pursuit, and Online / 25 Maps / Creator / 470 Achievements.
  * 2. Non-blocking Live Interactive Bootcamp Checklist Widget that auto-checks 7 live gameplay milestones.
  */
 export class TutorialGuidePanel {
@@ -444,7 +444,7 @@ export class TutorialGuidePanel {
       { id: 'controls', label: '1. QUICK START' },
       { id: 'factions', label: '2. RATS / ENFORCERS / ROE' },
       { id: 'defenses', label: '3. DEFENSES & BUY [U]' },
-      { id: 'pursuit', label: '4. NFS HOT PURSUIT' },
+      { id: 'pursuit', label: '4. HOT PURSUIT' },
       { id: 'online', label: '5. ONLINE / 25 MAPS / RANKS' },
     ];
     for (const td of tabDefs) {
@@ -737,14 +737,14 @@ export class TutorialGuidePanel {
       this.bodyEl.innerHTML = `
         <div class="tg-card">
           <div class="tg-card-title">FACTION IDENTIFICATION</div>
-          <div class="tg-bullet"><span class="tg-badge-blue">ENFORCERS (ORDER — BLUE)</span>: Tactical police &amp; SWAT squads securing hostages, disarming threats, and intercepting getaway vans.</div>
+          <div class="tg-bullet"><span class="tg-badge-blue">ENFORCERS (ORDER — BLUE)</span>: Tactical response squads securing hostages, disarming threats, and intercepting getaway vans.</div>
           <div class="tg-bullet"><span class="tg-badge-red">RATS (OUTLAWS — RED)</span>: High-stakes heist crew breaching vaults, extracting cash bags, and blasting through 850m highway roadblocks.</div>
           <div class="tg-bullet"><span class="tg-badge-yellow">NORMIES (CIVILIANS — YELLOW/WHITE)</span>: Unarmed bystanders roaming the building and commuting on the highway.</div>
         </div>
         <div class="tg-card">
           <div class="tg-card-title warn">NORMIE RULES OF ENGAGEMENT (ROE)</div>
           <div class="tg-bullet">Gunfire &amp; door breaches trigger <strong>PANIC / COWER / FLEE</strong>. Fleeing Normies who reach exterior exits can trip an early alarm!</div>
-          <div class="tg-bullet"><span class="tg-badge-red">NEVER SHOOT NORMIES</span>: Civilian casualties incur a severe <strong>-20 Moral Standing &amp; -$500</strong> penalty.</div>
+          <div class="tg-bullet"><span class="tg-badge-red">NEVER SHOOT NORMIES</span>: Civilian casualties incur a severe <strong>-$500 cash fine &amp; ROE warning</strong>.</div>
           <div class="tg-bullet"><span class="tg-key">E</span> <strong>Enforcers</strong>: Secure Normies safely (<span class="tg-badge-green">+$250</span>).</div>
           <div class="tg-bullet"><span class="tg-key">E</span> <strong>Rats</strong>: Intimidate Normies down so they stay put without fleeing.</div>
         </div>
@@ -761,7 +761,7 @@ export class TutorialGuidePanel {
           <div class="tg-bullet"><strong>Soft Breachable Walls</strong>: Look for lighter-grey drywall panels! Press <span class="tg-key">E</span> or blast them open with the <strong>M1014 Shotgun</strong> to carve new CQB sightlines.</div>
         </div>
         <div class="tg-card">
-          <div class="tg-card-title">CS BUY MENU [U] — 5 WEAPONS &amp; GEAR</div>
+          <div class="tg-card-title">BUY MENU [U] — 5 WEAPONS &amp; GEAR</div>
           <div class="tg-row"><span class="tg-key">USP-9MM</span><span>Crisp sidearm — 1-tap headshots, tight strafe</span></div>
           <div class="tg-row"><span class="tg-key">MP5-SD</span><span>32-mag suppressed 880 RPM slide-breach shredder</span></div>
           <div class="tg-row"><span class="tg-key">M1014</span><span>8-pellet auto shotgun — shreds CQB &amp; soft walls</span></div>
@@ -776,7 +776,7 @@ export class TutorialGuidePanel {
     if (this.activeTab === 'pursuit') {
       this.bodyEl.innerHTML = `
         <div class="tg-card">
-          <div class="tg-card-title cyan">850M NFS HOT PURSUIT CONTROLS</div>
+          <div class="tg-card-title cyan">850M HOT PURSUIT CONTROLS</div>
           <div class="tg-row"><span class="tg-key">WASD</span><span>Steer, accelerate &amp; brake through S-curves</span></div>
           <div class="tg-row"><span class="tg-key">Shift</span><span>NOS Boost surge (169 KM/H + ignition torque kick!)</span></div>
           <div class="tg-row"><span class="tg-key">Space</span><span>Handbrake Drift — counter-steer to snap out fast!</span></div>
@@ -787,7 +787,7 @@ export class TutorialGuidePanel {
           <div class="tg-card-title warn">HEAT 1–5 ESCALATION &amp; HAZARDS</div>
           <div class="tg-bullet"><strong>Enforcer Interceptors</strong>: Watch for side-by-side <strong>PIT &amp; flank maneuvers</strong>. Counter-steer or slam them with NOS for a Ram Takedown!</div>
           <div class="tg-bullet"><strong>Spike Strips</strong>: Weave around yellow-black road strips or suffer heavy tire speed loss.</div>
-          <div class="tg-bullet"><strong>Heat 4–5 EMP &amp; Heavy SWAT</strong>: Dodge EMP lock-on surges, outrun the sweeping Pursuit Chopper spotlight, and blast into the <strong>850m Escape Tunnel</strong>!</div>
+          <div class="tg-bullet"><strong>Heat 4–5 EMP &amp; Heavy Interceptors</strong>: Dodge EMP lock-on surges, outrun the sweeping Pursuit Chopper spotlight, and blast into the <strong>850m Escape Tunnel</strong>!</div>
         </div>
       `;
       return;

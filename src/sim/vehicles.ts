@@ -29,7 +29,7 @@ const VAN_ACCEL = 20.5;
 const VAN_NOS_ACCEL = 40.0;
 const VAN_BRAKE = 34.0;
 const VAN_REVERSE_MAX = 11.5;
-const VAN_TURN_RATE = 2.55;
+const VAN_TURN_RATE = 2.05;
 
 const INTERCEPTOR_MAX_SPEED = 37.5;
 const INTERCEPTOR_ACCEL = 23.5;
@@ -39,7 +39,7 @@ const BUSTED_RANGE = 8.4;
 const BUSTED_MAX_SPEED = 4.2;
 const BREAKOUT_GRACE_DIST = 22.0;
 
-const TRAFFIC_LANES = [-15, -7.5, 7.5, 15];
+const TRAFFIC_LANES = [-16.5, -8.5, 8.5, 16.5];
 const TRAFFIC_CAR_HALF_W = 1.25;
 const TRAFFIC_SAFE_HALF_W = 1.9;
 
@@ -82,44 +82,44 @@ function createRoadblocks(): ChaseRoadblock[] {
     {
       id: 'rb_hwy_1',
       z: -280,
-      gapMinX: -3.2,
-      gapMaxX: 4.2,
-      leftCruiser: { x: -9.5, z: -280, yaw: 1.38 },
-      rightCruiser: { x: 10.5, z: -280, yaw: -1.38 },
-      spikeLane: { minX: 4.5, maxX: 14.5, minZ: -281.8, maxZ: -278.8, triggered: false },
+      gapMinX: -4.2,
+      gapMaxX: 4.8,
+      leftCruiser: { x: -10.4, z: -280, yaw: 1.38 },
+      rightCruiser: { x: 11.4, z: -280, yaw: -1.38 },
+      spikeLane: { minX: 5.4, maxX: 15.0, minZ: -281.8, maxZ: -278.8, triggered: false },
       heatRequired: 3,
       active: false,
     },
     {
       id: 'rb_hwy_2',
       z: -488,
-      gapMinX: 2.5,
-      gapMaxX: 10.0,
-      leftCruiser: { x: -4.2, z: -488, yaw: 1.42 },
-      rightCruiser: { x: 15.8, z: -488, yaw: -1.42 },
-      spikeLane: { minX: -14.0, maxX: -4.5, minZ: -489.8, maxZ: -486.8, triggered: false },
+      gapMinX: 1.5,
+      gapMaxX: 10.5,
+      leftCruiser: { x: -5.2, z: -488, yaw: 1.42 },
+      rightCruiser: { x: 16.4, z: -488, yaw: -1.42 },
+      spikeLane: { minX: -14.5, maxX: -5.6, minZ: -489.8, maxZ: -486.8, triggered: false },
       heatRequired: 3,
       active: false,
     },
     {
       id: 'rb_tunnel_3',
       z: -556,
-      gapMinX: -9.5,
-      gapMaxX: -2.0,
-      leftCruiser: { x: -15.5, z: -556, yaw: 1.35 },
-      rightCruiser: { x: 4.5, z: -556, yaw: -1.35 },
-      spikeLane: { minX: 5.0, maxX: 15.0, minZ: -557.8, maxZ: -554.8, triggered: false },
+      gapMinX: -10.5,
+      gapMaxX: -1.5,
+      leftCruiser: { x: -16.2, z: -556, yaw: 1.35 },
+      rightCruiser: { x: 5.4, z: -556, yaw: -1.35 },
+      spikeLane: { minX: 5.8, maxX: 15.5, minZ: -557.8, maxZ: -554.8, triggered: false },
       heatRequired: 4,
       active: false,
     },
     {
       id: 'rb_bridge_4',
       z: -708,
-      gapMinX: -3.8,
-      gapMaxX: 3.8,
-      leftCruiser: { x: -10.2, z: -708, yaw: 1.45 },
-      rightCruiser: { x: 10.2, z: -708, yaw: -1.45 },
-      spikeLane: { minX: -18.0, maxX: -10.5, minZ: -709.8, maxZ: -706.8, triggered: false },
+      gapMinX: -4.5,
+      gapMaxX: 4.5,
+      leftCruiser: { x: -11.0, z: -708, yaw: 1.45 },
+      rightCruiser: { x: 11.0, z: -708, yaw: -1.45 },
+      spikeLane: { minX: -18.5, maxX: -11.4, minZ: -709.8, maxZ: -706.8, triggered: false },
       heatRequired: 4,
       active: false,
     },
@@ -244,7 +244,7 @@ export function activateGetawayChase(
   chase.sequenceBeat = 'BREAKOUT';
   chase.spotlightPos = { x: vanPos.x, z: vanPos.z - 14 };
   chase.heavySpawned = false;
-  chase.cameraShake = 0.35;
+  chase.cameraShake = 0.12;
   chase.spikeStrips = createSpikeStrips();
   chase.roadblocks = createRoadblocks();
   chase.chopper = createInitialChopper(vanPos);
@@ -498,7 +498,7 @@ function stepVehicleJumpRamps(
           4.8
         );
         van.nitro = Math.min(100, van.nitro + 18);
-        chase.cameraShake = Math.min(1, chase.cameraShake + 0.55);
+        chase.cameraShake = Math.min(0.6, chase.cameraShake + 0.26);
         chase.eventToast = `BIG AIR! ${airtime.toFixed(1)}s (+${pts} PTS • +18% NOS)`;
         chase.eventToastTimer = 2.4;
       }
@@ -817,7 +817,7 @@ export function stepGetawayChase(
         sp.triggered = true;
         van.spikePenaltyTimer = 2.4;
         van.speed *= 0.58;
-        chase.cameraShake = 0.75;
+        chase.cameraShake = 0.32;
         chase.eventToast = 'SPIKE STRIP HIT! TIRE DAMAGE — SPEED REDUCED!';
         chase.eventToastTimer = 2.6;
         result.spikeHitTriggered = true;
@@ -835,7 +835,7 @@ export function stepGetawayChase(
         sl.triggered = true;
         van.spikePenaltyTimer = 2.4;
         van.speed *= 0.56;
-        chase.cameraShake = 0.8;
+        chase.cameraShake = 0.34;
         chase.eventToast = 'ROADBLOCK SPIKE LANE HIT! HIT [SHIFT] NOS TO RECOVER!';
         chase.eventToastTimer = 2.6;
         result.spikeHitTriggered = true;
@@ -905,7 +905,7 @@ export function stepGetawayChase(
       chase.empLockProgress = 0;
       chase.empShockTimer = 1.6;
       van.speed *= 0.62;
-      chase.cameraShake = 0.85;
+      chase.cameraShake = 0.35;
       chase.eventToast = 'EMP HIT! ELECTRICAL SURGE — USE NOS TO RECOVER!';
       chase.eventToastTimer = 2.6;
       result.spikeHitTriggered = true;
@@ -925,15 +925,15 @@ export function stepGetawayChase(
     result.nearMissTriggered = true;
   }
 
-  // 3. Vehicle-vs-Vehicle Collisions & NFS High-Speed Ram TAKEDOWNS!
+  // 3. Vehicle-vs-Vehicle Collisions & High-Speed Ram TAKEDOWNS!
   const colRes = resolveVehicleCollisions(chase.vehicles, van);
   if (colRes.rammed) {
-    chase.cameraShake = Math.min(1, chase.cameraShake + (colRes.pitNudge ? 0.34 : 0.48));
+    chase.cameraShake = Math.min(0.6, chase.cameraShake + (colRes.pitNudge ? 0.16 : 0.22));
   }
   if (colRes.takedownLabel) {
     chase.takedowns++;
     van.nitro = Math.min(100, van.nitro + 40);
-    chase.cameraShake = 0.9;
+    chase.cameraShake = 0.38;
     const pts = addChaseCombo(chase, 600, 'TAKEDOWN STREAK', true, 5.0);
     chase.cinematicTimer = CINEMATIC_DURATION;
     chase.cinematicKind = 'takedown';
@@ -946,7 +946,8 @@ export function stepGetawayChase(
     chase.eventToastTimer = 2.8;
     result.takedownTriggered = true;
   }
-  chase.cameraShake = Math.max(0, chase.cameraShake - dt * 2.4);
+  chase.cameraShake *= Math.exp(-dt * 6.5);
+  if (chase.cameraShake < 0.005) chase.cameraShake = 0;
 
   // 3b. 4-Act Paced Escape Route (CITY -> HIGHWAY -> TUNNEL -> BRIDGE FINALE) & Heat 1->5 Escalation
   const runDist = Math.max(0, -16 - van.position.z);
@@ -1139,84 +1140,92 @@ function stepHumanDrivenNFS(
   const preWorldVx = fwd.x * fwdSpeed + right.x * latSpeed;
   const preWorldVz = fwd.z * fwdSpeed + right.z * latSpeed;
 
-  // Steering, Drift Initiation & Counter-Steer Snap dynamics
+  // Progressive, planted steering with speed-sensitive stability & crisp self-centering
   const speedRatio = Math.min(1, Math.abs(fwdSpeed) / 5.5);
+  const highSpeedSteerScale = 1 - Math.min(0.32, Math.max(0, (Math.abs(fwdSpeed) - 18) / 48));
   const reverseSign = fwdSpeed >= -0.05 ? 1 : -1;
   const handbraking = intent.handbrake && Math.abs(fwdSpeed) > 6.5;
-  const counterSteering = Math.abs(latSpeed) > 1.5 && steerInput * latSpeed < -0.12;
-  const inDrift = handbraking || (v.drifting && Math.abs(latSpeed) > 2.0 && Math.abs(fwdSpeed) > 8.0);
+  const counterSteering = Math.abs(latSpeed) > 1.4 && steerInput * latSpeed < -0.12;
+  const inDrift = handbraking || (v.drifting && Math.abs(latSpeed) > 1.9 && Math.abs(fwdSpeed) > 8.0);
 
-  const targetSteer = steerInput * (counterSteering ? 0.64 : 0.58);
-  const steerLerpRate = counterSteering ? 18 : 13;
-  v.steerAngle += (targetSteer - v.steerAngle) * Math.min(1, dt * steerLerpRate);
+  const targetSteer = steerInput * (counterSteering ? 0.56 : 0.52) * highSpeedSteerScale;
+  const steerLerpRate = Math.abs(steerInput) < 0.05 ? 14.0 : counterSteering ? 13.0 : 8.5;
+  v.steerAngle += (targetSteer - v.steerAngle) * (1 - Math.exp(-steerLerpRate * dt));
 
   const turnMult = handbraking
-    ? 1.56
+    ? 1.42
     : counterSteering
-      ? 1.38
+      ? 1.26
       : inDrift
-        ? 1.24
+        ? 1.15
         : wantsNos
-          ? 0.88
+          ? 0.86
           : 1.0;
   const yawDelta = v.steerAngle * VAN_TURN_RATE * turnMult * speedRatio * reverseSign * dt;
   v.yaw += yawDelta;
 
-  // Gentle self-aligning caster torque when releasing steer out of a drift so the car settles straight
-  if (!handbraking && Math.abs(steerInput) < 0.1 && Math.abs(latSpeed) > 0.8 && fwdSpeed > 6.0) {
-    v.yaw -= Math.sign(latSpeed) * Math.min(Math.abs(latSpeed) * 0.08, 0.85) * dt;
+  // Strong self-aligning caster stability when releasing steer/handbrake so the car snaps cleanly straight
+  if (!handbraking && Math.abs(steerInput) < 0.08 && Math.abs(latSpeed) > 0.5 && fwdSpeed > 5.0) {
+    v.yaw -= Math.sign(latSpeed) * Math.min(Math.abs(latSpeed) * 0.11, 1.05) * dt;
   }
 
-  // Re-project pre-turn world velocity onto new heading (scaled by grip vs drift slip transfer)
+  // Gentle auto-straightening lane assist down the highway (-Z, yaw -> 0) when A/D is released and not drifting
+  if (!handbraking && !v.drifting && Math.abs(steerInput) < 0.05 && fwdSpeed > 6.0) {
+    const headingErr = angleDiff(0, v.yaw);
+    if (Math.abs(headingErr) < 0.72) {
+      v.yaw -= headingErr * (1 - Math.exp(-3.2 * dt));
+    }
+  }
+
+  // Re-project pre-turn world velocity onto new heading (planted grip vs controllable drift slip)
   const newFwd = forwardFromYawPitch(v.yaw, 0);
   const newRight = rightFromYaw(v.yaw);
   const rawProjFwd = preWorldVx * newFwd.x + preWorldVz * newFwd.z;
   const rawProjLat = preWorldVx * newRight.x + preWorldVz * newRight.z;
-  const slipTransfer = handbraking ? 1.0 : counterSteering ? 0.25 : inDrift ? 0.62 : 0.3;
+  const slipTransfer = handbraking ? 0.88 : counterSteering ? 0.18 : inDrift ? 0.52 : 0.22;
   let projFwd = fwdSpeed + (rawProjFwd - fwdSpeed) * slipTransfer;
   let projLat = latSpeed + (rawProjLat - latSpeed) * slipTransfer;
 
-  // Controlled power-slide tail kick on handbrake without killing forward momentum
+  // Smooth power-slide tail kick on handbrake without killing forward momentum
   if (handbraking) {
-    projFwd *= Math.pow(0.88, dt);
-    projLat += steerInput * Math.abs(projFwd) * 0.28 * dt;
+    projFwd *= Math.pow(0.9, dt);
+    projLat += steerInput * Math.abs(projFwd) * 0.22 * dt;
   }
 
-  // Arcade-sim lateral grip: silky drift slip, crisp counter-steer snap, rail-sharp grip cruising
-  const gripDamp = handbraking ? 2.6 : counterSteering ? 10.5 : inDrift ? 3.8 : 11.5;
+  // Planted lateral grip: smooth controlled slide on Space, instant straight snap on release/counter-steer
+  const gripDamp = handbraking ? 2.9 : counterSteering ? 12.5 : inDrift ? 5.2 : 14.0;
   const prevLatAbs = Math.abs(projLat);
   projLat *= Math.exp(-gripDamp * dt);
 
-  // Counter-steer exit drive boost: snapping out of an S-curve converts lateral slip into forward surge!
+  // Counter-steer exit drive boost: snapping out of a curve converts scrubbed slip into forward drive
   if (counterSteering && throttle > 0.1 && projFwd > 6.0) {
     const scrubbedLat = Math.max(0, prevLatAbs - Math.abs(projLat));
-    projFwd = Math.min(maxSpd, projFwd + scrubbedLat * 0.32);
+    projFwd = Math.min(maxSpd, projFwd + scrubbedLat * 0.28);
   }
 
-  // Cap max slip angle so the van holds heroic wide drifts without spinning out uncontrollably
-  const maxLatSlip = Math.min(13.5, Math.max(4.5, Math.abs(projFwd) * 0.48));
+  // Tighter controllable max slip angle so the car stays planted and never spins wildly
+  const maxLatSlip = Math.min(9.5, Math.max(3.5, Math.abs(projFwd) * 0.34));
   if (Math.abs(projLat) > maxLatSlip) {
     projLat = Math.sign(projLat) * maxLatSlip;
   }
 
-  v.drifting = Math.abs(projLat) > 2.2 && Math.abs(projFwd) > 7.5;
+  v.drifting = Math.abs(projLat) > 2.0 && Math.abs(projFwd) > 7.5;
   if (v.drifting && !wantsNos) {
-    // Deep, high-speed drifts charge NOS faster!
-    const driftCharge = 15 + Math.min(14, Math.abs(projLat) * 1.4);
+    const driftCharge = 15 + Math.min(14, Math.abs(projLat) * 1.6);
     v.nitro = Math.min(100, v.nitro + driftCharge * dt);
   }
 
   v.speed = projFwd;
   v.lateralSpeed = projLat;
 
-  // Smooth chassis suspension roll (lateral G + steering) & pitch
+  // Subtle planted chassis suspension roll & pitch (no wild wobble!)
   const latG = Math.max(-1, Math.min(1, projLat / 10));
   const targetRoll = Math.max(
-    -0.15,
-    Math.min(0.15, -steerInput * speedRatio * 0.07 - latG * 0.095)
+    -0.09,
+    Math.min(0.09, -steerInput * speedRatio * 0.045 - latG * 0.055)
   );
-  v.bodyRoll += (targetRoll - v.bodyRoll) * Math.min(1, dt * 11);
-  v.bodyPitch += (targetPitch - v.bodyPitch) * Math.min(1, dt * 11);
+  v.bodyRoll += (targetRoll - v.bodyRoll) * (1 - Math.exp(-10 * dt));
+  v.bodyPitch += (targetPitch - v.bodyPitch) * (1 - Math.exp(-10 * dt));
 
   const gr = computeGearAndRpm(Math.abs(projFwd));
   v.gear = gr.gear;
@@ -1525,9 +1534,11 @@ function advanceVehicleVelocityWithCollision(
 ): void {
   let nx = v.position.x + vx * dt;
   let nz = v.position.z + vz * dt;
-  const r = v.width * 0.6;
+  const r = v.width * 0.56;
 
   let hitWall = false;
+  let pushNormX = 0;
+  let pushNormZ = 0;
   for (let iter = 0; iter < 2; iter++) {
     for (const box of colliders) {
       const cx = Math.max(box.minX, Math.min(nx, box.maxX));
@@ -1539,22 +1550,41 @@ function advanceVehicleVelocityWithCollision(
         hitWall = true;
         if (dSq > 1e-6) {
           const d = Math.sqrt(dSq);
-          nx += (dx / d) * (r - d);
-          nz += (dz / d) * (r - d);
+          const invX = dx / d;
+          const invZ = dz / d;
+          nx += invX * (r - d);
+          nz += invZ * (r - d);
+          pushNormX += invX;
+          pushNormZ += invZ;
         } else {
           nz -= r;
+          pushNormZ -= 1;
         }
       }
     }
   }
 
   if (hitWall) {
-    v.speed *= 0.7;
-    v.lateralSpeed *= 0.4;
+    // Smooth rail-glide deflection: strip only the velocity pushing INTO the barrier (zero violent pinballing!)
+    const nLen = Math.hypot(pushNormX, pushNormZ);
+    if (nLen > 1e-4) {
+      const ux = pushNormX / nLen;
+      const uz = pushNormZ / nLen;
+      const intoWall = vx * ux + vz * uz;
+      if (intoWall < 0) {
+        vx -= ux * intoWall;
+        vz -= uz * intoWall;
+      }
+    }
+    v.speed *= 0.91;
+    v.lateralSpeed *= 0.25;
+    v.velocity.x = vx * 0.92;
+    v.velocity.z = vz * 0.92;
+  } else {
+    v.velocity.x = (nx - v.position.x) / dt;
+    v.velocity.z = (nz - v.position.z) / dt;
   }
 
-  v.velocity.x = (nx - v.position.x) / dt;
-  v.velocity.z = (nz - v.position.z) / dt;
   v.position.x = nx;
   v.position.z = nz;
 }
@@ -1575,21 +1605,27 @@ function resolveVehicleCollisions(
       const b = vehicles[j];
       // Airborne vehicles clear ground traffic cleanly!
       if (Math.abs((a.jumpY ?? 0) - (b.jumpY ?? 0)) > 1.35) continue;
-      const minD = (a.width + b.width) * 0.64;
+      const minD = (a.width + b.width) * 0.6;
       const dx = b.position.x - a.position.x;
       const dz = b.position.z - a.position.z;
       const d = Math.hypot(dx, dz);
       if (d < minD && d > 1e-4) {
-        rammed = true;
-        const push = (minD - d) * 0.52;
+        const involvesVan = a.id === van.id || b.id === van.id;
+        if (involvesVan) {
+          rammed = true;
+        }
+        // Soft, weighted separation so grazing traffic nudges cleanly instead of pinballing the player across lanes
+        const totalPush = (minD - d) * 0.38;
         const nx = dx / d;
         const nz = dz / d;
-        a.position.x -= nx * push;
-        a.position.z -= nz * push;
-        b.position.x += nx * push;
-        b.position.z += nz * push;
+        const aWeight = a.id === van.id ? 0.32 : b.id === van.id ? 0.68 : 0.5;
+        const bWeight = 1 - aWeight;
+        a.position.x -= nx * totalPush * aWeight;
+        a.position.z -= nz * totalPush * aWeight;
+        b.position.x += nx * totalPush * bWeight;
+        b.position.z += nz * totalPush * bWeight;
 
-        // High-speed NFS Ram Takedown if getaway van slams an Enforcer cruiser!
+        // High-speed Ram Takedown if getaway car slams an Enforcer cruiser!
         const impactSpeed = Math.hypot(a.velocity.x - b.velocity.x, a.velocity.z - b.velocity.z);
         if (a.id === van.id && b.kind === 'interceptor' && b.alive) {
           if (van.boosting || impactSpeed > 13.5) {
@@ -1603,10 +1639,10 @@ function resolveVehicleCollisions(
               takedownTarget = { x: b.position.x, y: 1.25, z: b.position.z };
             }
           } else if (Math.abs(van.speed) > 10.0) {
-            // Side-by-side Enforcer PIT nudge: exciting counter-steerable lateral kick
+            // Smooth counter-steerable side PIT nudge (never violent spinout)
             const latDir = -(nx * vanRight.x + nz * vanRight.z);
-            const kick = Math.sign(latDir || 1) * 2.4;
-            const nextLat = Math.max(-5.5, Math.min(5.5, van.lateralSpeed + kick));
+            const kick = Math.sign(latDir || 1) * 1.45;
+            const nextLat = Math.max(-3.8, Math.min(3.8, van.lateralSpeed + kick));
             const applied = nextLat - van.lateralSpeed;
             van.lateralSpeed = nextLat;
             van.velocity.x += vanRight.x * applied;
@@ -1626,8 +1662,8 @@ function resolveVehicleCollisions(
             }
           } else if (Math.abs(van.speed) > 10.0) {
             const latDir = nx * vanRight.x + nz * vanRight.z;
-            const kick = Math.sign(latDir || 1) * 2.4;
-            const nextLat = Math.max(-5.5, Math.min(5.5, van.lateralSpeed + kick));
+            const kick = Math.sign(latDir || 1) * 1.45;
+            const nextLat = Math.max(-3.8, Math.min(3.8, van.lateralSpeed + kick));
             const applied = nextLat - van.lateralSpeed;
             van.lateralSpeed = nextLat;
             van.velocity.x += vanRight.x * applied;
@@ -1636,9 +1672,9 @@ function resolveVehicleCollisions(
           }
         }
 
-        // Preserve momentum better when boosting through a cruiser
-        a.speed *= a.id === van.id && van.boosting ? 0.94 : 0.88;
-        b.speed *= b.id === van.id && van.boosting ? 0.94 : 0.88;
+        // Preserve smooth forward momentum on glancing contact
+        a.speed *= a.id === van.id && van.boosting ? 0.96 : 0.92;
+        b.speed *= b.id === van.id && van.boosting ? 0.96 : 0.92;
       }
     }
   }

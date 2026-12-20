@@ -1,6 +1,5 @@
 /* ==========================================================================
-   TARGET // ACQUISITION — AAA Tactical Shooter Glassmorphism UI Theme
-   Inspired by Ready or Not, Rainbow Six Siege & CS2
+   TARGET // ACQUISITION — Tactical Shooter Glassmorphism UI Theme
    ========================================================================== */
 
 :root {
@@ -50,7 +49,7 @@
 .ammo-card,
 .topdown-bar,
 .chase-hud,
-.nfs-speedo {
+.pursuit-speedo {
   background: var(--aaa-bg-obsidian) !important;
   backdrop-filter: blur(14px) !important;
   -webkit-backdrop-filter: blur(14px) !important;
@@ -660,27 +659,6 @@
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.06em;
-}
-
-.aaa-menu-moral-bar {
-  width: 100%;
-  height: 7px;
-  border-radius: 3px;
-  background: linear-gradient(90deg, #dc2626 0%, #eab308 50%, #2563eb 100%);
-  position: relative;
-  margin: 6px 0 4px;
-}
-
-.aaa-menu-moral-pip {
-  position: absolute;
-  top: -3px;
-  width: 6px;
-  height: 13px;
-  border-radius: 2px;
-  background: #ffffff;
-  border: 1px solid #0f172a;
-  transform: translateX(-50%);
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.8);
 }
 
 .aaa-menu-keys-grid {
@@ -1729,7 +1707,7 @@
   text-align: center;
 }
 
-/* ==================== FORTNITE-STYLE HOLD-[F] RADIAL WHEEL (#117) ==================== */
+/* ==================== HOLD-[F] RADIAL COMMAND WHEEL ==================== */
 .aaa-radial-overlay {
   position: fixed;
   inset: 0;
@@ -1917,57 +1895,128 @@
   border-color: #fbbf24;
   color: #fef3c7;
 }
-.aaa-chat-box {
-  width: 360px;
+.aaa-chat-overlay {
+  width: 380px;
   max-width: 90vw;
-  border-radius: 6px;
-  background: rgba(9, 14, 26, 0.9);
-  backdrop-filter: blur(14px);
-  border: 1px solid var(--aaa-border);
-  overflow: hidden;
-  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.6);
-}
-.aaa-chat-box.hidden {
-  display: none !important;
-}
-.aaa-chat-log {
-  max-height: 128px;
-  overflow-y: auto;
-  padding: 6px 9px;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 11px;
+  pointer-events: none;
 }
-.aaa-chat-line {
+.aaa-chat-float-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 150px;
+  overflow-y: auto;
+  pointer-events: none;
+}
+.aaa-chat-float-line {
+  align-self: flex-start;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(9, 14, 26, 0.42);
+  border-left: 2px solid rgba(56, 189, 248, 0.75);
+  font-size: 11px;
   line-height: 1.35;
+  color: #f8fafc;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
   word-break: break-word;
+  transition: opacity 0.45s ease;
+  animation: aaaSlideInRight 0.16s ease-out;
+}
+.aaa-chat-float-line.all {
+  border-left-color: rgba(250, 204, 21, 0.85);
+}
+.aaa-chat-float-line.fading {
+  opacity: 0.35;
 }
 .aaa-chat-chan {
   font-size: 9px;
   font-weight: 900;
   padding: 1px 4px;
   border-radius: 2px;
-  margin-right: 4px;
+  margin-right: 5px;
 }
-.aaa-chat-chan.team { background: rgba(37, 99, 235, 0.4); color: #93c5fd; }
-.aaa-chat-chan.all { background: rgba(217, 119, 6, 0.4); color: #fde68a; }
-.aaa-chat-input-row {
+.aaa-chat-chan.team { background: rgba(37, 99, 235, 0.55); color: #dbeafe; }
+.aaa-chat-chan.all { background: rgba(217, 119, 6, 0.55); color: #fef3c7; }
+.aaa-chat-input-bar {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 6px;
-  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(9, 14, 26, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(56, 189, 248, 0.48);
+  pointer-events: auto;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+}
+.aaa-chat-input-bar.hidden {
+  display: none !important;
 }
 .aaa-chat-input {
   flex: 1;
   min-width: 0;
-  background: rgba(15, 23, 42, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  border-radius: 3px;
+  background: transparent;
+  border: none;
+  outline: none;
   color: #f8fafc;
   font-family: inherit;
   font-size: 11px;
-  padding: 4px 8px;
+  padding: 3px 4px;
   user-select: text;
 }
+
+/* ==================== 3D-PROJECTED OBJECTIVE WAYPOINT MARKERS (#133) ==================== */
+.aaa-obj-waypoint {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  z-index: 15;
+}
+.aaa-obj-diamond {
+  width: 16px;
+  height: 16px;
+  transform: rotate(45deg);
+  border-radius: 2px;
+  border: 2px solid #ffffff;
+  background: rgba(34, 197, 94, 0.92);
+  box-shadow: 0 0 14px rgba(34, 197, 94, 0.85);
+}
+.aaa-obj-waypoint.gold .aaa-obj-diamond {
+  background: rgba(234, 179, 8, 0.95);
+  box-shadow: 0 0 14px rgba(250, 204, 21, 0.85);
+}
+.aaa-obj-waypoint.cyan .aaa-obj-diamond {
+  background: rgba(14, 165, 233, 0.95);
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.85);
+}
+.aaa-obj-waypoint.red .aaa-obj-diamond {
+  background: rgba(220, 38, 38, 0.92);
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.85);
+}
+.aaa-obj-waypoint.pulse .aaa-obj-diamond {
+  animation: pulseAlarm 0.7s infinite alternate;
+}
+.aaa-obj-wp-label {
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(9, 14, 26, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  color: #f8fafc;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  text-shadow: 0 1px 3px #000;
+}
+.aaa-obj-waypoint.green .aaa-obj-wp-label { border-color: rgba(74, 222, 128, 0.75); color: #bbf7d0; }
+.aaa-obj-waypoint.gold .aaa-obj-wp-label { border-color: rgba(250, 204, 21, 0.75); color: #fef08a; }
+.aaa-obj-waypoint.cyan .aaa-obj-wp-label { border-color: rgba(56, 189, 248, 0.75); color: #bae6fd; }
+.aaa-obj-waypoint.red .aaa-obj-wp-label { border-color: rgba(248, 113, 113, 0.75); color: #fecaca; }

@@ -1359,7 +1359,7 @@ body,
 }
 
 /* ==================== NFS SPEEDOMETER & CS BUY MENU ==================== */
-.nfs-toast {
+.pursuit-toast {
   text-align: center;
   font-size: 12px;
   font-weight: 900;
@@ -1371,7 +1371,7 @@ body,
   border-radius: 3px;
 }
 
-.nfs-speedo {
+.pursuit-speedo {
   position: fixed;
   bottom: 18px;
   right: 18px;
@@ -1383,24 +1383,24 @@ body,
   pointer-events: none;
   z-index: 15;
 }
-.nfs-spd-top {
+.pursuit-spd-top {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   margin-bottom: 6px;
 }
-.nfs-kmh {
+.pursuit-kmh {
   font-size: 32px;
   font-weight: 900;
   color: #f8fafc;
   line-height: 1;
 }
-.nfs-kmh span {
+.pursuit-kmh span {
   font-size: 11px;
   color: #94a3b8;
   margin-left: 4px;
 }
-.nfs-gear {
+.pursuit-gear {
   font-size: 18px;
   font-weight: 900;
   color: #38bdf8;
@@ -1409,7 +1409,7 @@ body,
   padding: 2px 8px;
   border-radius: 3px;
 }
-.nfs-bar-label {
+.pursuit-bar-label {
   font-size: 10px;
   font-weight: 800;
   color: #cbd5e1;

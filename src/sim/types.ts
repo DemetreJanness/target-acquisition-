@@ -262,6 +262,7 @@ export interface UnitState {
   blindedTimer: number;
   flashbangs: number;
   smokes: number;
+  c4Charges?: number;
   lean: number; // -1 (left) .. 0 (center) .. +1 (right)
   ads?: boolean;
   adsBlend?: number; // 0..1 smooth Right-Click ADS / zoom blend
@@ -381,6 +382,20 @@ export interface SmokeGrenadeEvent {
   duration: number;
   radius: number;
   throwerFaction: Faction;
+}
+
+export interface C4ChargeEvent {
+  id: string;
+  position: Vec3;
+  targetKind: 'door' | 'soft_wall';
+  targetId: string;
+  planterId: string;
+  planterFaction: Faction;
+  fuseTimer: number;
+  fuseDuration: number;
+  detonated: boolean;
+  detonateAge: number;
+  blastRadius: number;
 }
 
 export interface RoundSummary {
@@ -652,6 +667,7 @@ export interface InputIntent {
   seatSwapPressed: boolean;
   flashbangPressed: boolean;
   smokePressed?: boolean;
+  c4Pressed?: boolean;
   leanInput?: -1 | 0 | 1;
   aimDoorId: string | null;
 }
@@ -705,12 +721,14 @@ export interface MatchSnapshot {
   normieStats: NormieStats;
   flashbangs: FlashbangEvent[];
   smokes: SmokeGrenadeEvent[];
+  c4Events: C4ChargeEvent[];
   playerBlindedTimer: number;
   playerLean: number;
   playerAds?: boolean;
   playerAdsBlend?: number;
   playerAdrenalineTimer: number;
   playerSmokes: number;
+  playerC4: number;
   roundSummary: RoundSummary | null;
   hostageStats: HostageStats;
   doubleOrNothingStreak: number;

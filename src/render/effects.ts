@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { MatchSnapshot, ProjectileEvent, SmokeGrenadeEvent } from '../sim/types';
+import type { C4ChargeEvent, MatchSnapshot, ProjectileEvent, SmokeGrenadeEvent } from '../sim/types';
 import type { WeaponId } from '../sim/weapons';
 
 interface ActiveTracer {
@@ -165,11 +165,25 @@ export class EffectsRenderer {
   private readonly dustPuffs: ActiveDustPuff[] = [];
   private readonly flashMeshes = new Map<string, THREE.Mesh>();
   private readonly smokeVisuals = new Map<string, ActiveSmokeVisual>();
+  private readonly c4Visuals = new Map<
+    string,
+    {
+      group: THREE.Group;
+      satchel: THREE.Group;
+      ledMat: THREE.MeshBasicMaterial;
+      blastSphere: THREE.Mesh;
+      blastMat: THREE.MeshBasicMaterial;
+      shockRing: THREE.Mesh;
+      shockMat: THREE.MeshBasicMaterial;
+      burstSpawned: boolean;
+    }
+  >();
 
   private readonly muzzleLight = new THREE.PointLight(0xfef08a, 0, 12, 1.8);
   private readonly aiMuzzleLight = new THREE.PointLight(0xfef08a, 0, 10, 1.8);
   private readonly flashLight = new THREE.PointLight(0xffffff, 0, 20, 1.4);
   private readonly nosLight = new THREE.PointLight(0x38bdf8, 0, 12, 1.8);
+  private readonly c4Light = new THREE.PointLight(0xf97316, 0, 22, 1.5);
 
   private muzzleTimer = 0;
   private muzzleMaxDuration = 0.05;
@@ -184,6 +198,7 @@ export class EffectsRenderer {
   private readonly sparkGeo = new THREE.BoxGeometry(0.09, 0.09, 0.09);
   private readonly canisterGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.24, 8);
   private readonly flashSphereGeo = new THREE.SphereGeometry(1.0, 14, 10);
+  private readonly shockRingGeo = new THREE.RingGeometry(0.65, 1.0, 28);
   private readonly casingGeo: THREE.CylinderGeometry;
   private readonly muzzlePlaneGeo = new THREE.PlaneGeometry(1, 1);
   private readonly puffTex: THREE.CanvasTexture;
@@ -220,6 +235,7 @@ export class EffectsRenderer {
     scene.add(this.aiMuzzleLight);
     scene.add(this.flashLight);
     scene.add(this.nosLight);
+    scene.add(this.c4Light);
   }
 
   public update(snapshot: MatchSnapshot, dt: number): void {
@@ -391,6 +407,9 @@ export class EffectsRenderer {
 
     // Sync tactical smoke grenade canisters & volumetric billboard clouds (`snapshot.smokes`)
     this.updateSmokeVolumes(snapshot.smokes ?? [], now);
+
+    // Sync planted C4 breaching charges & dramatic fiery blast shockwave VFX (`snapshot.c4Events`)
+    this.updateC4Charges(snapshot.c4Events ?? [], now);
 
     // Subtle vehicle drift tire sparks, drift smoke & NOS trail glow during Hot Pursuit
     this.updateVehicleChaseFx(snapshot, safeDt, now);
@@ -652,18 +671,18 @@ export class EffectsRenderer {
     let color = 0xfef08a;
     let baseScale = 0.34;
     let duration = 0.045;
-    if (weaponId === 'sniper') {
+    if (weaponId === 'sniper' || weaponId === 'deagle') {
       color = 0xfde047;
-      baseScale = 0.58;
-      duration = 0.06;
-    } else if (weaponId === 'shotgun') {
+      baseScale = weaponId === 'sniper' ? 0.58 : 0.48;
+      duration = weaponId === 'sniper' ? 0.06 : 0.052;
+    } else if (weaponId === 'shotgun' || weaponId === 'lmg') {
       color = 0xfdba74;
-      baseScale = 0.52;
+      baseScale = weaponId === 'shotgun' ? 0.52 : 0.44;
       duration = 0.055;
-    } else if (weaponId === 'smg') {
-      color = 0xbae6fd;
-      baseScale = 0.22;
-      duration = 0.032;
+    } else if (weaponId === 'smg' || weaponId === 'p90') {
+      color = weaponId === 'smg' ? 0xbae6fd : 0xfef08a;
+      baseScale = weaponId === 'smg' ? 0.22 : 0.28;
+      duration = 0.034;
     } else if (weaponId === 'pistol') {
       color = 0xfef08a;
       baseScale = 0.26;
@@ -811,6 +830,16 @@ export class EffectsRenderer {
       thickness = isHeadshot ? 0.058 : 0.046;
       duration = 0.21;
       opacity = 0.98;
+    } else if (weaponId === 'deagle') {
+      color = isHeadshot ? 0xfef08a : 0xfbbf24;
+      thickness = isHeadshot ? 0.044 : 0.034;
+      duration = 0.14;
+      opacity = 0.96;
+    } else if (weaponId === 'lmg') {
+      color = isHeadshot ? 0xfef08a : p.shooterFaction === 'order' ? 0x93c5fd : 0xfb923c;
+      thickness = 0.028;
+      duration = 0.11;
+      opacity = 0.92;
     } else if (isHeadshot) {
       color = 0xfef08a;
       thickness = 0.034;
@@ -820,11 +849,11 @@ export class EffectsRenderer {
       thickness = 0.022;
       duration = 0.075;
       opacity = 0.86;
-    } else if (weaponId === 'smg') {
+    } else if (weaponId === 'smg' || weaponId === 'p90') {
       color = p.shooterFaction === 'order' ? 0x93c5fd : 0xfca5a5;
-      thickness = 0.013;
-      duration = 0.065;
-      opacity = 0.82;
+      thickness = weaponId === 'p90' ? 0.015 : 0.013;
+      duration = 0.068;
+      opacity = 0.84;
     } else if (weaponId === 'pistol') {
       color = p.shooterFaction === 'order' ? 0x7dd3fc : 0xfca5a5;
       thickness = 0.016;
@@ -1101,6 +1130,153 @@ export class EffectsRenderer {
     this.sparks.push({ mesh, mat, vx, vy, vz, gravity, baseScale, createdAt: now, duration });
   }
 
+  private updateC4Charges(c4Events: C4ChargeEvent[], now: number): void {
+    const activeIds = new Set<string>();
+    let maxBlastLight = 0;
+    let blinkLight = 0;
+
+    for (const c4 of c4Events) {
+      activeIds.add(c4.id);
+      let vis = this.c4Visuals.get(c4.id);
+      if (!vis) {
+        const group = new THREE.Group();
+        const satchel = new THREE.Group();
+        const body = new THREE.Mesh(
+          this.unitBoxGeo,
+          new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.65, metalness: 0.2 })
+        );
+        body.scale.set(0.28, 0.16, 0.22);
+        const ledMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+        const led = new THREE.Mesh(this.unitBoxGeo, ledMat);
+        led.scale.set(0.07, 0.07, 0.07);
+        led.position.set(0, 0.1, 0);
+        satchel.add(body, led);
+        group.add(satchel);
+
+        const blastMat = new THREE.MeshBasicMaterial({
+          color: 0xf97316,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const blastSphere = new THREE.Mesh(this.flashSphereGeo, blastMat);
+        blastSphere.visible = false;
+        group.add(blastSphere);
+
+        const shockMat = new THREE.MeshBasicMaterial({
+          color: 0xfef08a,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const shockRing = new THREE.Mesh(this.shockRingGeo, shockMat);
+        shockRing.rotation.x = -Math.PI / 2;
+        shockRing.position.y = 0.08;
+        shockRing.visible = false;
+        group.add(shockRing);
+
+        this.group.add(group);
+        vis = { group, satchel, ledMat, blastSphere, blastMat, shockRing, shockMat, burstSpawned: false };
+        this.c4Visuals.set(c4.id, vis);
+      }
+
+      vis.group.position.set(c4.position.x, c4.position.y, c4.position.z);
+
+      if (!c4.detonated) {
+        vis.satchel.visible = true;
+        vis.blastSphere.visible = false;
+        vis.shockRing.visible = false;
+        // Blink rate accelerates sharply as fuse approaches 0!
+        const fracRem = Math.max(0.05, c4.fuseTimer / Math.max(0.1, c4.fuseDuration));
+        const blinkFreq = 6 + (1 - fracRem) * 26;
+        const on = Math.sin(now * blinkFreq * Math.PI) > 0;
+        vis.ledMat.color.setHex(on ? 0xff2222 : 0x450a0a);
+        if (on && 2.2 > blinkLight && maxBlastLight === 0) {
+          blinkLight = 2.2;
+          this.c4Light.color.setHex(0xef4444);
+          this.c4Light.position.set(c4.position.x, c4.position.y + 0.3, c4.position.z);
+        }
+      } else {
+        vis.satchel.visible = false;
+        const t = Math.min(1, c4.detonateAge / 0.55);
+        vis.blastSphere.visible = t < 1;
+        vis.shockRing.visible = t < 1;
+        const rad = Math.max(2.5, c4.blastRadius || 4.5);
+        vis.blastSphere.scale.setScalar(0.5 + Math.sqrt(t) * rad * 0.72);
+        vis.blastMat.color.setHex(t < 0.22 ? 0xfef08a : 0xf97316);
+        vis.blastMat.opacity = Math.max(0, (1 - t) * 0.85);
+
+        vis.shockRing.scale.setScalar(0.4 + t * rad * 1.15);
+        vis.shockMat.opacity = Math.max(0, (1 - t) * 0.82);
+
+        const intensity = (1 - t) * 22;
+        if (intensity > maxBlastLight) {
+          maxBlastLight = intensity;
+          this.c4Light.color.setHex(0xfb923c);
+          this.c4Light.position.set(c4.position.x, c4.position.y + 0.8, c4.position.z);
+        }
+
+        if (!vis.burstSpawned) {
+          vis.burstSpawned = true;
+          // 14 flying concrete/wood blast debris sparks + 6 billowing blast smoke/dust puffs!
+          for (let i = 0; i < 14; i++) {
+            const ang = (i / 14) * Math.PI * 2 + Math.random() * 0.4;
+            const spd = 3.5 + Math.random() * 5.2;
+            this.spawnSparkChip(
+              c4.position.x,
+              Math.max(0.4, c4.position.y),
+              c4.position.z,
+              Math.cos(ang) * spd,
+              2.2 + Math.random() * 3.8,
+              Math.sin(ang) * spd,
+              11.0,
+              i % 3 === 0 ? 0xfef08a : i % 3 === 1 ? 0xf97316 : 0x94a3b8,
+              1.6 + Math.random() * 0.8,
+              0.28 + Math.random() * 0.22,
+              now
+            );
+          }
+          for (let i = 0; i < 6; i++) {
+            const ang = (i / 6) * Math.PI * 2 + Math.random() * 0.5;
+            const spd = 1.2 + Math.random() * 2.0;
+            this.spawnDustPuff(
+              c4.position.x + Math.cos(ang) * 0.4,
+              Math.max(0.4, c4.position.y),
+              c4.position.z + Math.sin(ang) * 0.4,
+              Math.cos(ang) * spd,
+              0.9 + Math.random() * 1.1,
+              Math.sin(ang) * spd,
+              i % 2 === 0 ? 0x94a3b8 : 0x475569,
+              0.7,
+              2.9 + Math.random() * 0.8,
+              0.65,
+              0.85 + Math.random() * 0.35,
+              now
+            );
+          }
+        }
+      }
+    }
+
+    this.c4Light.intensity = maxBlastLight > 0 ? maxBlastLight : blinkLight;
+
+    for (const [id, vis] of this.c4Visuals.entries()) {
+      if (!activeIds.has(id)) {
+        this.group.remove(vis.group);
+        vis.satchel.children.forEach((ch) => {
+          const mt = (ch as THREE.Mesh).material;
+          if (mt && !Array.isArray(mt)) mt.dispose();
+        });
+        vis.blastMat.dispose();
+        vis.shockMat.dispose();
+        this.c4Visuals.delete(id);
+      }
+    }
+  }
+
   public dispose(): void {
     for (const tr of this.tracers) {
       this.group.remove(tr.mesh);
@@ -1144,16 +1320,29 @@ export class EffectsRenderer {
     }
     this.smokeVisuals.clear();
 
+    for (const vis of this.c4Visuals.values()) {
+      this.group.remove(vis.group);
+      vis.satchel.children.forEach((ch) => {
+        const mt = (ch as THREE.Mesh).material;
+        if (mt && !Array.isArray(mt)) mt.dispose();
+      });
+      vis.blastMat.dispose();
+      vis.shockMat.dispose();
+    }
+    this.c4Visuals.clear();
+
     this.scene.remove(this.group);
     this.scene.remove(this.muzzleLight);
     this.scene.remove(this.aiMuzzleLight);
     this.scene.remove(this.flashLight);
     this.scene.remove(this.nosLight);
+    this.scene.remove(this.c4Light);
 
     this.unitBoxGeo.dispose();
     this.sparkGeo.dispose();
     this.canisterGeo.dispose();
     this.flashSphereGeo.dispose();
+    this.shockRingGeo.dispose();
     this.casingGeo.dispose();
     this.muzzlePlaneGeo.dispose();
     this.puffTex.dispose();

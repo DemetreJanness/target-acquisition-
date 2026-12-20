@@ -770,16 +770,31 @@ export class UnitRenderer {
         addPart(0.055, 0.075, 0.26, 0, 0.03, -0.08, this.gunMetalMat);
         addPart(0.045, 0.11, 0.07, 0, -0.04, 0.02, this.gunDarkMat);
         break;
+      case 'deagle':
+        addPart(0.068, 0.092, 0.34, 0, 0.04, -0.11, this.gunAccentMat); // heavy chrome/steel slide
+        addPart(0.052, 0.125, 0.08, 0, -0.045, 0.02, this.gunDarkMat); // wide grip
+        break;
       case 'smg':
         addPart(0.065, 0.10, 0.38, 0, 0.03, -0.10, this.gunMetalMat);
         addPart(0.045, 0.045, 0.18, 0, 0.03, -0.36, this.gunDarkMat); // suppressor
         addPart(0.04, 0.16, 0.06, 0, -0.08, -0.14, this.gunDarkMat); // curved mag
         addPart(0.05, 0.08, 0.14, 0, 0.02, 0.14, this.gunAccentMat); // stock
         break;
+      case 'p90':
+        addPart(0.072, 0.115, 0.42, 0, 0.03, -0.06, this.gunDarkMat); // compact bullpup body
+        addPart(0.052, 0.038, 0.28, 0, 0.10, -0.08, this.gunAccentMat); // top horizontal 50-rd mag
+        addPart(0.042, 0.042, 0.12, 0, 0.03, -0.31, this.gunMetalMat); // stub barrel
+        break;
       case 'shotgun':
         addPart(0.075, 0.09, 0.56, 0, 0.03, -0.16, this.gunDarkMat);
         addPart(0.06, 0.06, 0.24, 0, -0.02, -0.24, this.gunAccentMat); // pump forend
         addPart(0.065, 0.11, 0.22, 0, 0.0, 0.16, this.gunMetalMat); // stock
+        break;
+      case 'lmg':
+        addPart(0.09, 0.12, 0.62, 0, 0.03, -0.18, this.gunDarkMat); // heavy receiver
+        addPart(0.11, 0.15, 0.14, 0, -0.09, -0.16, this.gunAccentMat); // 100-rd ammo box
+        addPart(0.048, 0.048, 0.30, 0, 0.05, -0.60, this.gunMetalMat); // heavy fluted barrel
+        addPart(0.072, 0.11, 0.24, 0, 0.0, 0.20, this.gunMetalMat); // heavy stock
         break;
       case 'sniper':
         addPart(0.07, 0.09, 0.72, 0, 0.03, -0.24, this.gunAccentMat);

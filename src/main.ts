@@ -631,6 +631,24 @@ function bootstrap(): void {
     onDeploy: () => {
       setMenuOpen(false);
     },
+    onQuickMatch: () => {
+      const snap = sim.getSnapshot();
+      const callsign = netClient.state.accountProfile?.name ?? 'OPERATIVE';
+      void netClient
+        .quickMatch({
+          preferredScenario: snap.scenario.id,
+          callsign,
+          faction: snap.playerFaction,
+        })
+        .then((res) => {
+          if (res) {
+            setMenuOpen(false);
+          } else {
+            setMenuOpen(false);
+            if (!hud.isServerBrowserVisible()) toggleServerBrowser();
+          }
+        });
+    },
     onOpenServers: () => {
       setMenuOpen(false);
       if (!hud.isServerBrowserVisible()) toggleServerBrowser();

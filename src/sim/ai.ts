@@ -89,6 +89,9 @@ const unitLastUtilityTick = new Map<string, number>();
 const unitCoverTarget = new Map<string, Vec2>();
 const manualHoldUnits = new Set<string>();
 const doorStackSlotCursor = new Map<string, number>();
+const unitLastSawEnemyTick = new Map<string, number>();
+const unitPrevKills = new Map<string, number>();
+const unitPrevAlive = new Map<string, boolean>();
 const recentRadioCallouts: RadioCalloutEvent[] = [];
 
 export function getRecentRadioCallouts(): RadioCalloutEvent[] {
@@ -103,6 +106,9 @@ export function clearRadioCallouts(): void {
   unitCoverTarget.clear();
   manualHoldUnits.clear();
   doorStackSlotCursor.clear();
+  unitLastSawEnemyTick.clear();
+  unitPrevKills.clear();
+  unitPrevAlive.clear();
   calloutSeq = 0;
 }
 
@@ -730,6 +736,37 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     emitRadioCallout(unit, 'Reloading!', ctx);
   }
 
+  // Reset per-round trackers cleanly on round start
+  if (ctx.tick < lastCalloutTickSeen || ctx.tick <= 2) {
+    clearRadioCallouts();
+    lastCalloutTickSeen = ctx.tick;
+  }
+
+  // Living squad reactivity: kill confirmations & teammate casualty callouts
+  const prevKills = unitPrevKills.get(unit.id);
+  if (prevKills !== undefined && unit.kills > prevKills) {
+    emitRadioCallout(unit, 'Target down!', ctx);
+  }
+  unitPrevKills.set(unit.id, unit.kills);
+  unitPrevAlive.set(unit.id, true);
+
+  for (let i = 0; i < ctx.units.length; i++) {
+    const ally = ctx.units[i];
+    if (ally.id === unit.id || ally.faction !== unit.faction || ally.role === 'normie' || ally.role === 'hostage') {
+      continue;
+    }
+    const wasAlive = unitPrevAlive.get(ally.id);
+    if (wasAlive === true && !ally.alive) {
+      unitPrevAlive.set(ally.id, false);
+      const dAlly = Math.hypot(ally.position.x - unit.position.x, ally.position.z - unit.position.z);
+      if (dAlly < 18.0) {
+        emitRadioCallout(unit, 'Man down!', ctx);
+      }
+    } else if (wasAlive === undefined) {
+      unitPrevAlive.set(ally.id, ally.alive);
+    }
+  }
+
   // 1. Perception: scan for visible hostiles in LOS (respects smoke clouds; realistic human reaction delay)
   const hadTarget = unit.targetUnitId !== null;
   const visibleEnemy = findBestVisibleEnemy(unit, ctx);
@@ -739,8 +776,13 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
   if (visibleEnemy) {
     unit.targetUnitId = visibleEnemy.id;
     unit.lastSeenTargetPos = { x: visibleEnemy.position.x, z: visibleEnemy.position.z };
-    if (!hadTarget) {
+    unitLastSawEnemyTick.set(unit.id, ctx.tick);
+    if (visibleEnemy.blindedTimer > 0.35) {
+      emitRadioCallout(unit, 'Target stunned!', ctx);
+    } else if (!hadTarget) {
       emitRadioCallout(unit, 'Contact front!', ctx);
+    }
+    if (!hadTarget) {
       // Only trigger initial human reaction delay on FRESH acquisition (never re-arm once counted down,
       // and don't reset from scratch if LOS just flickered during an active firefight!)
       if (unit.aiState !== 'ENGAGE' && unit.suppressionTimer <= 0) {
@@ -792,6 +834,61 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     unit.aiState !== 'ENGAGE'
   ) {
     unit.aiState = 'CARRY_OBJECTIVE';
+  }
+
+  // Smarter hostage_rescue Defender Rotation: when any hostage is being escorted by an Enforcer,
+  // Rat defenders split between locking down the Extraction corridor (ANCHOR), pinching via alternate
+  // doors (FLANKER), and intercepting the escort directly (ROAMER)!
+  if (
+    !isFriendlyToPlayer &&
+    ctx.objective.type === 'hostage_rescue' &&
+    unit.aiState !== 'ENGAGE' &&
+    ctx.tick % 55 === (unit.id.charCodeAt(unit.id.length - 1) % 55)
+  ) {
+    const escortedHostage = ctx.units.find(
+      (u) => u.alive && u.role === 'hostage' && !u.hostageRescued && Boolean(u.hostageFollowingId)
+    );
+    if (escortedHostage) {
+      const escort = ctx.units.find((u) => u.id === escortedHostage.hostageFollowingId && u.alive);
+      const escortPos: Vec2 = escort
+        ? { x: escort.position.x, z: escort.position.z }
+        : { x: escortedHostage.position.x, z: escortedHostage.position.z };
+      const ez = ctx.extractionZone;
+      const extractionLockPt: Vec2 = {
+        x: Math.max(-13.5, Math.min(13.5, (ez.minX + ez.maxX) * 0.5)),
+        z: Math.max(-10.2, Math.min(10.2, (ez.minZ + ez.maxZ) * 0.5 + 4.8)),
+      };
+
+      let goal: Vec2 = escortPos;
+      if (tacticalRole === 'ANCHOR') {
+        goal = extractionLockPt;
+        emitRadioCallout(unit, 'Locking down extraction!', ctx);
+      } else if (tacticalRole === 'FLANKER') {
+        emitRadioCallout(unit, unit.peekOffsetSign >= 0 ? 'Flanking left!' : 'Flanking right!', ctx);
+      } else {
+        emitRadioCallout(unit, 'Hostage is moving!', ctx);
+      }
+
+      unit.aiState = 'ALERT_INVESTIGATE';
+      unit.investigatePos = goal;
+      unit.alertTimer = 12.0;
+      unit.path =
+        tacticalRole === 'FLANKER'
+          ? ctx.navGrid.findFlankPath(
+              { x: unit.position.x, z: unit.position.z },
+              goal,
+              ctx.doors,
+              collectTeammateChokes(unit, goal, ctx),
+              4.2
+            )
+          : ctx.navGrid.findPath(
+              { x: unit.position.x, z: unit.position.z },
+              goal,
+              ctx.doors,
+              false
+            );
+      unit.pathIndex = 0;
+    }
   }
 
   // Role-spread Alarm response for enemy defenders (prevents all 5 defenders dogpiling onto 1 coordinate!)
@@ -909,7 +1006,53 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
       }
       fireBurstAtTarget(unit, visibleEnemy, ctx);
     }
-  } else if (unit.aiState === 'ENGAGE') {
+  } else {
+    // Suppressive Fire & Pinning: when an enemy ducks behind cover or around a doorway within the last 2.2s,
+    // ANCHOR / heavy / LMG bots fire a controlled 2-3 round suppressive burst toward lastSeenTargetPos while FLANKERs wrap!
+    const lastSawTick = unitLastSawEnemyTick.get(unit.id) ?? -999;
+    const recentlySaw = ctx.tick - lastSawTick > 0 && ctx.tick - lastSawTick <= 132;
+    const isSuppressorRole =
+      tacticalRole === 'ANCHOR' ||
+      (unit.weaponId as string) === 'lmg' ||
+      unit.aiSkillRating >= 60;
+    if (
+      recentlySaw &&
+      unit.lastSeenTargetPos &&
+      isSuppressorRole &&
+      !unit.reloading &&
+      unit.ammo > 3 &&
+      unit.aiState !== 'STACK_UP_DOOR' &&
+      unit.aiState !== 'BREACH_CLEAR'
+    ) {
+      const supDist = Math.hypot(
+        unit.lastSeenTargetPos.x - unit.position.x,
+        unit.lastSeenTargetPos.z - unit.position.z
+      );
+      if (
+        supDist >= 2.5 &&
+        supDist <= 18.0 &&
+        !hasFriendlyNearPoint(unit, unit.lastSeenTargetPos, 2.4, ctx.units)
+      ) {
+        const supYaw = yawFromDelta(
+          unit.lastSeenTargetPos.x - unit.position.x,
+          unit.lastSeenTargetPos.z - unit.position.z
+        );
+        turnToward(unit, supYaw, AI_TURN_RATE * 1.4, ctx.dt);
+        // Ensure no immediate solid wall right in front of muzzle (<1.8m)
+        const eye = getUnitEyePos({ ...unit, crouching: false });
+        const probePt: Vec3 = {
+          x: eye.x + ((unit.lastSeenTargetPos.x - eye.x) / supDist) * 1.8,
+          y: eye.y,
+          z: eye.z + ((unit.lastSeenTargetPos.z - eye.z) / supDist) * 1.8,
+        };
+        if (hasLineOfSight(eye, probePt, ctx.colliders, ctx.doors)) {
+          unit.crouching = false;
+          fireSuppressiveBurst(unit, unit.lastSeenTargetPos, ctx);
+        }
+      }
+    }
+  }
+  if (!visibleEnemy && unit.aiState === 'ENGAGE') {
     unitCoverTarget.delete(unit.id);
     // Lost sight -> resume waypoints (friendly) or flank/push last seen (enemy)
     if (isFriendlyToPlayer && unit.waypoints.length > 0) {
@@ -1023,7 +1166,11 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
               z: commander.position.z - Math.cos(commander.yaw) * 6.0,
             };
             turnToward(unit, yawFromDelta(watchPt.x - unit.position.x, watchPt.z - unit.position.z), AI_TURN_RATE * 0.85, ctx.dt);
-            emitRadioCallout(unit, 'Covering!', ctx);
+            emitRadioCallout(
+              unit,
+              (ctx.tick >> 7) % 2 === 0 ? 'Covering your six!' : 'Covering!',
+              ctx
+            );
             break;
           }
 
@@ -1734,6 +1881,46 @@ function fireBurstAtTarget(unit: UnitState, target: UnitState, ctx: AIContext): 
   const spread = (0.082 - skillNorm * 0.054) * traitMult;
   const jitterYaw = (ctx.rand() - 0.5) * 2 * spread;
   const jitterPitch = (ctx.rand() - 0.5) * 2 * (spread * 0.65);
+
+  ctx.onFireWeapon(unit, exactYaw + jitterYaw, exactPitch + jitterPitch);
+}
+
+/**
+ * Fires a controlled 2-3 round suppressive burst toward a recently seen enemy cover/doorway position
+ * to pin hostiles while FLANKER teammates wrap around alternate routes.
+ */
+function fireSuppressiveBurst(unit: UnitState, targetPos: Vec2, ctx: AIContext): void {
+  if (unit.reloading || unit.ammo <= 2) return;
+
+  if (unit.burstPauseTimer > 0) {
+    unit.burstPauseTimer = Math.max(0, unit.burstPauseTimer - ctx.dt);
+    return;
+  }
+
+  if (unit.burstTimer <= 0) {
+    unit.burstTimer = 0.24 + ctx.rand() * 0.14;
+    emitRadioCallout(unit, 'Suppressing!', ctx);
+  }
+
+  unit.burstTimer -= ctx.dt;
+  if (unit.burstTimer <= 0) {
+    unit.burstPauseTimer = 0.45 + ctx.rand() * 0.25;
+    return;
+  }
+
+  if (unit.fireCooldown > 0) return;
+
+  const eye = getUnitEyePos(unit);
+  const dx = targetPos.x - eye.x;
+  const dy = 1.18 - eye.y;
+  const dz = targetPos.z - eye.z;
+  const horiz = Math.hypot(dx, dz);
+
+  const exactYaw = yawFromDelta(dx, dz);
+  const exactPitch = Math.atan2(dy, Math.max(0.1, horiz));
+  const spread = 0.055;
+  const jitterYaw = (ctx.rand() - 0.5) * 2 * spread;
+  const jitterPitch = (ctx.rand() - 0.5) * 2 * (spread * 0.55);
 
   ctx.onFireWeapon(unit, exactYaw + jitterYaw, exactPitch + jitterPitch);
 }

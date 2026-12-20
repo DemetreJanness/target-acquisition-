@@ -24,6 +24,7 @@ export interface AAAMenuAccountInfo {
 
 export interface AAAMenuCallbacks {
   onDeploy: () => void;
+  onQuickMatch?: () => void;
   onOpenServers: () => void;
   onOpenCreator: () => void;
   onOpenLeaderboard: () => void;
@@ -104,8 +105,6 @@ export class AAAMenu {
       snapshot.mapName,
       snapshot.scenario.id,
       snapshot.playerFaction,
-      snapshot.moralStanding.score,
-      snapshot.moralStanding.tier,
       snapshot.playerCash,
       onlineStatus.connected ? '1' : '0',
       onlineStatus.roomName ?? '',
@@ -153,9 +152,6 @@ export class AAAMenu {
     const activeMap =
       MAP_CATALOG.find((m) => m.seed === activeSeed) ?? MAP_CATALOG[0];
     const activeFaction: Faction = snap?.playerFaction ?? 'outlaw';
-    const moralScore = snap?.moralStanding.score ?? 0;
-    const moralTier = snap?.moralStanding.tier ?? 'Normie';
-    const moralPct = Math.max(0, Math.min(100, ((moralScore + 100) / 200) * 100));
 
     const canPWA = this.callbacks.canInstallPWA();
     const isInstalled = this.callbacks.isAppInstalled();
@@ -213,9 +209,13 @@ export class AAAMenu {
               <span>${getIconSvg('play', 16)} ${this.hasDeployedOnce ? 'RESUME MATCH' : 'QUICK DEPLOY'}</span>
               <small>${activeMap.code} • ${activeMap.name}</small>
             </button>
+            <button class="aaa-menu-deploy-btn" data-aaa="quickmatch" style="background:linear-gradient(135deg,#0284c7,#2563eb);border-color:#7dd3fc;">
+              <span>⚡ QUICK MATCH ONLINE</span>
+              <small>1-CLICK LIVE LOBBY</small>
+            </button>
             <button class="aaa-menu-servers-btn" data-aaa="servers">
-              <span>${getIconSvg('servers', 15)} ONLINE SERVERS</span>
-              <small>JOIN OR HOST LOBBY [B]</small>
+              <span>${getIconSvg('servers', 15)} SERVERS [B]</span>
+              <small>BROWSE OR HOST</small>
             </button>
           </div>
 
@@ -232,7 +232,7 @@ export class AAAMenu {
                   <span style="color:#60a5fa;display:flex;">${getIconSvg('enforcerShield', 24)}</span>
                   <div>
                     <strong>ENFORCERS</strong>
-                    <span>SWAT • Rescue • Intercept</span>
+                    <span>Tactical • Rescue • Intercept</span>
                   </div>
                 </div>
               </button>
@@ -339,16 +339,10 @@ export class AAAMenu {
               <span style="color:#4ade80;font-weight:800;">$${snap?.playerCash ?? 1600}</span>
             </div>
             <div class="aaa-menu-stat-row">
-              <span class="aaa-menu-stat-key">MORAL STANDING</span>
-              <span style="font-weight:800;">${moralTier.toUpperCase()} (${moralScore >= 0 ? '+' : ''}${moralScore})</span>
-            </div>
-            <div class="aaa-menu-moral-bar">
-              <div class="aaa-menu-moral-pip" style="left:${moralPct.toFixed(1)}%;"></div>
-            </div>
-            <div style="display:flex;justify-content:space-between;font-size:9px;color:#94a3b8;">
-              <span>RAT (-100)</span>
-              <span>NORMIE (0)</span>
-              <span>ENFORCER (+100)</span>
+              <span class="aaa-menu-stat-key">ROLE</span>
+              <span style="color:${activeFaction === 'order' ? '#60a5fa' : '#f87171'};font-weight:900;">
+                ${activeFaction === 'order' ? 'ENFORCER' : 'RAT'}
+              </span>
             </div>
           </div>
 
@@ -363,7 +357,7 @@ export class AAAMenu {
               <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">Z/V</span> Tactical Lean</div>
               <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">H/X</span> Smoke / Flash</div>
               <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">G</span> Squad Go-Code</div>
-              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">U</span> CS Buy Menu</div>
+              <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">U</span> Buy Menu</div>
               <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">B</span> Online Servers</div>
               <div class="aaa-menu-key-row"><span class="aaa-menu-kbd">ESC</span> Toggle Menu</div>
             </div>
@@ -386,6 +380,8 @@ export class AAAMenu {
         if (act === 'deploy') {
           this.setOpen(false);
           this.callbacks.onDeploy();
+        } else if (act === 'quickmatch') {
+          this.callbacks.onQuickMatch?.();
         } else if (act === 'servers') {
           this.setOpen(false);
           this.callbacks.onOpenServers();

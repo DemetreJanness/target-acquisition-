@@ -7,6 +7,8 @@ import type {
   CreateRoomRequest,
   LeaderboardEntry,
   MatchStatsDelta,
+  QuickMatchRequest,
+  QuickMatchResponse,
   ServerListing,
   ServerMessage,
   TacticalCmdPayload,
@@ -15,6 +17,8 @@ import type {
   VoiceSignalMessage,
   VoiceSignalType,
 } from './protocol';
+
+export type { QuickMatchRequest, QuickMatchResponse };
 
 export type NetConnectionStatus = 'offline' | 'connecting' | 'connected' | 'error';
 
@@ -417,6 +421,59 @@ export class NetClient {
     return this.refreshServerList();
   }
 
+  /**
+   * 1-Click Online Quick Match (`POST /api/quickmatch`):
+   * Joins the best active room with an open human slot, or automatically hosts a fresh live room.
+   */
+  public async quickMatch(opts?: QuickMatchRequest): Promise<QuickMatchResponse | null> {
+    this.state.lastError = null;
+    this.onStateChanged?.();
+
+    const callsign =
+      opts?.callsign?.trim() ||
+      (!this.state.isGuest && this.state.accountProfile
+        ? this.state.accountProfile.name
+        : 'OPERATOR');
+
+    try {
+      const res = await fetch(`${this.getHttpBaseUrl()}/api/quickmatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferredScenario: opts?.preferredScenario,
+          callsign,
+          faction: opts?.faction,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as QuickMatchResponse;
+      if (!data.roomId) throw new Error('Missing roomId');
+
+      const preferredFaction =
+        opts?.faction === 'order' || opts?.faction === 'outlaw' ? opts.faction : null;
+      const accountSub = this.getActiveAccountSub();
+
+      const onJoined = () => {
+        this.send({ type: 'join_room', roomId: data.roomId, name: callsign, accountSub });
+        if (preferredFaction) {
+          this.send({ type: 'tactical_cmd', payload: { cmd: 'switch_team', faction: preferredFaction } });
+        }
+      };
+
+      if (this.isConnected()) {
+        onJoined();
+      } else {
+        this.openSocket(onJoined);
+      }
+
+      return data;
+    } catch {
+      this.state.lastError = `Quick Match failed: host unreachable at ${this.state.hostAddress}`;
+      this.onStateChanged?.();
+      return null;
+    }
+  }
+
   private getActiveAccountSub(): string | null {
     return this.state.isGuest ? null : (this.state.accountProfile?.sub ?? null);
   }
@@ -683,6 +740,12 @@ export class NetClient {
         this.lastKnownSeed = msg.mapSeed;
         this.onMapSeedSync?.(msg.mapSeed);
       }
+      this.onStateChanged?.();
+      return;
+    }
+
+    if (msg.type === 'chat_history') {
+      this.state.chatMessages = Array.isArray(msg.messages) ? msg.messages.slice(-50) : [];
       this.onStateChanged?.();
       return;
     }

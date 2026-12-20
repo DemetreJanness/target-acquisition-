@@ -18,18 +18,20 @@ export class CameraController {
   private currentRoll = 0;
   private currentLean = 0;
 
-  // Need-for-Speed Driver chase cam spring, slow-mo cinematic orbit & FOV surge state
+  // Dynamic Driver chase cam smooth follow, slow-mo cinematic orbit & capped FOV state
   private chaseCamInitialized = false;
   private chaseCamPos = new THREE.Vector3();
-  private chaseCamVel = new THREE.Vector3();
+  private chaseLookPos = new THREE.Vector3();
   private chaseCamYaw = 0;
   private driftLookAhead = 0;
   private lastChaseGear = 1;
   private gearShiftPulse = 0;
   private wasChaseBoosting = false;
   private nosSurgePulse = 0;
+  private chaseShakeSmooth = 0;
   private bustOrbitElapsed = 0;
   private readonly chaseDesiredPos = new THREE.Vector3();
+  private readonly chaseDesiredLook = new THREE.Vector3();
 
   // Minimal flat-greybox FPS carbine viewmodel attached to camera
   private readonly weaponRig = new THREE.Group();
@@ -69,7 +71,7 @@ export class CameraController {
   public setMode(nextMode: CameraMode, snapshot: MatchSnapshot): void {
     this.mode = nextMode;
     this.chaseCamInitialized = false;
-    this.chaseCamVel.set(0, 0, 0);
+    this.chaseShakeSmooth = 0;
     this.camera.up.set(0, 1, 0);
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
 
@@ -184,16 +186,16 @@ export class CameraController {
       const jumpY = chaseVan.jumpY ?? chaseVan.position.y ?? 0;
 
       if (snapshot.chase.seat === 'driver') {
-        // Need-for-Speed dynamic chase cam:
-        // - Smooth speed-reactive critically-damped spring
-        // - Subtle drift look-ahead yaw into S-curve apexes
-        // - Crisp 6-speed gear-shift, NOS ignition & big-air FOV surge
+        // Planted, rock-steady Highway Chase Camera:
+        // - Smooth exponential follow keeping car centered in lower third with level horizon
+        // - Tamed micro-bump impact shake (~80% reduced, zero continuous speed/NOS jitter)
+        // - Clean capped FOV surge (base 64° -> max 78° under NOS)
         this.weaponRig.visible = false;
         const safeDt = Math.min(0.05, Math.max(0.001, dt));
         const speedAbs = Math.abs(chaseVan.speed);
         const speedNorm = Math.min(1, speedAbs / 38);
 
-        // Gear upshift & NOS ignition pulses
+        // Gear upshift & NOS ignition pulses (subtle tactile feedback)
         if (this.chaseCamInitialized) {
           if (chaseVan.gear > this.lastChaseGear && chaseVan.speed > 5.0) {
             this.gearShiftPulse = 1.0;
@@ -204,24 +206,25 @@ export class CameraController {
         }
         this.lastChaseGear = chaseVan.gear;
         this.wasChaseBoosting = chaseVan.boosting;
-        this.gearShiftPulse *= Math.exp(-safeDt * 8.5);
-        this.nosSurgePulse *= Math.exp(-safeDt * 4.5);
+        this.gearShiftPulse *= Math.exp(-safeDt * 9.0);
+        this.nosSurgePulse *= Math.exp(-safeDt * 5.5);
 
-        // Dynamic speed + NOS + gear-shift + big-air FOV surge (72 -> ~100 deg)
-        const targetFov =
-          72 +
-          speedNorm * 13.5 +
-          (chaseVan.boosting ? 10.5 : 0) +
-          this.nosSurgePulse * 4.5 +
-          this.gearShiftPulse * 2.4 +
-          Math.min(5.0, jumpY * 1.4);
-        if (Math.abs(this.camera.fov - targetFov) > 0.08) {
-          const fovRate = targetFov > this.camera.fov ? 12.0 : 6.5;
-          this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, safeDt * fovRate);
+        // Clean capped FOV surge: base 64° -> max 78° under NOS (no fisheye distortion!)
+        const rawTargetFov =
+          64 +
+          speedNorm * 6.5 +
+          (chaseVan.boosting ? 5.5 : 0) +
+          this.nosSurgePulse * 2.0 +
+          this.gearShiftPulse * 1.1 +
+          Math.min(2.2, jumpY * 0.65);
+        const targetFov = Math.min(78, rawTargetFov);
+        if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+          const fovLerp = 1 - Math.exp(-(targetFov > this.camera.fov ? 8.0 : 5.5) * safeDt);
+          this.camera.fov += (targetFov - this.camera.fov) * fovLerp;
           this.camera.updateProjectionMatrix();
         }
 
-        // Smooth chase yaw lag (looser during drifts so the car's tail whips visibly in front of camera)
+        // Smooth exponential chase yaw follow & subtle apex look-ahead
         if (!this.chaseCamInitialized) {
           this.chaseCamYaw = chaseVan.yaw;
           this.driftLookAhead = 0;
@@ -229,35 +232,40 @@ export class CameraController {
           let yawErr = chaseVan.yaw - this.chaseCamYaw;
           while (yawErr > Math.PI) yawErr -= Math.PI * 2;
           while (yawErr < -Math.PI) yawErr += Math.PI * 2;
-          const yawFollowRate = chaseVan.drifting ? 4.6 : 7.8;
-          this.chaseCamYaw += yawErr * Math.min(1, safeDt * yawFollowRate);
+          const yawAlpha = 1 - Math.exp(-(chaseVan.drifting ? 4.8 : 7.5) * safeDt);
+          this.chaseCamYaw += yawErr * yawAlpha;
         }
 
-        // Subtle drift look-ahead yaw into turn/slide apex
         const rawLookAhead =
-          chaseVan.steerAngle * 0.14 + Math.max(-1, Math.min(1, chaseVan.lateralSpeed / 14)) * 0.18;
-        const clampedLookAhead = Math.max(-0.24, Math.min(0.24, rawLookAhead));
-        this.driftLookAhead += (clampedLookAhead - this.driftLookAhead) * Math.min(1, safeDt * 7.5);
+          chaseVan.steerAngle * 0.09 + Math.max(-1, Math.min(1, chaseVan.lateralSpeed / 16)) * 0.11;
+        const clampedLookAhead = Math.max(-0.14, Math.min(0.14, rawLookAhead));
+        this.driftLookAhead += (clampedLookAhead - this.driftLookAhead) * (1 - Math.exp(-6.5 * safeDt));
 
-        const shake = snapshot.chase.cameraShake + (chaseVan.boosting ? 0.12 : 0);
-        const sx = shake > 0 ? Math.sin(snapshot.timeSeconds * 55) * shake * 0.28 : 0;
-        const sy = shake > 0 ? Math.cos(snapshot.timeSeconds * 48) * shake * 0.2 : 0;
+        // Tamed micro-bump camera shake (~80% cut, zero idle/speed jitter, fast exponential decay)
+        const targetShake = Math.min(0.6, snapshot.chase.cameraShake + this.nosSurgePulse * 0.14);
+        if (targetShake > this.chaseShakeSmooth) {
+          this.chaseShakeSmooth = targetShake;
+        } else {
+          this.chaseShakeSmooth *= Math.exp(-safeDt * 12.0);
+        }
+        const shakeAmp = this.chaseShakeSmooth > 0.005 ? this.chaseShakeSmooth : 0;
+        const sx = shakeAmp > 0 ? Math.sin(snapshot.timeSeconds * 24) * shakeAmp * 0.055 : 0;
+        const sy = shakeAmp > 0 ? Math.cos(snapshot.timeSeconds * 19) * shakeAmp * 0.04 : 0;
 
-        // Speed-reactive pullback, NOS crouch height & ramp airtime elevation
+        // Smooth planted framing: car rests cleanly in lower-center third of viewport
         const backDist =
-          7.4 +
-          speedNorm * 2.25 +
-          (chaseVan.boosting ? 1.25 : 0) +
-          this.gearShiftPulse * 0.38 +
-          Math.min(1.6, jumpY * 0.35);
+          7.8 +
+          speedNorm * 1.45 +
+          (chaseVan.boosting ? 0.85 : 0) +
+          this.gearShiftPulse * 0.18 +
+          Math.min(1.1, jumpY * 0.25);
         const camHeight =
-          3.65 + speedNorm * 0.38 - (chaseVan.boosting ? 0.24 : 0) + jumpY * 0.72;
+          3.45 + speedNorm * 0.22 - (chaseVan.boosting ? 0.1 : 0) + jumpY * 0.65;
         const backX = Math.sin(this.chaseCamYaw) * backDist;
         const backZ = Math.cos(this.chaseCamYaw) * backDist;
-        // Subtle lateral spring offset into drift for clearer apex sightline
         const rightX = Math.cos(this.chaseCamYaw);
         const rightZ = -Math.sin(this.chaseCamYaw);
-        const latOffset = -this.driftLookAhead * 2.2;
+        const latOffset = -this.driftLookAhead * 1.3;
 
         this.chaseDesiredPos.set(
           chaseVan.position.x + backX + rightX * latOffset,
@@ -265,30 +273,22 @@ export class CameraController {
           chaseVan.position.z + backZ + rightZ * latOffset
         );
 
+        const lookYaw = this.chaseCamYaw + this.driftLookAhead;
+        this.chaseDesiredLook.set(
+          chaseVan.position.x - Math.sin(lookYaw) * 14.0,
+          1.45 + jumpY * 0.78,
+          chaseVan.position.z - Math.cos(lookYaw) * 14.0
+        );
+
         if (!this.chaseCamInitialized) {
           this.chaseCamPos.copy(this.chaseDesiredPos);
-          this.chaseCamVel.set(0, 0, 0);
+          this.chaseLookPos.copy(this.chaseDesiredLook);
           this.chaseCamInitialized = true;
         } else {
-          // Critically-damped spring for silky speed-reactive chase feel
-          const omega = 13.5 + speedNorm * 4.0;
-          const exp = Math.exp(-omega * safeDt);
-          const dx = this.chaseCamPos.x - this.chaseDesiredPos.x;
-          const dy = this.chaseCamPos.y - this.chaseDesiredPos.y;
-          const dz = this.chaseCamPos.z - this.chaseDesiredPos.z;
-          const tx = (this.chaseCamVel.x + omega * dx) * safeDt;
-          const ty = (this.chaseCamVel.y + omega * dy) * safeDt;
-          const tz = (this.chaseCamVel.z + omega * dz) * safeDt;
-          this.chaseCamVel.set(
-            (this.chaseCamVel.x - omega * tx) * exp,
-            (this.chaseCamVel.y - omega * ty) * exp,
-            (this.chaseCamVel.z - omega * tz) * exp
-          );
-          this.chaseCamPos.set(
-            this.chaseDesiredPos.x + (dx + tx) * exp,
-            this.chaseDesiredPos.y + (dy + ty) * exp,
-            this.chaseDesiredPos.z + (dz + tz) * exp
-          );
+          const posAlpha = 1 - Math.exp(-(9.5 + speedNorm * 2.5) * safeDt);
+          const lookAlpha = 1 - Math.exp(-12.0 * safeDt);
+          this.chaseCamPos.lerp(this.chaseDesiredPos, posAlpha);
+          this.chaseLookPos.lerp(this.chaseDesiredLook, lookAlpha);
         }
 
         this.camera.position.set(
@@ -296,15 +296,9 @@ export class CameraController {
           this.chaseCamPos.y + sy,
           this.chaseCamPos.z
         );
+        // Rock-steady level horizon (zero dizzying camera roll)
         this.camera.up.set(0, 1, 0);
-        const lookYaw = this.chaseCamYaw + this.driftLookAhead;
-        this.camera.lookAt(
-          chaseVan.position.x - Math.sin(lookYaw) * 12.0,
-          1.35 + jumpY * 0.85,
-          chaseVan.position.z - Math.cos(lookYaw) * 12.0
-        );
-        // Subtle horizon bank matching chassis roll during drifts
-        this.camera.rotateZ(-chaseVan.bodyRoll * 0.24);
+        this.camera.lookAt(this.chaseLookPos);
         return;
       }
 
@@ -328,12 +322,12 @@ export class CameraController {
       this.camera.rotation.x = cmd ? cmd.pitch + cmd.recoilPitch * 0.35 : 0;
       this.camera.rotation.z = 0;
 
-      const targetKick = cmd && cmd.fireCooldown > 0.06 ? 0.044 * (1 - 0.5 * gunnerAds) : 0;
+      const targetKick = cmd && cmd.fireCooldown > 0.06 ? 0.04 * (1 - 0.5 * gunnerAds) : 0;
       this.recoilKickZ += (targetKick - this.recoilKickZ) * Math.min(1, dt * 28);
       const rumbleScale = 1 - 0.75 * gunnerAds;
       const rumble =
         snapshot.chase.cameraShake > 0
-          ? Math.sin(snapshot.timeSeconds * 42) * snapshot.chase.cameraShake * 0.006 * rumbleScale
+          ? Math.sin(snapshot.timeSeconds * 24) * snapshot.chase.cameraShake * 0.0014 * rumbleScale
           : 0;
       this.weaponRig.position.set(
         rumble - gunnerAds * 0.12,
