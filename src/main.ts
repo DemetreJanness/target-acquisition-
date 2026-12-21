@@ -147,6 +147,17 @@ function bootstrap(): void {
     Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
 
   const toggleMode = (): void => {
+    const snap = netClient.isConnected()
+      ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
+      : sim.getSnapshot();
+    // Always stay in FPS during active Highway Chase / Getaway transition (use [C] for Cockpit <-> Chase Cam!)
+    if (snap.chase.active || (snap.getawayTransitionTimer ?? 0) > 0) {
+      if (cameraCtrl.mode !== 'fps') {
+        cameraCtrl.setMode('fps', snap);
+        input.syncAimFromCommander();
+      }
+      return;
+    }
     const nextMode = cameraCtrl.mode === 'topdown' ? 'fps' : 'topdown';
     cameraCtrl.setMode(nextMode, sim.getSnapshot());
     if (nextMode === 'topdown') {
@@ -728,6 +739,16 @@ function bootstrap(): void {
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) {
       return;
     }
+    if (e.code === 'KeyC' && !e.repeat && !aaaMenu.isOpen()) {
+      const snap = netClient.isConnected()
+        ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
+        : sim.getSnapshot();
+      if (snap.chase.active) {
+        e.preventDefault();
+        cameraCtrl.toggleChaseCamMode();
+        return;
+      }
+    }
     if (e.code === 'F1' && !e.repeat) {
       e.preventDefault();
       toggleGuide();
@@ -831,6 +852,10 @@ function bootstrap(): void {
   // 4. Fixed-timestep 60Hz accumulator loop
   let lastTime = performance.now();
   let accumulator = 0;
+  let lastHitAudioTick = -1;
+  let lastPlayerGear = 1;
+  let lastNosBoosting = false;
+  let sirenYelpTimer = 0;
 
   const frame = (now: number): void => {
     requestAnimationFrame(frame);
@@ -863,10 +888,56 @@ function bootstrap(): void {
         }
       : sim.getSnapshot();
 
-    // Waiting spectators always stay in Top-Down Tactical Blueprint camera
+    // Waiting spectators stay in Top-Down; active Getaway Chase always forces FPS Cockpit/Chase Cam!
     if (netClient.isConnected() && netClient.state.isSpectator && cameraCtrl.mode !== 'topdown') {
       cameraCtrl.setMode('topdown', snapshot);
       input.releasePointerLock();
+    } else if (
+      (snapshot.chase.active || (snapshot.getawayTransitionTimer ?? 0) > 0) &&
+      cameraCtrl.mode !== 'fps' &&
+      !(netClient.isConnected() && netClient.state.isSpectator)
+    ) {
+      cameraCtrl.setMode('fps', snapshot);
+      input.syncAimFromCommander();
+    }
+
+    // Juicy procedural hit-confirm, turbo BOV / gear-shift pop & police siren yelp cues (#167)
+    if (
+      snapshot.lastHitKind &&
+      typeof snapshot.lastHitTick === 'number' &&
+      snapshot.lastHitTick > lastHitAudioTick
+    ) {
+      lastHitAudioTick = snapshot.lastHitTick;
+      audio.playHitConfirm(snapshot.lastHitKind);
+    } else if (snapshot.tick < lastHitAudioTick) {
+      lastHitAudioTick = -1;
+    }
+
+    if (snapshot.chase.active && !snapshot.roundOver) {
+      const playerVeh =
+        snapshot.chase.vehicles.find((v) => v.id === snapshot.chase.playerVehicleId) ??
+        snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van');
+      if (playerVeh) {
+        if (playerVeh.gear > lastPlayerGear && Math.abs(playerVeh.speed) > 10) {
+          audio.playGearShiftPop(false);
+        }
+        if (!playerVeh.boosting && lastNosBoosting) {
+          audio.playGearShiftPop(true);
+        }
+        lastPlayerGear = playerVeh.gear;
+        lastNosBoosting = playerVeh.boosting;
+      }
+      if (snapshot.chase.playerChaseRole === 'interceptor') {
+        sirenYelpTimer -= frameDt;
+        if (sirenYelpTimer <= 0 && playerVeh && Math.abs(playerVeh.speed) > 12) {
+          audio.playSirenYelp();
+          sirenYelpTimer = 3.6;
+        }
+      }
+    } else {
+      lastPlayerGear = 1;
+      lastNosBoosting = false;
+      sirenYelpTimer = 0.6;
     }
 
     const renderTime = now / 1000;
@@ -891,7 +962,8 @@ function bootstrap(): void {
       input.pointerLocked,
       window.innerWidth,
       window.innerHeight,
-      netClient.state
+      netClient.state,
+      cameraCtrl.chaseCamMode
     );
     hud.updateRadialWheel(snapshot, input.getRadialState());
     const cmdUnit = snapshot.units.find((u) => u.id === snapshot.commanderId);

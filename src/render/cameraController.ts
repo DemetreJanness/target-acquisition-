@@ -1,15 +1,18 @@
 import * as THREE from 'three';
 import type { CameraMode, MatchSnapshot } from '../sim/types';
+import type { WeaponId } from '../sim/weapons';
 
 /**
  * Dual-Mode Camera Controller (`Tab` toggle):
  * - Top-Down Tactical Blueprint Camera (WASD/Arrow pan + wheel zoom, crisp high-angle overview)
- * - First-Person Commander Camera (smooth stand/crouch eye height, recoil kick, greybox weapon viewmodel)
+ * - First-Person Commander Camera (smooth stand/crouch eye height, recoil kick, detailed 8-weapon 3D viewmodels)
+ * - Always-FPS Cockpit Driving Cam (3D dash, rotating steering wheel, RPM/NOS LEDs, A-pillars) <-> Chase Cam (`[C]`)
  * Never resets or teleports units on toggle.
  */
 export class CameraController {
   public readonly camera: THREE.PerspectiveCamera;
   public mode: CameraMode = 'topdown';
+  public chaseCamMode: 'cockpit' | 'chase' = 'cockpit';
 
   private topDownTarget = new THREE.Vector3(0, 0, 2);
   private topDownHeight = 36;
@@ -18,7 +21,7 @@ export class CameraController {
   private currentRoll = 0;
   private currentLean = 0;
 
-  // Dynamic Driver chase cam smooth follow, slow-mo cinematic orbit & capped FOV state
+  // Dynamic Driver chase/cockpit cam smooth follow, slow-mo cinematic orbit & capped FOV state
   private chaseCamInitialized = false;
   private chaseCamPos = new THREE.Vector3();
   private chaseLookPos = new THREE.Vector3();
@@ -33,39 +36,270 @@ export class CameraController {
   private readonly chaseDesiredPos = new THREE.Vector3();
   private readonly chaseDesiredLook = new THREE.Vector3();
 
-  // Minimal flat-greybox FPS carbine viewmodel attached to camera
+  // Detailed 8-weapon 3D FPS viewmodel rig attached to camera
   private readonly weaponRig = new THREE.Group();
+  private readonly weaponModels = new Map<WeaponId, THREE.Group>();
+  private activeWeaponId: WeaponId = 'carbine';
   private recoilKickZ = 0;
+  private recoilRiseX = 0;
+
+  // First-Person 3D Cockpit Rig attached to camera (visible in cockpit driving mode)
+  private readonly cockpitRig = new THREE.Group();
+  private readonly steeringWheelGroup = new THREE.Group();
+  private rpmBarMesh!: THREE.Mesh;
+  private rpmBarMat!: THREE.MeshBasicMaterial;
+  private nosBarMesh!: THREE.Mesh;
+  private policeStrobeLeft!: THREE.MeshBasicMaterial;
+  private policeStrobeRight!: THREE.MeshBasicMaterial;
+  private policeStrobeGroup = new THREE.Group();
+  private cockpitSteerSmooth = 0;
 
   constructor(aspect: number) {
     this.camera = new THREE.PerspectiveCamera(60, aspect, 0.08, 460);
     this.camera.rotation.order = 'YXZ';
-    this.buildGreyboxWeaponViewmodel();
+    this.buildAllWeaponViewmodels();
+    this.buildCockpitRig();
     this.camera.add(this.weaponRig);
+    this.camera.add(this.cockpitRig);
   }
 
-  private buildGreyboxWeaponViewmodel(): void {
-    const gunBodyMat = new THREE.MeshLambertMaterial({ color: 0x1e293b });
-    const gunAccentMat = new THREE.MeshLambertMaterial({ color: 0x475569 });
-    const sightMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+  public toggleChaseCamMode(): 'cockpit' | 'chase' {
+    this.chaseCamMode = this.chaseCamMode === 'cockpit' ? 'chase' : 'cockpit';
+    this.chaseCamInitialized = false;
+    return this.chaseCamMode;
+  }
 
-    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.085, 0.36), gunBodyMat);
-    receiver.position.set(0.22, -0.21, -0.44);
-    this.weaponRig.add(receiver);
+  public setChaseCamMode(next: 'cockpit' | 'chase'): void {
+    if (this.chaseCamMode !== next) {
+      this.chaseCamMode = next;
+      this.chaseCamInitialized = false;
+    }
+  }
 
-    const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.032, 0.24), gunAccentMat);
-    barrel.position.set(0.22, -0.19, -0.68);
-    this.weaponRig.add(barrel);
+  private buildAllWeaponViewmodels(): void {
+    const bodyDark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.55 });
+    const receiverMid = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.6 });
+    const metalLight = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.28, metalness: 0.8 });
+    const polymer = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.72, metalness: 0.15 });
+    const olive = new THREE.MeshStandardMaterial({ color: 0x3f4f3c, roughness: 0.65, metalness: 0.2 });
+    const ammoBoxGreen = new THREE.MeshStandardMaterial({ color: 0x2d4a2b, roughness: 0.65, metalness: 0.25 });
+    const holoCyan = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+    const holoRed = new THREE.MeshBasicMaterial({ color: 0xf43f5e });
+    const tritiumGreen = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+    const goldSight = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
 
-    const optic = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.034, 0.07), gunAccentMat);
-    optic.position.set(0.22, -0.155, -0.42);
-    this.weaponRig.add(optic);
+    const addBox = (
+      parent: THREE.Group,
+      w: number,
+      h: number,
+      d: number,
+      x: number,
+      y: number,
+      z: number,
+      mat: THREE.Material,
+      rotX = 0
+    ): void => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+      m.position.set(x, y, z);
+      if (rotX !== 0) m.rotation.x = rotX;
+      parent.add(m);
+    };
 
-    const dot = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.008, 0.008), sightMat);
-    dot.position.set(0.22, -0.155, -0.38);
-    this.weaponRig.add(dot);
+    const addCyl = (
+      parent: THREE.Group,
+      rt: number,
+      rb: number,
+      len: number,
+      x: number,
+      y: number,
+      z: number,
+      mat: THREE.Material
+    ): void => {
+      const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, len, 10), mat);
+      m.rotation.x = Math.PI / 2;
+      m.position.set(x, y, z);
+      parent.add(m);
+    };
 
+    const bx = 0.21;
+    const by = -0.21;
+    const bz = -0.44;
+
+    // 1. USP-9MM (pistol)
+    const pistol = new THREE.Group();
+    addBox(pistol, 0.042, 0.052, 0.24, bx, by + 0.02, bz, bodyDark);
+    addBox(pistol, 0.036, 0.028, 0.22, bx, by - 0.015, bz + 0.01, polymer);
+    addBox(pistol, 0.034, 0.095, 0.055, bx, by - 0.065, bz + 0.08, polymer, 0.22);
+    addCyl(pistol, 0.014, 0.014, 0.12, bx, by + 0.024, bz - 0.16, receiverMid);
+    addBox(pistol, 0.008, 0.008, 0.008, bx, by + 0.05, bz - 0.1, tritiumGreen);
+    this.weaponModels.set('pistol', pistol);
+
+    // 2. D-50 Hand Cannon (deagle)
+    const deagle = new THREE.Group();
+    addBox(deagle, 0.052, 0.064, 0.30, bx, by + 0.025, bz - 0.02, metalLight);
+    addBox(deagle, 0.046, 0.032, 0.26, bx, by - 0.018, bz, bodyDark);
+    addBox(deagle, 0.04, 0.105, 0.062, bx, by - 0.072, bz + 0.085, polymer, 0.2);
+    addBox(deagle, 0.012, 0.012, 0.012, bx, by + 0.062, bz - 0.15, goldSight);
+    this.weaponModels.set('deagle', deagle);
+
+    // 3. MP5-SD (smg)
+    const smg = new THREE.Group();
+    addBox(smg, 0.054, 0.072, 0.32, bx, by + 0.005, bz, bodyDark);
+    addCyl(smg, 0.024, 0.024, 0.22, bx, by + 0.012, bz - 0.25, polymer); // integrated suppressor
+    addBox(smg, 0.026, 0.13, 0.04, bx, by - 0.09, bz - 0.06, receiverMid, -0.18);
+    addBox(smg, 0.034, 0.034, 0.06, bx, by + 0.055, bz + 0.02, receiverMid);
+    addBox(smg, 0.007, 0.007, 0.007, bx, by + 0.056, bz + 0.048, holoCyan);
+    this.weaponModels.set('smg', smg);
+
+    // 4. P90-TR (p90)
+    const p90 = new THREE.Group();
+    addBox(p90, 0.064, 0.092, 0.36, bx, by - 0.005, bz + 0.01, polymer);
+    addBox(p90, 0.048, 0.026, 0.26, bx, by + 0.052, bz - 0.01, receiverMid); // top bullpup mag
+    addCyl(p90, 0.016, 0.016, 0.12, bx, by + 0.01, bz - 0.22, metalLight);
+    addBox(p90, 0.034, 0.032, 0.055, bx, by + 0.08, bz - 0.04, bodyDark);
+    addBox(p90, 0.008, 0.008, 0.008, bx, by + 0.08, bz - 0.012, holoRed);
+    this.weaponModels.set('p90', p90);
+
+    // 5. M1014 (shotgun)
+    const shotgun = new THREE.Group();
+    addBox(shotgun, 0.062, 0.076, 0.34, bx, by, bz + 0.02, bodyDark);
+    addCyl(shotgun, 0.018, 0.018, 0.36, bx, by + 0.02, bz - 0.28, receiverMid);
+    addCyl(shotgun, 0.016, 0.016, 0.32, bx, by - 0.014, bz - 0.26, polymer); // tube mag
+    addBox(shotgun, 0.066, 0.05, 0.18, bx, by - 0.014, bz - 0.24, polymer); // ribbed handguard
+    addBox(shotgun, 0.01, 0.01, 0.01, bx, by + 0.046, bz - 0.44, holoRed);
+    this.weaponModels.set('shotgun', shotgun);
+
+    // 6. M4A1 (carbine)
+    const carbine = new THREE.Group();
+    addBox(carbine, 0.062, 0.082, 0.34, bx, by, bz + 0.01, bodyDark);
+    addBox(carbine, 0.052, 0.056, 0.24, bx, by + 0.006, bz - 0.25, receiverMid); // railed handguard
+    addCyl(carbine, 0.013, 0.013, 0.18, bx, by + 0.012, bz - 0.42, metalLight);
+    addBox(carbine, 0.03, 0.13, 0.052, bx, by - 0.095, bz - 0.05, polymer, -0.12);
+    // Holographic sight housing + glowing cyan reticle
+    addBox(carbine, 0.044, 0.042, 0.075, bx, by + 0.062, bz + 0.02, receiverMid);
+    addBox(carbine, 0.008, 0.008, 0.008, bx, by + 0.062, bz + 0.055, holoCyan);
+    this.weaponModels.set('carbine', carbine);
+
+    // 7. M249 SAW (lmg)
+    const lmg = new THREE.Group();
+    addBox(lmg, 0.088, 0.098, 0.40, bx + 0.01, by - 0.01, bz + 0.02, bodyDark);
+    addBox(lmg, 0.072, 0.068, 0.26, bx + 0.01, by + 0.004, bz - 0.28, receiverMid); // ventilated shroud
+    addCyl(lmg, 0.018, 0.018, 0.22, bx + 0.01, by + 0.01, bz - 0.46, metalLight);
+    addBox(lmg, 0.11, 0.11, 0.13, bx + 0.01, by - 0.105, bz - 0.04, ammoBoxGreen); // belt ammo drum
+    addBox(lmg, 0.042, 0.038, 0.07, bx + 0.01, by + 0.064, bz + 0.03, receiverMid);
+    addBox(lmg, 0.008, 0.008, 0.008, bx + 0.01, by + 0.064, bz + 0.065, holoRed);
+    this.weaponModels.set('lmg', lmg);
+
+    // 8. AWP Marksman (sniper)
+    const sniper = new THREE.Group();
+    addBox(sniper, 0.058, 0.078, 0.42, bx, by - 0.005, bz + 0.02, olive); // chassis
+    addCyl(sniper, 0.015, 0.017, 0.44, bx, by + 0.02, bz - 0.36, bodyDark); // long fluted barrel
+    addBox(sniper, 0.032, 0.026, 0.055, bx, by + 0.02, bz - 0.59, metalLight); // muzzle brake
+    addCyl(sniper, 0.024, 0.022, 0.24, bx, by + 0.078, bz - 0.04, polymer); // scope tube
+    addBox(sniper, 0.008, 0.008, 0.008, bx, by + 0.078, bz + 0.082, holoCyan);
+    this.weaponModels.set('sniper', sniper);
+
+    for (const [id, group] of this.weaponModels.entries()) {
+      group.visible = id === this.activeWeaponId;
+      this.weaponRig.add(group);
+    }
     this.weaponRig.visible = false;
+  }
+
+  private setActiveWeaponModel(weaponId: WeaponId): void {
+    if (this.activeWeaponId === weaponId) return;
+    this.activeWeaponId = weaponId;
+    for (const [id, group] of this.weaponModels.entries()) {
+      group.visible = id === weaponId;
+    }
+  }
+
+  private buildCockpitRig(): void {
+    const dashMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.78, metalness: 0.2 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5, metalness: 0.45 });
+    const pillarMat = new THREE.MeshStandardMaterial({ color: 0x0b1120, roughness: 0.85, metalness: 0.15 });
+    const wheelRimMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.6, metalness: 0.35 });
+    const wheelSpokeMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.35, metalness: 0.75 });
+    const topMarkerMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+
+    // Sculpted dashboard hood + instrument cowling
+    const dashBase = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.26, 0.46), dashMat);
+    dashBase.position.set(0, -0.44, -0.68);
+    this.cockpitRig.add(dashBase);
+
+    const dashCowling = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.11, 0.26), trimMat);
+    dashCowling.position.set(-0.02, -0.30, -0.66);
+    this.cockpitRig.add(dashCowling);
+
+    // Subtle slim A-pillar windshield frame (keeps forward highway view wide open!)
+    const leftPillar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.95, 0.07), pillarMat);
+    leftPillar.position.set(-0.74, 0.04, -0.64);
+    leftPillar.rotation.z = -0.22;
+    this.cockpitRig.add(leftPillar);
+
+    const rightPillar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.95, 0.07), pillarMat);
+    rightPillar.position.set(0.74, 0.04, -0.64);
+    rightPillar.rotation.z = 0.22;
+    this.cockpitRig.add(rightPillar);
+
+    const roofHeader = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.06, 0.09), pillarMat);
+    roofHeader.position.set(0, 0.48, -0.62);
+    this.cockpitRig.add(roofHeader);
+
+    // Digital instrument cluster: RPM/Speed LED bar + Cyan NOS LED bar
+    const clusterBg = new THREE.Mesh(
+      new THREE.BoxGeometry(0.36, 0.065, 0.015),
+      new THREE.MeshBasicMaterial({ color: 0x020617 })
+    );
+    clusterBg.position.set(-0.02, -0.295, -0.53);
+    this.cockpitRig.add(clusterBg);
+
+    this.rpmBarMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+    this.rpmBarMesh = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.016, 0.018), this.rpmBarMat);
+    this.rpmBarMesh.position.set(-0.02, -0.282, -0.525);
+    this.cockpitRig.add(this.rpmBarMesh);
+
+    this.nosBarMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(0.30, 0.014, 0.018),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+    );
+    this.nosBarMesh.position.set(-0.02, -0.308, -0.525);
+    this.cockpitRig.add(this.nosBarMesh);
+
+    // Police Interceptor hood/dash lightbar reflection strips (visible only when driving Interceptor!)
+    this.policeStrobeLeft = new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.7 });
+    this.policeStrobeRight = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.7 });
+    const strobeL = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.012, 0.08), this.policeStrobeLeft);
+    strobeL.position.set(-0.28, -0.308, -0.82);
+    const strobeR = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.012, 0.08), this.policeStrobeRight);
+    strobeR.position.set(0.28, -0.308, -0.82);
+    this.policeStrobeGroup.add(strobeL, strobeR);
+    this.policeStrobeGroup.visible = false;
+    this.cockpitRig.add(this.policeStrobeGroup);
+
+    // 3D Steering Wheel (rotates smoothly with chase.steerAngle!)
+    this.steeringWheelGroup.position.set(-0.02, -0.36, -0.48);
+    this.steeringWheelGroup.rotation.x = 0.24;
+
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.165, 0.017, 10, 24), wheelRimMat);
+    this.steeringWheelGroup.add(rim);
+
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.044, 0.032, 12), trimMat);
+    hub.rotation.x = Math.PI / 2;
+    this.steeringWheelGroup.add(hub);
+
+    const spokeL = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.022, 0.016), wheelSpokeMat);
+    spokeL.position.set(-0.08, -0.01, 0);
+    const spokeR = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.022, 0.016), wheelSpokeMat);
+    spokeR.position.set(0.08, -0.01, 0);
+    const spokeB = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.13, 0.016), wheelSpokeMat);
+    spokeB.position.set(0, -0.08, 0);
+    const topStripe = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.032, 0.038), topMarkerMat);
+    topStripe.position.set(0, 0.165, 0);
+    this.steeringWheelGroup.add(spokeL, spokeR, spokeB, topStripe);
+
+    this.cockpitRig.add(this.steeringWheelGroup);
+    this.cockpitRig.visible = false;
   }
 
   public setMode(nextMode: CameraMode, snapshot: MatchSnapshot): void {
@@ -125,13 +359,16 @@ export class CameraController {
   public update(snapshot: MatchSnapshot, dt: number): void {
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
     const chaseVan = snapshot.chase.active
-      ? snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van')
+      ? (snapshot.chase.playerVehicleId
+          ? snapshot.chase.vehicles.find((v) => v.id === snapshot.chase.playerVehicleId)
+          : undefined) ?? snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van')
       : undefined;
 
     if (chaseVan) {
       if (this.mode === 'topdown') {
         this.chaseCamInitialized = false;
         this.weaponRig.visible = false;
+        this.cockpitRig.visible = false;
         this.camera.up.set(0, 1, 0);
         const chaseAlt = Math.max(42, this.topDownHeight + 10);
         this.camera.position.set(
@@ -158,6 +395,7 @@ export class CameraController {
 
       if (orbitActive && cineTarget) {
         this.weaponRig.visible = false;
+        this.cockpitRig.visible = false;
         const safeDt = Math.min(0.05, Math.max(0.001, dt));
         const progress = isRoundOverBust
           ? this.bustOrbitElapsed / 1.2
@@ -186,10 +424,6 @@ export class CameraController {
       const jumpY = chaseVan.jumpY ?? chaseVan.position.y ?? 0;
 
       if (snapshot.chase.seat === 'driver') {
-        // Planted, rock-steady Highway Chase Camera:
-        // - Smooth exponential follow keeping car centered in lower third with level horizon
-        // - Tamed micro-bump impact shake (~80% reduced, zero continuous speed/NOS jitter)
-        // - Clean capped FOV surge (base 64° -> max 78° under NOS)
         this.weaponRig.visible = false;
         const safeDt = Math.min(0.05, Math.max(0.001, dt));
         const speedAbs = Math.abs(chaseVan.speed);
@@ -224,6 +458,68 @@ export class CameraController {
           this.camera.updateProjectionMatrix();
         }
 
+        // Tamed micro-bump camera shake (~80% cut, zero idle/speed jitter, fast exponential decay)
+        const targetShake = Math.min(0.6, snapshot.chase.cameraShake + this.nosSurgePulse * 0.14);
+        if (targetShake > this.chaseShakeSmooth) {
+          this.chaseShakeSmooth = targetShake;
+        } else {
+          this.chaseShakeSmooth *= Math.exp(-safeDt * 12.0);
+        }
+        const shakeAmp = this.chaseShakeSmooth > 0.005 ? this.chaseShakeSmooth : 0;
+        const sx = shakeAmp > 0 ? Math.sin(snapshot.timeSeconds * 24) * shakeAmp * 0.055 : 0;
+        const sy = shakeAmp > 0 ? Math.cos(snapshot.timeSeconds * 19) * shakeAmp * 0.04 : 0;
+
+        // First-Person 3D Cockpit Driving Mode (default!)
+        if (this.chaseCamMode === 'cockpit') {
+          this.cockpitRig.visible = true;
+          const fwdX = -Math.sin(chaseVan.yaw);
+          const fwdZ = -Math.cos(chaseVan.yaw);
+          const eyeX = chaseVan.position.x + fwdX * 0.55 + sx * 0.35;
+          const eyeY = 1.48 + jumpY + sy * 0.35;
+          const eyeZ = chaseVan.position.z + fwdZ * 0.55;
+
+          this.camera.position.set(eyeX, eyeY, eyeZ);
+          this.camera.up.set(0, 1, 0);
+          const lookYaw = chaseVan.yaw + (chaseVan.steerAngle * 0.08);
+          this.camera.lookAt(
+            eyeX - Math.sin(lookYaw) * 28.0,
+            eyeY - 0.12 + chaseVan.bodyPitch * 1.4,
+            eyeZ - Math.cos(lookYaw) * 28.0
+          );
+
+          // Animate 3D steering wheel, RPM/NOS LEDs & Police Interceptor hood strobe reflection
+          const rawSteer = snapshot.chase.steerAngle ?? chaseVan.steerAngle / 0.56;
+          this.cockpitSteerSmooth +=
+            (Math.max(-1, Math.min(1, rawSteer)) - this.cockpitSteerSmooth) *
+            (1 - Math.exp(-14 * safeDt));
+          this.steeringWheelGroup.rotation.z = this.cockpitSteerSmooth * 1.15;
+
+          const rpmFill = Math.max(0.08, Math.min(1, chaseVan.rpm));
+          this.rpmBarMesh.scale.x = rpmFill;
+          this.rpmBarMesh.position.x = -0.02 - (1 - rpmFill) * 0.15;
+          if (rpmFill > 0.85) this.rpmBarMat.color.setHex(0xef4444);
+          else if (rpmFill > 0.6) this.rpmBarMat.color.setHex(0xfacc15);
+          else this.rpmBarMat.color.setHex(0x22c55e);
+
+          const nosFill = Math.max(0.02, Math.min(1, chaseVan.nitro / 100));
+          this.nosBarMesh.scale.x = nosFill;
+          this.nosBarMesh.position.x = -0.02 - (1 - nosFill) * 0.15;
+
+          const isCop = snapshot.chase.playerChaseRole === 'interceptor';
+          this.policeStrobeGroup.visible = isCop;
+          if (isCop) {
+            const flash = Math.sin(snapshot.timeSeconds * 16) > 0;
+            this.policeStrobeLeft.opacity = flash ? 0.85 : 0.15;
+            this.policeStrobeRight.opacity = flash ? 0.15 : 0.85;
+          }
+
+          this.chaseCamInitialized = true;
+          return;
+        }
+
+        // External Chase Camera Mode ([C] toggle)
+        this.cockpitRig.visible = false;
+
         // Smooth exponential chase yaw follow & subtle apex look-ahead
         if (!this.chaseCamInitialized) {
           this.chaseCamYaw = chaseVan.yaw;
@@ -240,17 +536,6 @@ export class CameraController {
           chaseVan.steerAngle * 0.09 + Math.max(-1, Math.min(1, chaseVan.lateralSpeed / 16)) * 0.11;
         const clampedLookAhead = Math.max(-0.14, Math.min(0.14, rawLookAhead));
         this.driftLookAhead += (clampedLookAhead - this.driftLookAhead) * (1 - Math.exp(-6.5 * safeDt));
-
-        // Tamed micro-bump camera shake (~80% cut, zero idle/speed jitter, fast exponential decay)
-        const targetShake = Math.min(0.6, snapshot.chase.cameraShake + this.nosSurgePulse * 0.14);
-        if (targetShake > this.chaseShakeSmooth) {
-          this.chaseShakeSmooth = targetShake;
-        } else {
-          this.chaseShakeSmooth *= Math.exp(-safeDt * 12.0);
-        }
-        const shakeAmp = this.chaseShakeSmooth > 0.005 ? this.chaseShakeSmooth : 0;
-        const sx = shakeAmp > 0 ? Math.sin(snapshot.timeSeconds * 24) * shakeAmp * 0.055 : 0;
-        const sy = shakeAmp > 0 ? Math.cos(snapshot.timeSeconds * 19) * shakeAmp * 0.04 : 0;
 
         // Smooth planted framing: car rests cleanly in lower-center third of viewport
         const backDist =
@@ -304,6 +589,8 @@ export class CameraController {
 
       // Gunner seat: rock-steady gyro-stabilized 360-degree roof mount with Right-Click ADS Zoom (76° -> 44°)!
       this.chaseCamInitialized = false;
+      this.cockpitRig.visible = false;
+      if (cmd) this.setActiveWeaponModel(cmd.weaponId);
       this.weaponRig.visible = true;
       const rawGunnerAds = Number.isFinite(snapshot.playerAdsBlend)
         ? (snapshot.playerAdsBlend as number)
@@ -340,6 +627,7 @@ export class CameraController {
 
     this.chaseCamInitialized = false;
     this.bustOrbitElapsed = 0;
+    this.cockpitRig.visible = false;
 
     if (this.mode === 'topdown') {
       this.weaponRig.visible = false;
@@ -355,6 +643,7 @@ export class CameraController {
     }
 
     if (!cmd) return;
+    this.setActiveWeaponModel(cmd.weaponId);
 
     // Right-Click ADS / Tactical Zoom (74° -> 46° standard, 74° -> 22° AWP Marksman scope!)
     const rawAds = Number.isFinite(snapshot.playerAdsBlend)
@@ -409,17 +698,22 @@ export class CameraController {
     this.currentRoll += (targetRoll - this.currentRoll) * Math.min(1, dt * 14);
     this.camera.rotation.z = this.currentRoll;
 
-    // Subtle procedural weapon kick, ADS center-pull & 75% head-bob/sway dampening while ADS
+    // Crisp recoil kickback, muzzle rise, reload tilt & smooth ADS center-sight alignment (75% bob dampen)
     const bobScale = 1 - 0.75 * adsBlend;
-    const targetKick = cmd.fireCooldown > 0.06 ? 0.048 * (1 - 0.4 * adsBlend) : 0;
-    this.recoilKickZ += (targetKick - this.recoilKickZ) * Math.min(1, dt * 26);
+    const firingNow = cmd.fireCooldown > 0.06;
+    const targetKick = firingNow ? 0.054 * (1 - 0.35 * adsBlend) : 0;
+    const targetRise = firingNow ? 0.085 * (1 - 0.4 * adsBlend) : 0;
+    this.recoilKickZ += (targetKick - this.recoilKickZ) * Math.min(1, dt * 28);
+    this.recoilRiseX += (targetRise - this.recoilRiseX) * Math.min(1, dt * 24);
     const speed = Math.hypot(cmd.velocity.x, cmd.velocity.z);
     const bob = speed > 0.2 ? Math.sin(snapshot.timeSeconds * 11) * 0.008 * bobScale : 0;
     this.weaponRig.position.set(
-      -0.14 * adsBlend,
-      bob + 0.045 * adsBlend - (cmd.reloading ? 0.09 : 0),
-      this.recoilKickZ
+      -0.21 * adsBlend,
+      bob + 0.055 * adsBlend - (cmd.reloading ? 0.11 : 0),
+      this.recoilKickZ - 0.03 * adsBlend
     );
-    this.weaponRig.rotation.x = cmd.reloading ? -0.45 : cmd.recoilPitch * 0.65 * bobScale;
+    this.weaponRig.rotation.x = cmd.reloading
+      ? -0.48
+      : cmd.recoilPitch * 0.65 * bobScale + this.recoilRiseX;
   }
 }

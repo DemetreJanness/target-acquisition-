@@ -234,6 +234,73 @@ const BLACKOUT_KEY_INTENSITY = 0.24;
 const BLACKOUT_RIM_INTENSITY = 0.08;
 
 /**
+ * Custom GPU screen-space Volumetric Atmosphere & God-Ray Scattering ShaderPass.
+ * Projects the key sun/moon light onto screen UV space and samples radial light shafts,
+ * adding subtle atmospheric depth tint, cinematic vignette, and crisp contrast grading.
+ */
+const VolumetricAtmosphereShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uSunScreenPos: { value: new THREE.Vector2(0.5, 0.75) },
+    uSunColor: { value: new THREE.Color(0xffd296) },
+    uScatterStrength: { value: 0.22 },
+    uVignetteStrength: { value: 0.24 },
+    uSamples: { value: 8.0 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uSunScreenPos;
+    uniform vec3 uSunColor;
+    uniform float uScatterStrength;
+    uniform float uVignetteStrength;
+    uniform float uSamples;
+    varying vec2 vUv;
+
+    void main() {
+      vec4 baseSample = texture2D(tDiffuse, vUv);
+      vec3 col = baseSample.rgb;
+
+      // GPU screen-space radial god-ray scattering toward key sun/moon screen position
+      if (uScatterStrength > 0.002) {
+        vec2 delta = (vUv - uSunScreenPos) * (0.48 / max(4.0, uSamples));
+        vec2 sampleUv = vUv;
+        float illuminationDecay = 1.0;
+        vec3 rays = vec3(0.0);
+
+        for (int i = 0; i < 12; i++) {
+          if (float(i) >= uSamples) break;
+          sampleUv -= delta;
+          vec2 clampedUv = clamp(sampleUv, vec2(0.001), vec2(0.999));
+          vec3 s = texture2D(tDiffuse, clampedUv).rgb;
+          float lum = dot(s, vec3(0.2126, 0.7152, 0.0722));
+          float brightMask = smoothstep(0.62, 1.35, lum);
+          rays += s * brightMask * illuminationDecay;
+          illuminationDecay *= 0.86;
+        }
+        rays /= max(4.0, uSamples);
+        float sunDist = length(vUv - uSunScreenPos);
+        float radialFalloff = exp(-sunDist * 1.45);
+        col += rays * uSunColor * (uScatterStrength * (0.55 + 0.85 * radialFalloff));
+      }
+
+      // Subtle atmospheric cinematic vignette (preserves center tactical readability)
+      vec2 centered = vUv - 0.5;
+      float vig = 1.0 - dot(centered, centered) * uVignetteStrength;
+      col *= clamp(vig, 0.72, 1.0);
+
+      gl_FragColor = vec4(col, baseSample.a);
+    }
+  `,
+};
+
+/**
  * Configures renderer color pipeline (ACES Filmic tone mapping + sRGB output),
  * dynamic map-matched atmospheres, hemisphere fill + PCFSoft shadow-casting key light + rim light,
  * pulsing crimson alarm modulation, subtle distance fog, and quality-tiered post-processing:
@@ -330,10 +397,16 @@ export function setupGraphics(
 
   let composer: EffectComposer | null = null;
   let bloomPass: UnrealBloomPass | null = null;
+  let volumetricPass: ShaderPass | null = null;
   let fxaaPass: ShaderPass | null = null;
   let smaaPass: SMAAPass | null = null;
   let outputPass: OutputPass | null = null;
   let renderPass: RenderPass | null = null;
+
+  const tmpSunWorld = new THREE.Vector3();
+  const tmpSunDir = new THREE.Vector3();
+  const tmpCamDir = new THREE.Vector3();
+  const tmpCamPos = new THREE.Vector3();
 
   const getPixelRatioForQuality = (q: GraphicsQuality): number => {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
@@ -350,6 +423,10 @@ export function setupGraphics(
     if (bloomPass) {
       bloomPass.dispose();
       bloomPass = null;
+    }
+    if (volumetricPass) {
+      volumetricPass.dispose();
+      volumetricPass = null;
     }
     if (outputPass) {
       outputPass.dispose();
@@ -405,6 +482,12 @@ export function setupGraphics(
       bloomThreshold
     );
     composer.addPass(bloomPass);
+
+    // GPU Screen-Space Volumetric Atmosphere & God-Ray Scattering Pass (medium=7 taps, high=12 taps)
+    volumetricPass = new ShaderPass(VolumetricAtmosphereShader);
+    volumetricPass.material.uniforms['uSamples'].value = q === 'high' ? 12.0 : 7.0;
+    volumetricPass.material.uniforms['uSunColor'].value.setHex(preset.skyGlow);
+    composer.addPass(volumetricPass);
 
     // Apply ACES tone mapping + Linear -> sRGB conversion
     outputPass = new OutputPass();
@@ -575,6 +658,35 @@ export function setupGraphics(
         .copy(baseFogColor)
         .lerp(alarmDarkRed, alarmPulse * 0.16)
         .lerp(blackoutFogColor, blackoutBlend);
+
+      // Update GPU Volumetric Atmosphere god-ray screen projection & scattering intensity
+      if (volumetricPass && currentQuality !== 'low') {
+        camera.getWorldPosition(tmpCamPos);
+        camera.getWorldDirection(tmpCamDir);
+        tmpSunDir.copy(keyOffset).normalize();
+        tmpSunWorld.copy(tmpCamPos).addScaledVector(tmpSunDir, 120);
+        tmpSunWorld.project(camera);
+
+        const uSunPos = volumetricPass.material.uniforms['uSunScreenPos'].value as THREE.Vector2;
+        uSunPos.set(tmpSunWorld.x * 0.5 + 0.5, tmpSunWorld.y * 0.5 + 0.5);
+
+        const facingSun = Math.max(0, Math.min(1, (tmpCamDir.dot(tmpSunDir) + 0.2) / 0.85));
+        const moodBase =
+          preset.id === 'dusk_metro'
+            ? 0.28
+            : preset.id === 'high_noon'
+              ? 0.22
+              : preset.id === 'overcast_dawn'
+                ? 0.16
+                : 0.14;
+        const qualityMult = currentQuality === 'high' ? 1.15 : 0.9;
+        volumetricPass.material.uniforms['uScatterStrength'].value =
+          moodBase * qualityMult * facingSun * (1 - blackoutBlend * 0.85);
+        const uSunCol = volumetricPass.material.uniforms['uSunColor'].value as THREE.Color;
+        uSunCol.setHex(preset.skyGlow).lerp(alarmCrimson, alarmPulse * 0.45);
+        volumetricPass.material.uniforms['uVignetteStrength'].value =
+          0.22 + blackoutBlend * 0.25 + alarmPulse * 0.1;
+      }
 
       if (composer && currentQuality !== 'low') {
         composer.render(safeDt);

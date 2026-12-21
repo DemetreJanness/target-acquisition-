@@ -370,6 +370,58 @@ function createSkyboxDome(atmosphere: AtmospherePreset): {
 }
 
 /**
+ * Custom GLSL Fresnel Soft-Falloff Volumetric Cone ShaderMaterial:
+ * smooth view-angle Fresnel edge fade + vertical height dissipation + subtle dust shimmer
+ * so skylight shafts, streetlamp cones, camera scan cones & chopper searchlights have zero hard edges.
+ */
+function createVolumetricConeMaterial(colorHex: number, opacity: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uColor: { value: new THREE.Color(colorHex) },
+      uOpacity: { value: opacity },
+      uTime: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vUv = uv;
+        vNormalView = normalize(normalMatrix * normal);
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mvPos.xyz;
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+
+      void main() {
+        vec3 n = normalize(vNormalView);
+        vec3 v = normalize(vViewPos);
+        // Smooth Fresnel edge softness (eliminates sharp cone silhouette edges)
+        float fresnel = pow(abs(dot(n, v)), 1.55);
+        // Smooth vertical fade at both floor contact (vUv.y=0) and source apex (vUv.y=1)
+        float vFade = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.72, vUv.y);
+        // Subtle atmospheric dust mote shimmer
+        float dust = 0.88 + 0.12 * sin(vUv.y * 16.0 - uTime * 1.4 + vUv.x * 10.0);
+        float alpha = fresnel * vFade * dust * uOpacity;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
+  });
+}
+
+/**
  * Generates the grounded CQB architectural compound, map-matched atmosphere & skybox,
  * contact AO shadows, corner pilasters, recessed door frames/lintels, skylight ceiling trusses,
  * exterior streetlamps, distant city skyline silhouette ring, 4-Act Hot Pursuit highway
@@ -561,6 +613,25 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       blending: THREE.AdditiveBlending,
     })
   );
+  // Shared 3D Volumetric Light Shafts (hidden automatically on 'low' quality!)
+  const volumetricDecoGroup = new THREE.Group();
+  root.add(volumetricDecoGroup);
+  const volumetricConeGeo = trackGeo(new THREE.CylinderGeometry(0.32, 2.35, 1.0, 20, 1, true));
+  const streetLampConeMat = trackMat(
+    createVolumetricConeMaterial(
+      atmosphere.exteriorLampColor,
+      atmosphere.id === 'high_noon' ? 0.035 : atmosphere.id === 'neon_night' ? 0.16 : 0.12
+    )
+  );
+  const skylightBeamMat = trackMat(
+    createVolumetricConeMaterial(
+      atmosphere.keyColor,
+      atmosphere.id === 'neon_night' ? 0.075 : 0.13
+    )
+  );
+  const interiorBeamMat = trackMat(
+    createVolumetricConeMaterial(atmosphere.interiorLightColor, 0.085)
+  );
   const hazardBandMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: hazardStripeTex,
@@ -599,6 +670,12 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     pool.rotation.x = -Math.PI / 2;
     pool.position.set(headX, 0.022, headZ);
     parent.add(pool);
+
+    // Volumetric warm/cool light cone pouring down from the streetlamp fixture
+    const lampCone = new THREE.Mesh(volumetricConeGeo, streetLampConeMat);
+    lampCone.scale.set(0.95, height - 0.25, 0.95);
+    lampCone.position.set(headX, (height - 0.25) * 0.5, headZ);
+    volumetricDecoGroup.add(lampCone);
   };
 
   // Optional warm exterior yard/streetlamp fill lights (2 lights max; disabled on 'low' quality!)
@@ -982,11 +1059,18 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   root.add(spikeGroup);
   const spikeMeshes = new Map<string, THREE.Mesh>();
 
-  // Enforcer Building Defenses: Security Cameras (with amber FOV cone) & Red Laser Tripwires
+  // Enforcer Building Defenses: Security Cameras (3D volumetric scan cones) & Laser Tripwires (with emitter boxes)
   const defenseGroup = new THREE.Group();
   root.add(defenseGroup);
-  const camMeshes = new Map<string, { root: THREE.Group; coneMat: THREE.MeshBasicMaterial }>();
-  const laserMeshes = new Map<string, THREE.Mesh>();
+  const camMeshes = new Map<
+    string,
+    {
+      root: THREE.Group;
+      coneMat: THREE.MeshBasicMaterial;
+      volConeMat: THREE.ShaderMaterial;
+    }
+  >();
+  const laserMeshes = new Map<string, THREE.Object3D>();
   const camHousingMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.5 })
   );
@@ -1000,12 +1084,24 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   );
   const camConeGeo = trackGeo(new THREE.CircleGeometry(7.5, 16, Math.PI / 2 - 0.65, 1.3));
   camConeGeo.rotateX(-Math.PI / 2);
+  // 3D volumetric camera scan cone extending forward along -Z from camera housing
+  const camVolConeGeo = trackGeo(new THREE.CylinderGeometry(0.14, 2.3, 6.8, 18, 1, true));
+  camVolConeGeo.rotateX(Math.PI / 2);
   const laserMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0xef4444,
       emissive: 0xff2222,
       emissiveIntensity: 2.2,
       roughness: 0.1,
+    })
+  );
+  const laserFloorClearanceMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
     })
   );
 
@@ -1063,18 +1159,9 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   chopperSpotRing.visible = false;
   root.add(chopperSpotRing);
 
-  const chopperBeamMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: 0xfef9c3,
-      transparent: true,
-      opacity: 0.08,
-      depthWrite: false,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-    })
-  );
+  const chopperBeamMat = trackMat(createVolumetricConeMaterial(0xfef9c3, 0.24));
   const chopperBeam = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.45, 5.6, 15, 20, 1, true)),
+    trackGeo(new THREE.CylinderGeometry(0.55, 5.8, 15.5, 24, 1, true)),
     chopperBeamMat
   );
   chopperBeam.position.set(0, 7.5, -30);
@@ -1350,6 +1437,23 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       cast: true,
       receive: false,
     });
+  }
+
+  // Angled Dusty Atrium Skylight Volumetric Sunbeams + Interior Light Bar Pools (hidden on 'low')
+  const sunTiltX = Math.max(-0.34, Math.min(0.34, -atmosphere.keyOffset[2] / Math.max(12, atmosphere.keyOffset[1]) * 0.35));
+  const sunTiltZ = Math.max(-0.34, Math.min(0.34, atmosphere.keyOffset[0] / Math.max(12, atmosphere.keyOffset[1]) * 0.35));
+  for (const sx of [bfCx - bfW * 0.24, bfCx, bfCx + bfW * 0.24]) {
+    const shaft = new THREE.Mesh(volumetricConeGeo, skylightBeamMat);
+    shaft.scale.set(1.15, 3.9, 1.15);
+    shaft.position.set(sx, 1.75, bfCz);
+    shaft.rotation.set(sunTiltX, 0, sunTiltZ);
+    volumetricDecoGroup.add(shaft);
+  }
+  for (const bz of [bf.minZ + 3.2, bf.maxZ - 3.2]) {
+    const poolCone = new THREE.Mesh(volumetricConeGeo, interiorBeamMat);
+    poolCone.scale.set(0.95, 3.1, 0.95);
+    poolCone.position.set(bfCx, 1.55, bz);
+    volumetricDecoGroup.add(poolCone);
   }
 
   // Exterior Compound Streetlamps positioned cleanly outside the compound perimeter (zero nav impact)
@@ -2106,6 +2210,106 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   const vehBeamGeo = trackGeo(new THREE.PlaneGeometry(2.1, 8.2));
   vehBeamGeo.rotateX(-Math.PI / 2);
 
+  // Soft radial glow/smoke canvas texture for car underglow, engine damage smoke & rearSmoke clouds
+  const vehGlowCanvas = document.createElement('canvas');
+  vehGlowCanvas.width = 64;
+  vehGlowCanvas.height = 64;
+  const vgc = vehGlowCanvas.getContext('2d')!;
+  const vgGrad = vgc.createRadialGradient(32, 32, 4, 32, 32, 30);
+  vgGrad.addColorStop(0, 'rgba(255,255,255,0.92)');
+  vgGrad.addColorStop(0.5, 'rgba(255,255,255,0.42)');
+  vgGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  vgc.fillStyle = vgGrad;
+  vgc.fillRect(0, 0, 64, 64);
+  const vehSoftTex = trackTex(new THREE.CanvasTexture(vehGlowCanvas));
+  vehSoftTex.colorSpace = THREE.SRGBColorSpace;
+
+  const vehUnderglowRedMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: vehSoftTex,
+      color: 0xef4444,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  const vehUnderglowBlueMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: vehSoftTex,
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  const vehDamageSmokeMat = trackMat(
+    new THREE.SpriteMaterial({
+      map: vehSoftTex,
+      color: 0x1e293b,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    })
+  );
+  const vehDamageSparkMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  const playerInterceptorRoofMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 2.2,
+      roughness: 0.15,
+    })
+  );
+
+  // Pooled billowing white/grey Rear Smoke Screen clouds (`chase.rearSmokes`)
+  const rearSmokeGroup = new THREE.Group();
+  root.add(rearSmokeGroup);
+  const rearSmokeMatLight = trackMat(
+    new THREE.SpriteMaterial({
+      map: vehSoftTex,
+      color: 0xe2e8f0,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    })
+  );
+  const rearSmokeMatMid = trackMat(
+    new THREE.SpriteMaterial({
+      map: vehSoftTex,
+      color: 0x94a3b8,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+    })
+  );
+  const rearSmokePool: Array<{ group: THREE.Group; sprites: THREE.Sprite[] }> = [];
+  const getRearSmokeCluster = (idx: number) => {
+    let cl = rearSmokePool[idx];
+    if (cl) return cl;
+    const grp = new THREE.Group();
+    const sprites: THREE.Sprite[] = [];
+    for (let i = 0; i < 5; i++) {
+      const sp = new THREE.Sprite(i % 2 === 0 ? rearSmokeMatLight : rearSmokeMatMid);
+      grp.add(sp);
+      sprites.push(sp);
+    }
+    grp.visible = false;
+    rearSmokeGroup.add(grp);
+    cl = { group: grp, sprites };
+    rearSmokePool[idx] = cl;
+    return cl;
+  };
+
   // Shared glowing floor navigation chevron geometry (Roadblock passable gap + CQB Extraction guide)
   const guideChevronGeo = trackGeo(new THREE.ConeGeometry(0.7, 1.35, 3));
   guideChevronGeo.rotateX(-Math.PI / 2); // Tip points along -Z on the floor
@@ -2283,6 +2487,27 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     for (const bx of [-w * 0.22, w * 0.22]) {
       addScaledBox(chassis, 0.11, 0.46, 0.18, bx, 0.6, -l * 0.52, vehBullbarMat, { edges: null });
     }
+    // Flashing front grille red/blue strobes behind bullbar
+    addScaledBox(chassis, 0.26, 0.1, 0.08, -w * 0.14, 0.62, -l * 0.5, sirenR, {
+      edges: null,
+      cast: false,
+    });
+    addScaledBox(chassis, 0.26, 0.1, 0.08, w * 0.14, 0.62, -l * 0.5, sirenL, {
+      edges: null,
+      cast: false,
+    });
+    // Side wing mirrors
+    for (const sx of [-w * 0.54, w * 0.54]) {
+      addScaledBox(chassis, 0.18, 0.11, 0.14, sx, 0.96, -l * 0.08, vehTrimDarkMat, { edges: null });
+    }
+    // Subtle electric blue team underglow beneath active Interceptors
+    if (includeHeadlightBeams) {
+      const glow = new THREE.Mesh(unitPlaneGeo, vehUnderglowBlueMat);
+      glow.rotation.x = -Math.PI / 2;
+      glow.scale.set(w * 1.35, l * 1.12, 1);
+      glow.position.set(0, 0.042, 0);
+      chassis.add(glow);
+    }
     // Roof-mounted red/blue LED lightbar housing
     addScaledBox(chassis, 1.24, 0.08, 0.32, 0, 1.46, 0.06, vehTrimDarkMat, { edges: null });
     addScaledBox(chassis, 0.54, 0.16, 0.26, -0.32, 1.54, 0.06, sirenL, { edges: null, cast: false });
@@ -2314,7 +2539,11 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       wheelSpinners: THREE.Group[];
       wheelSpinAngle: number;
       nosFlames: THREE.Group[];
-      bodyMat: THREE.MeshStandardMaterial;
+      damageFxGroup: THREE.Group;
+      damageSmokes: THREE.Sprite[];
+      damageSparks: THREE.Mesh[];
+      playerInterceptorBadge?: THREE.Group;
+      bodyMat: THREE.MeshPhysicalMaterial;
       taillightMat: THREE.MeshStandardMaterial;
       baseColor: number;
       sirenLeft?: THREE.MeshStandardMaterial;
@@ -2347,10 +2576,13 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
           : 0xb91c1c
         : 0x1d4ed8;
 
-    const bodyMat = new THREE.MeshStandardMaterial({
+    // Sharp metallic automotive clearcoat sheen on all car bodies
+    const bodyMat = new THREE.MeshPhysicalMaterial({
       color: baseColor,
-      roughness: isPlayerCar ? 0.26 : 0.36,
-      metalness: isPlayerCar ? 0.48 : 0.34,
+      roughness: isPlayerCar ? 0.2 : isCiv ? 0.34 : 0.24,
+      metalness: isPlayerCar ? 0.58 : isCiv ? 0.28 : 0.52,
+      clearcoat: isCiv ? 0.45 : 0.88,
+      clearcoatRoughness: 0.14,
     });
     const taillightMat = vehTaillightMat.clone();
     ownedVehicleMats.push(bodyMat, taillightMat);
@@ -2371,8 +2603,28 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
+    // Engine damage smoke & hood electrical sparks (visible below 45% HP or wrecked!)
+    const damageFxGroup = new THREE.Group();
+    damageFxGroup.position.set(0, 0.96, -l * 0.32);
+    damageFxGroup.visible = false;
+    const damageSmokes: THREE.Sprite[] = [];
+    for (let i = 0; i < 3; i++) {
+      const sp = new THREE.Sprite(vehDamageSmokeMat);
+      damageFxGroup.add(sp);
+      damageSmokes.push(sp);
+    }
+    const damageSparks: THREE.Mesh[] = [];
+    for (let i = 0; i < 2; i++) {
+      const spark = new THREE.Mesh(unitBoxGeo, vehDamageSparkMat);
+      spark.scale.set(0.08, 0.08, 0.08);
+      damageFxGroup.add(spark);
+      damageSparks.push(spark);
+    }
+    chassis.add(damageFxGroup);
+
     let sirenLeft: THREE.MeshStandardMaterial | undefined;
     let sirenRight: THREE.MeshStandardMaterial | undefined;
+    let playerInterceptorBadge: THREE.Group | undefined;
     const nosFlames: THREE.Group[] = [];
 
     if (isPlayerCar) {
@@ -2440,8 +2692,22 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         edges: null,
         cast: false,
       });
-      // Rear diffuser + twin chrome exhaust tips + layered cyan/amber NOS flame cones
-      addScaledBox(chassis, w * 0.84, 0.2, 0.16, 0, 0.42, l * 0.49, vehTrimDarkMat, { edges: null });
+      // Rear aero diffuser with vertical carbon fins + side wing mirrors + crimson/blue team underglow
+      addScaledBox(chassis, w * 0.86, 0.22, 0.18, 0, 0.41, l * 0.49, vehTrimDarkMat, { edges: null });
+      for (const fx of [-w * 0.22, 0, w * 0.22]) {
+        addScaledBox(chassis, 0.06, 0.2, 0.24, fx, 0.38, l * 0.51, vehTrimDarkMat, { edges: null });
+      }
+      for (const sx of [-w * 0.55, w * 0.55]) {
+        addScaledBox(chassis, 0.2, 0.11, 0.15, sx, 0.98, -l * 0.06, bodyMat, { edges: null });
+      }
+      const underglow = new THREE.Mesh(
+        unitPlaneGeo,
+        v.faction === 'order' ? vehUnderglowBlueMat : vehUnderglowRedMat
+      );
+      underglow.rotation.x = -Math.PI / 2;
+      underglow.scale.set(w * 1.4, l * 1.15, 1);
+      underglow.position.set(0, 0.042, 0);
+      chassis.add(underglow);
       for (const sx of [-0.52, 0.52]) {
         addScaledBox(chassis, 0.22, 0.16, 0.22, sx, 0.4, l * 0.52, vehChromeMat, { edges: null });
         const flameGrp = new THREE.Group();
@@ -2508,6 +2774,19 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       });
       ownedVehicleMats.push(sirenLeft, sirenRight);
       populatePoliceInterceptor(chassis, w, l, bodyMat, sirenLeft, sirenRight, taillightMat, true);
+
+      // Extra-bright roof command stripe & beacon shown when an Enforcer human player drives this Interceptor!
+      playerInterceptorBadge = new THREE.Group();
+      addScaledBox(playerInterceptorBadge, 0.26, 0.06, l * 0.32, 0, 1.44, 0.1, playerInterceptorRoofMat, {
+        edges: null,
+        cast: false,
+      });
+      addScaledBox(playerInterceptorBadge, 1.32, 0.09, 0.16, 0, 1.66, 0.06, playerInterceptorRoofMat, {
+        edges: null,
+        cast: false,
+      });
+      playerInterceptorBadge.visible = false;
+      chassis.add(playerInterceptorBadge);
     }
 
     vehicleGroup.add(g);
@@ -2518,6 +2797,10 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       wheelSpinners,
       wheelSpinAngle: 0,
       nosFlames,
+      damageFxGroup,
+      damageSmokes,
+      damageSparks,
+      playerInterceptorBadge,
       bodyMat,
       taillightMat,
       baseColor,
@@ -2582,6 +2865,23 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
           : extLightBaseIntensity;
     for (const pl of exteriorFillLights) {
       pl.intensity = extIntensity;
+    }
+
+    // Update volumetric shaft visibility (disabled on 'low' & during blackout) + animated dust shimmer
+    volumetricDecoGroup.visible = !isLowQuality && !blackout && !snapshot.chase.active;
+    if (volumetricDecoGroup.visible) {
+      streetLampConeMat.uniforms['uTime'].value = time;
+      skylightBeamMat.uniforms['uTime'].value = time;
+      interiorBeamMat.uniforms['uTime'].value = time;
+      const intCol = interiorBeamMat.uniforms['uColor'].value as THREE.Color;
+      if (alarmActive) {
+        const pulse = 0.5 + 0.5 * Math.sin(time * 9.0);
+        intCol.copy(baseInteriorLightColor).lerp(alarmStrobeRed, 0.75 + pulse * 0.25);
+        interiorBeamMat.uniforms['uOpacity'].value = 0.08 + pulse * 0.12;
+      } else {
+        intCol.copy(baseInteriorLightColor);
+        interiorBeamMat.uniforms['uOpacity'].value = 0.085;
+      }
     }
 
     // Interior ceiling light bars shift into pulsing crimson emergency strobes on Alarm!
@@ -2649,7 +2949,8 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       chopperLight.position.set(sx, 14, sz);
       const isIntercept = snapshot.chase.sequenceBeat === 'CHOPPER_INTERCEPT' || chopperVisible;
       chopperLight.intensity = isLowQuality ? 0 : isIntercept ? 7.5 : 4.2;
-      chopperBeamMat.opacity = isIntercept ? 0.12 : 0.07;
+      chopperBeamMat.uniforms['uOpacity'].value = isIntercept ? 0.34 : 0.2;
+      chopperBeamMat.uniforms['uTime'].value = time;
 
       if (chopperVisible && chopperState) {
         chopperVisual.position.set(chopperState.pos.x, chopperState.pos.y, chopperState.pos.z);
@@ -2784,7 +3085,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
-    // Sync Enforcer Security Cameras & Laser Tripwires
+    // Sync Enforcer Security Cameras (3D volumetric scan cones: cyan -> amber -> crimson) & Laser Tripwires
     for (const cam of snapshot.securityCameras) {
       let cm = camMeshes.get(cam.id);
       if (!cm) {
@@ -2793,9 +3094,9 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         addScaledBox(g, 0.14, 0.14, 0.08, 0, 0, -0.24, camLensMat, { edges: null, cast: false });
         const coneMat = trackMat(
           new THREE.MeshBasicMaterial({
-            color: 0xf59e0b,
+            color: 0x38bdf8,
             transparent: true,
-            opacity: 0.16,
+            opacity: 0.14,
             side: THREE.DoubleSide,
             depthWrite: false,
           })
@@ -2803,35 +3104,72 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         const cone = new THREE.Mesh(camConeGeo, coneMat);
         cone.position.y = -cam.position.y + 0.04;
         g.add(cone);
+
+        // 3D Fresnel Volumetric Camera Scan Cone extending forward along -Z
+        const volConeMat = trackMat(createVolumetricConeMaterial(0x38bdf8, 0.24));
+        const volCone = new THREE.Mesh(camVolConeGeo, volConeMat);
+        volCone.position.set(0, -0.45, -3.55);
+        volCone.rotation.x = 0.18;
+        g.add(volCone);
+
         g.position.set(cam.position.x, cam.position.y, cam.position.z);
         defenseGroup.add(g);
-        cm = { root: g, coneMat };
+        cm = { root: g, coneMat, volConeMat };
         camMeshes.set(cam.id, cm);
       }
       cm.root.visible = cam.alive && !snapshot.chase.active;
       cm.root.rotation.y = cam.yaw;
-      cm.coneMat.color.setHex(cam.alertProgress > 10 ? 0xef4444 : 0xf59e0b);
-      cm.coneMat.opacity = cam.alertProgress > 10 ? 0.34 : 0.14;
+      const detectProg =
+        (cam as typeof cam & { detectProgress?: number }).detectProgress ??
+        cam.alertProgress / 100;
+      const scanHex =
+        detectProg >= 0.72 ? 0xef4444 : detectProg > 0.04 ? 0xf59e0b : 0x38bdf8;
+      cm.coneMat.color.setHex(scanHex);
+      cm.coneMat.opacity = detectProg >= 0.72 ? 0.34 : detectProg > 0.04 ? 0.24 : 0.13;
+      (cm.volConeMat.uniforms['uColor'].value as THREE.Color).setHex(scanHex);
+      cm.volConeMat.uniforms['uOpacity'].value =
+        detectProg >= 0.72 ? 0.42 : detectProg > 0.04 ? 0.32 : 0.2;
+      cm.volConeMat.uniforms['uTime'].value = time;
     }
 
     for (const laser of snapshot.laserTripwires) {
       let lm = laserMeshes.get(laser.id);
       if (!lm) {
+        const grp = new THREE.Group();
         const dx = laser.end.x - laser.start.x;
         const dz = laser.end.z - laser.start.z;
         const len = Math.hypot(dx, dz);
-        lm = addScaledBox(
-          defenseGroup,
-          0.045,
-          0.045,
-          len,
-          (laser.start.x + laser.end.x) / 2,
-          laser.y,
-          (laser.start.z + laser.end.z) / 2,
-          laserMat,
-          { edges: null, cast: false, receive: false }
-        );
-        lm.rotation.y = Math.atan2(dx, dz);
+        const midX = (laser.start.x + laser.end.x) / 2;
+        const midZ = (laser.start.z + laser.end.z) / 2;
+        const yaw = Math.atan2(dx, dz);
+
+        // Glowing red tripwire beam at crouch/slide-under height (0.95m)
+        const beam = addScaledBox(grp, 0.042, 0.042, len, midX, laser.y, midZ, laserMat, {
+          edges: null,
+          cast: false,
+          receive: false,
+        });
+        beam.rotation.y = yaw;
+
+        // Twin shootable/disarmable wall-mounted Laser Emitter Boxes with glowing red lenses
+        for (const pt of [laser.start, laser.end]) {
+          addScaledBox(grp, 0.18, 0.22, 0.18, pt.x, laser.y, pt.z, camHousingMat, { edges: null });
+          addScaledBox(grp, 0.2, 0.09, 0.2, pt.x, laser.y, pt.z, camLensMat, {
+            edges: null,
+            cast: false,
+          });
+        }
+
+        // Subtle cyan floor clearance guide directly beneath beam (signals crouch/slide-under gap!)
+        const floorCue = addScaledBox(grp, 0.08, 0.02, Math.max(0.4, len - 0.3), midX, 0.025, midZ, laserFloorClearanceMat, {
+          edges: null,
+          cast: false,
+          receive: false,
+        });
+        floorCue.rotation.y = yaw;
+
+        defenseGroup.add(grp);
+        lm = grp;
         laserMeshes.set(laser.id, lm);
       }
       lm.visible = laser.active && !snapshot.chase.active;
@@ -2871,7 +3209,11 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
-    // Sync dynamic pursuit vehicles (smooth wheel spin, gentle planted body roll, brake & NOS flare)
+    // Sync dynamic pursuit vehicles (smooth wheel spin, planted roll, damage smoke/sparks & player Interceptor badge)
+    const chaseExt = snapshot.chase as MatchSnapshot['chase'] & {
+      playerVehicleId?: string;
+      rearSmokes?: Array<{ x: number; y: number; z: number }>;
+    };
     const activeVehIds = new Set<string>();
     for (const v of snapshot.chase.vehicles) {
       activeVehIds.add(v.id);
@@ -2892,6 +3234,41 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
       for (const sp of vm.wheelSpinners) {
         sp.rotation.x = vm.wheelSpinAngle;
+      }
+
+      // Differentiate player-driven Enforcer Interceptor cleanly
+      if (vm.playerInterceptorBadge) {
+        vm.playerInterceptorBadge.visible = Boolean(
+          chaseExt.playerVehicleId && v.id === chaseExt.playerVehicleId && v.alive
+        );
+      }
+
+      // Visible dark engine smoke & flickering hood sparks when any vehicle drops below 45% HP!
+      const damagedOrWrecked = !v.alive || v.health < v.maxHealth * 0.45;
+      vm.damageFxGroup.visible = snapshot.chase.active && damagedOrWrecked;
+      if (vm.damageFxGroup.visible) {
+        for (let i = 0; i < vm.damageSmokes.length; i++) {
+          const cycle = (time * 1.65 + i / vm.damageSmokes.length) % 1;
+          const sp = vm.damageSmokes[i];
+          sp.position.set(
+            Math.sin(time * 4 + i * 2.1) * 0.24,
+            cycle * 1.75,
+            cycle * 0.9
+          );
+          const sc = 0.55 + cycle * 1.45;
+          sp.scale.set(sc, sc, 1);
+        }
+        for (let i = 0; i < vm.damageSparks.length; i++) {
+          const spark = vm.damageSparks[i];
+          spark.visible = v.alive && Math.sin(time * 28 + i * 3.7) > 0.35;
+          if (spark.visible) {
+            spark.position.set(
+              Math.sin(time * 34 + i * 5) * 0.42,
+              0.15 + Math.abs(Math.cos(time * 26 + i)) * 0.45,
+              Math.cos(time * 29 + i * 2) * 0.28
+            );
+          }
+        }
       }
 
       // Flare brake lightbar brightly when drifting or braking
@@ -2936,6 +3313,30 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         for (const mt of vm.ownedVehicleMats) mt.dispose();
         vehicleMeshes.delete(id);
       }
+    }
+
+    // Sync billowing Getaway Rear Smoke Screen countermeasure clouds (`chase.rearSmokes`)
+    const rearSmokes = snapshot.chase.active ? (chaseExt.rearSmokes ?? []) : [];
+    for (let i = 0; i < rearSmokes.length; i++) {
+      const pos = rearSmokes[i];
+      const cl = getRearSmokeCluster(i);
+      cl.group.visible = true;
+      cl.group.position.set(pos.x, Math.max(0.4, pos.y), pos.z);
+      for (let j = 0; j < cl.sprites.length; j++) {
+        const sp = cl.sprites[j];
+        const ang = (j / cl.sprites.length) * Math.PI * 2 + time * 0.7;
+        const rad = j === 0 ? 0.25 : 1.45;
+        sp.position.set(
+          Math.cos(ang) * rad,
+          0.95 + (j % 2) * 0.65 + Math.sin(time * 2.2 + j) * 0.2,
+          Math.sin(ang) * rad
+        );
+        const sc = (j === 0 ? 4.4 : 3.6) + Math.sin(time * 1.8 + j) * 0.4;
+        sp.scale.set(sc, sc, 1);
+      }
+    }
+    for (let i = rearSmokes.length; i < rearSmokePool.length; i++) {
+      rearSmokePool[i].group.visible = false;
     }
 
     // Update doors swing & bright 3D LOS aim/hover highlight (cyan/amber glowing frame trim + stack markers)
@@ -3083,6 +3484,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     roadblockVisuals.clear();
     doorHighlightExtras.clear();
     captainBeaconPool.length = 0;
+    rearSmokePool.length = 0;
     for (const g of ownedGeometries) g.dispose();
     for (const m of ownedMaterials) m.dispose();
     for (const t of ownedTextures) t.dispose();

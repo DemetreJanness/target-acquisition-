@@ -7,15 +7,30 @@ export const MAX_MORAL_SCORE = 100;
 const PROBATION_DURATION_SECONDS = 25;
 const PROBATION_DRIFT_PER_SECOND = 0.6;
 
+export interface ActiveReputationPerk {
+  id: 'command_rep' | 'infamy' | 'bounty' | 'clean';
+  label: string;
+  desc: string;
+  gearDiscountMult: number;
+  bonusFlashbangs: number;
+  bonusSmokes: number;
+  bonusC4: number;
+  bagCarrySpeedMult: number;
+  heistWinCashBonus: number;
+  bountyActive: boolean;
+}
+
 /**
- * Decoupled Moral Standing system:
- *   Rat      < -30
- *   Normie   -30 .. +30  (starting state for every new player)
- *   Enforcer > +30
+ * Decoupled Reputation & Gameplay Perks system:
+ *   Infamy (Outlaw) <= -30 -> +$300 heist win bonus, +1 Smoke & C4, 0.94x Vault Bag carry speed
+ *   Clean Record  -29..+29 -> Neutral baseline
+ *   Command Rep     >= +30 -> 15% Buy Menu discount, +1 Flashbang, faster squad breach reaction
+ *   Civilian Harm          -> Strips perks & places BOUNTY (+$400) on your head
  */
 export class MoralStandingComponent {
   private score = 0;
   private probationTimer = 0;
+  private bountyActive = false;
   private recentShifts: MoralShiftRecord[] = [];
 
   constructor(initialScore = 0) {
@@ -75,6 +90,71 @@ export class MoralStandingComponent {
     } else if (this.score > 30) {
       this.score = this.clamp(Math.max(30, this.score - PROBATION_DRIFT_PER_SECOND * 0.5 * dt));
     }
+  }
+
+  public setBountyActive(active: boolean): void {
+    this.bountyActive = active;
+  }
+
+  public isBountyActive(): boolean {
+    return this.bountyActive;
+  }
+
+  public getActivePerk(): ActiveReputationPerk {
+    if (this.bountyActive) {
+      return {
+        id: 'bounty',
+        label: 'BOUNTY (+$400)',
+        desc: 'Civilian harm stripped your perks — a $400 bounty is active on your head!',
+        gearDiscountMult: 1.0,
+        bonusFlashbangs: 0,
+        bonusSmokes: 0,
+        bonusC4: 0,
+        bagCarrySpeedMult: 0.85,
+        heistWinCashBonus: 0,
+        bountyActive: true,
+      };
+    }
+    if (this.score >= ENFORCER_THRESHOLD) {
+      return {
+        id: 'command_rep',
+        label: 'COMMAND REP',
+        desc: '15% Buy Menu discount • +1 starting Flashbang • Faster squad breach reaction',
+        gearDiscountMult: 0.85,
+        bonusFlashbangs: 1,
+        bonusSmokes: 0,
+        bonusC4: 0,
+        bagCarrySpeedMult: 0.85,
+        heistWinCashBonus: 0,
+        bountyActive: false,
+      };
+    }
+    if (this.score <= RAT_THRESHOLD) {
+      return {
+        id: 'infamy',
+        label: 'INFAMY',
+        desc: '+$300 heist win bonus • +1 starting Smoke & C4 • Faster Vault Bag carry (0.94x)',
+        gearDiscountMult: 1.0,
+        bonusFlashbangs: 0,
+        bonusSmokes: 1,
+        bonusC4: 1,
+        bagCarrySpeedMult: 0.94,
+        heistWinCashBonus: 300,
+        bountyActive: false,
+      };
+    }
+    return {
+      id: 'clean',
+      label: 'CLEAN RECORD',
+      desc: 'Reach +30 for COMMAND REP (15% off + Flash) or -30 for INFAMY (+$300 + C4 + fast bag)',
+      gearDiscountMult: 1.0,
+      bonusFlashbangs: 0,
+      bonusSmokes: 0,
+      bonusC4: 0,
+      bagCarrySpeedMult: 0.85,
+      heistWinCashBonus: 0,
+      bountyActive: false,
+    };
   }
 
   public getUnlockedRoles(): string[] {

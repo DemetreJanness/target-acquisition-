@@ -68,7 +68,6 @@ export const FIXED_DT = 1 / 60;
 const PLAYER_WALK_SPEED = 4.35;
 const PLAYER_SPRINT_SPEED = 6.15;
 const PLAYER_CROUCH_SPEED = 2.55;
-const BAG_CARRY_MULTIPLIER = 0.85; // ~15% movement slowdown while carrying Vault Bag
 const REINFORCEMENT_DELAY = 12.0;  // Seconds after Alarm trips before exterior wave spawns
 
 function createSeededRng(seed: number): () => number {
@@ -155,6 +154,13 @@ export class TacticalSimulation {
   private equippedWeaponId: WeaponId = 'carbine';
   private alarmBeepAccum = 0;
   private playerHitMarker = { active: false, killed: false, headshot: false, timer: 0 };
+  private lastDamageFrom: Vec2 | null = null;
+  private lastDamageTick = -999;
+  private lastHitKind: 'armor' | 'flesh' | 'head' | 'kill' | null = null;
+  private lastHitTick = -999;
+  private teamSwapNonce = 0;
+  private getawayTransitionTimer = 0;
+  private entrySlowMoTimer = 0;
 
   private eventCounter = 0;
   private rand: () => number;
@@ -197,6 +203,9 @@ export class TacticalSimulation {
   ): void {
     this.scenario = getScenario(scenarioId);
     if (factionOverride) {
+      if (factionOverride !== this.playerFaction) {
+        this.teamSwapNonce++;
+      }
       this.playerFaction = factionOverride;
     }
 
@@ -296,6 +305,7 @@ export class TacticalSimulation {
         sweepCenter: cam1Yaw,
         sweepRange: 0.65,
         alertProgress: 0,
+        detectProgress: 0,
         alive: true,
       },
       {
@@ -305,11 +315,12 @@ export class TacticalSimulation {
         sweepCenter: cam2Yaw,
         sweepRange: 0.7,
         alertProgress: 0,
+        detectProgress: 0,
         alive: true,
       },
     ];
 
-    // Place Laser Tripwires cleanly across up to 2 interior doorways (guaranteed wall-free on all 25 maps)
+    // Place Laser Tripwires cleanly across up to 2 interior doorways at 0.95m height (crouch/slide under!)
     const interiorDoors = this.doors.filter((d) => !d.isExterior);
     const chosenLaserDoors = interiorDoors.slice(0, 2);
     this.laserTripwires = chosenLaserDoors.map((d, idx) => {
@@ -326,13 +337,19 @@ export class TacticalSimulation {
         id: idx === 0 ? 'laser_hall_arch' : 'laser_vault_approach',
         start,
         end,
-        y: 0.88,
+        y: 0.95,
         active: true,
         tripped: false,
       };
     });
 
     this.playerHitMarker = { active: false, killed: false, headshot: false, timer: 0 };
+    this.lastDamageFrom = null;
+    this.lastDamageTick = -999;
+    this.lastHitKind = null;
+    this.lastHitTick = -999;
+    this.getawayTransitionTimer = 0;
+    this.entrySlowMoTimer = 0;
     this.rand = createSeededRng(19980821 + this.tournament.getState().roundNumber * 7919);
 
     // Build objective state
@@ -552,10 +569,22 @@ export class TacticalSimulation {
       this.units.push(n);
     }
 
-    // Apply player's currently equipped CS weapon to commander on round start
+    // Apply player's currently equipped weapon & active Reputation Perks on round start
     const cmd = this.getCommander();
+    const activePerk = this.moralStanding.getActivePerk();
     if (cmd) {
       this.equipWeaponOnUnit(cmd, this.equippedWeaponId);
+      cmd.flashbangs = Math.min(4, cmd.flashbangs + activePerk.bonusFlashbangs);
+      cmd.smokes = Math.min(4, cmd.smokes + activePerk.bonusSmokes);
+      cmd.c4Charges = Math.min(2, (cmd.c4Charges ?? 0) + activePerk.bonusC4);
+    }
+    if (activePerk.id === 'command_rep') {
+      for (const u of this.units) {
+        if (!u.isPlayerControlled && u.faction === this.playerFaction && u.role !== 'normie' && u.role !== 'vip' && u.role !== 'hostage') {
+          u.aiSkillRating = Math.min(100, u.aiSkillRating + 10);
+          u.aiSkillTier = skillTierFromRating(u.aiSkillRating);
+        }
+      }
     }
 
     // Sync human roster & team captains for Planning Ready-Up & Captain Orders
@@ -790,11 +819,13 @@ export class TacticalSimulation {
     const cmd = this.getCommander();
     if (!cmd || !cmd.alive) return { ok: false, msg: 'Commander down' };
 
+    const discountMult = this.moralStanding.getActivePerk().gearDiscountMult;
+    const effectivePrice = Math.round(spec.price * discountMult);
     if (!this.ownedWeapons.includes(weaponId)) {
-      if (this.playerCash < spec.price) {
-        return { ok: false, msg: `Need $${spec.price} (have $${this.playerCash})` };
+      if (this.playerCash < effectivePrice) {
+        return { ok: false, msg: `Need $${effectivePrice} (have $${this.playerCash})` };
       }
-      this.playerCash -= spec.price;
+      this.playerCash -= effectivePrice;
       this.ownedWeapons.push(weaponId);
     }
 
@@ -807,39 +838,44 @@ export class TacticalSimulation {
   public buyGear(kind: 'armor' | 'flashbang' | 'smoke' | 'c4'): { ok: boolean; msg: string } {
     const cmd = this.getCommander();
     if (!cmd || !cmd.alive) return { ok: false, msg: 'Commander down' };
+    const mult = this.moralStanding.getActivePerk().gearDiscountMult;
 
     if (kind === 'armor') {
+      const cost = Math.round(650 * mult);
       if (cmd.armor >= cmd.maxArmor) return { ok: false, msg: 'Armor full' };
-      if (this.playerCash < 650) return { ok: false, msg: 'Need $650 for Kevlar' };
-      this.playerCash -= 650;
+      if (this.playerCash < cost) return { ok: false, msg: `Need $${cost} for Kevlar` };
+      this.playerCash -= cost;
       cmd.armor = cmd.maxArmor;
       this.pushAudio('go_code', cmd.position, 0.7);
       return { ok: true, msg: 'Kevlar Armor equipped (+50 AP)' };
     }
 
     if (kind === 'flashbang') {
+      const cost = Math.round(300 * mult);
       if (cmd.flashbangs >= 4) return { ok: false, msg: 'Max flashbangs (4)' };
-      if (this.playerCash < 300) return { ok: false, msg: 'Need $300 for Flashbang x2' };
-      this.playerCash -= 300;
+      if (this.playerCash < cost) return { ok: false, msg: `Need $${cost} for Flashbang x2` };
+      this.playerCash -= cost;
       cmd.flashbangs = Math.min(4, cmd.flashbangs + 2);
       this.pushAudio('door_open', cmd.position, 0.7);
       return { ok: true, msg: '+2 Flashbangs purchased' };
     }
 
     if (kind === 'smoke') {
+      const cost = Math.round(250 * mult);
       if (cmd.smokes >= 4) return { ok: false, msg: 'Max smokes (4)' };
-      if (this.playerCash < 250) return { ok: false, msg: 'Need $250 for Smoke x2' };
-      this.playerCash -= 250;
+      if (this.playerCash < cost) return { ok: false, msg: `Need $${cost} for Smoke x2` };
+      this.playerCash -= cost;
       cmd.smokes = Math.min(4, cmd.smokes + 2);
       this.pushAudio('door_open', cmd.position, 0.7);
       return { ok: true, msg: '+2 Smoke Grenades purchased' };
     }
 
     if (kind === 'c4') {
+      const cost = Math.round(350 * mult);
       const curC4 = cmd.c4Charges ?? 0;
       if (curC4 >= 2) return { ok: false, msg: 'Max C4 charges (2)' };
-      if (this.playerCash < 350) return { ok: false, msg: 'Need $350 for C4 Breach Charge' };
-      this.playerCash -= 350;
+      if (this.playerCash < cost) return { ok: false, msg: `Need $${cost} for C4 Breach Charge` };
+      this.playerCash -= cost;
       cmd.c4Charges = Math.min(2, curC4 + 1);
       this.pushAudio('go_code', cmd.position, 0.75);
       return { ok: true, msg: '+1 C4 Breach Charge purchased' };
@@ -1141,7 +1177,7 @@ export class TacticalSimulation {
       hostageRescued: false,
 
       weaponId: 'carbine',
-      armor: params.role === 'defender' ? 25 : 0,
+      armor: params.isPlayerControlled ? 50 : params.role === 'defender' ? 25 : 0,
       maxArmor: 50,
       ammo: 30,
       magSize: 30,
@@ -1379,6 +1415,9 @@ export class TacticalSimulation {
     this.squads[0].goCodePending = false;
     this.squads[0].goCodeSequence++;
     const cmd = this.getCommander();
+    if (affected > 0 && this.humanPlayerIds.length <= 1) {
+      this.entrySlowMoTimer = 0.65;
+    }
     this.pushAudio('go_code', cmd.position, affected > 0 ? 1.0 : 0.6);
   }
 
@@ -1599,7 +1638,12 @@ export class TacticalSimulation {
   // ==================== FIXED 60Hz SIMULATION STEP ====================
 
   public step(intent: InputIntent, mode: 'topdown' | 'fps'): void {
-    const dt = FIXED_DT;
+    if (this.entrySlowMoTimer > 0) {
+      this.entrySlowMoTimer = Math.max(0, this.entrySlowMoTimer - FIXED_DT);
+    }
+    const timeScale =
+      this.entrySlowMoTimer > 0 && this.humanPlayerIds.length <= 1 ? 0.48 : 1.0;
+    const dt = FIXED_DT * timeScale;
     this.tick++;
     this.timeSeconds += dt;
 
@@ -1630,6 +1674,9 @@ export class TacticalSimulation {
       if (this.playerHitMarker.timer <= 0) {
         this.playerHitMarker.active = false;
       }
+    }
+    if (this.getawayTransitionTimer > 0) {
+      this.getawayTransitionTimer = Math.max(0, this.getawayTransitionTimer - dt);
     }
 
     // Step Moral Standing probation drift
@@ -1822,7 +1869,18 @@ export class TacticalSimulation {
       }
 
       if (spotted) {
-        cam.alertProgress = Math.min(100, cam.alertProgress + 62 * dt);
+        const prevProgress = cam.alertProgress;
+        // 2.2s amber warning lock-on window before tripping full alarm!
+        cam.alertProgress = Math.min(100, cam.alertProgress + (100 / 2.2) * dt);
+        cam.detectProgress = Math.min(1, cam.alertProgress / 100);
+        // Periodic amber warning beep at 15%, 45%, 75% so player hears lock-on & can shoot camera
+        if (
+          (prevProgress < 15 && cam.alertProgress >= 15) ||
+          (prevProgress < 45 && cam.alertProgress >= 45) ||
+          (prevProgress < 75 && cam.alertProgress >= 75)
+        ) {
+          this.pushAudio('alarm_pulse', cam.position, 0.45);
+        }
         if (cam.alertProgress >= 100 && !this.objective.alarmTriggered) {
           this.objective.alarmTriggered = true;
           this.objective.heatLevel = Math.max(2, this.objective.heatLevel);
@@ -1838,7 +1896,8 @@ export class TacticalSimulation {
           );
         }
       } else {
-        cam.alertProgress = Math.max(0, cam.alertProgress - 32 * dt);
+        cam.alertProgress = Math.max(0, cam.alertProgress - 45 * dt);
+        cam.detectProgress = Math.min(1, cam.alertProgress / 100);
       }
     }
 
@@ -2055,6 +2114,14 @@ export class TacticalSimulation {
         );
 
         const planter = this.units.find((u) => u.id === c4.planterId);
+        const cmd = this.getCommander();
+        if (
+          this.humanPlayerIds.length <= 1 &&
+          cmd &&
+          Math.hypot(cmd.position.x - c4.position.x, cmd.position.z - c4.position.z) <= 8.0
+        ) {
+          this.entrySlowMoTimer = 0.65;
+        }
         // Concuss & deal up to 85 blast damage to enemies within 4.5m!
         for (const victim of this.units) {
           if (!victim.alive || victim.faction === c4.planterFaction) continue;
@@ -2380,8 +2447,9 @@ export class TacticalSimulation {
             const adrenalineMult = cmd.adrenalineTimer > 0 ? 1.14 : 1.0;
             const adsSpeedMult = 1 - 0.25 * cmd.adsBlend;
             const weaponMoveMult = getWeapon(cmd.weaponId).moveSpeedMult ?? 1.0;
+            const bagCarryMult = this.moralStanding.getActivePerk().bagCarrySpeedMult;
             const speed =
-              (cmd.carryingObjective ? baseSpeed * BAG_CARRY_MULTIPLIER : baseSpeed) *
+              (cmd.carryingObjective ? baseSpeed * bagCarryMult : baseSpeed) *
               adrenalineMult *
               adsSpeedMult *
               weaponMoveMult;
@@ -2554,14 +2622,16 @@ export class TacticalSimulation {
         findVaultableCoverAhead(cmd.position, cmd.yaw, cmd.radius, this.activeColliders, this.doors) !==
           null;
 
-      const nearbyLaser = this.laserTripwires.find(
-        (l) =>
-          l.active &&
-          Math.hypot(
-            (l.start.x + l.end.x) / 2 - cmd.position.x,
-            (l.start.z + l.end.z) / 2 - cmd.position.z
-          ) < 2.2
-      );
+      const nearbyLaser = this.laserTripwires.find((l) => {
+        if (!l.active) return false;
+        const dStart = Math.hypot(l.start.x - cmd.position.x, l.start.z - cmd.position.z);
+        const dEnd = Math.hypot(l.end.x - cmd.position.x, l.end.z - cmd.position.z);
+        const dMid = Math.hypot(
+          (l.start.x + l.end.x) / 2 - cmd.position.x,
+          (l.start.z + l.end.z) / 2 - cmd.position.z
+        );
+        return Math.min(dStart, dEnd, dMid) < 2.4;
+      });
 
       const selectedTargets = this.getSelectedAIUnits();
       const selectedLabel =
@@ -2728,7 +2798,7 @@ export class TacticalSimulation {
         }
       }
 
-      // Check shooting out Security Cameras (1 crisp shot destroys camera + awards $150!)
+      // Check shooting out Security Cameras (1 crisp shot destroys camera, cancels lock-on + awards $150!)
       for (const cam of this.securityCameras) {
         if (!cam.alive) continue;
         const dx = cam.position.x - origin.x;
@@ -2737,12 +2807,41 @@ export class TacticalSimulation {
         const dist = Math.hypot(dx, dy, dz);
         if (dist < hit.distance + 0.5 && dist < 35) {
           const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / Math.max(0.01, dist);
-          if (dot > 0.994) {
+          if (dot > 0.992) {
             cam.alive = false;
+            cam.alertProgress = 0;
+            cam.detectProgress = 0;
             if (shooter.isPlayerControlled) {
               this.awardCash(150);
-              this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.22 };
+              this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.24 };
+              this.lastHitKind = 'kill';
+              this.lastHitTick = this.tick;
               this.pushAudio('hit_body', cam.position, 1.0);
+            }
+          }
+        }
+      }
+
+      // Check shooting out Laser Tripwire wall emitters (1 crisp shot disables beam + awards $150!)
+      for (const laser of this.laserTripwires) {
+        if (!laser.active) continue;
+        for (const ep of [laser.start, laser.end]) {
+          const dx = ep.x - origin.x;
+          const dy = laser.y - origin.y;
+          const dz = ep.z - origin.z;
+          const dist = Math.hypot(dx, dy, dz);
+          if (dist < hit.distance + 0.5 && dist < 28) {
+            const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / Math.max(0.01, dist);
+            if (dot > 0.992) {
+              laser.active = false;
+              if (shooter.isPlayerControlled) {
+                this.awardCash(150);
+                this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.24 };
+                this.lastHitKind = 'kill';
+                this.lastHitTick = this.tick;
+                this.pushAudio('hit_body', { x: ep.x, y: laser.y, z: ep.z }, 1.0);
+              }
+              break;
             }
           }
         }
@@ -2754,13 +2853,21 @@ export class TacticalSimulation {
       if (hit.unitId) {
         const victim = this.units.find((u) => u.id === hit.unitId);
         if (victim && victim.alive && !victim.hostageRescued && victim.faction !== shooter.faction) {
-          const baseDmg = hit.hitZone === 'head' ? spec.headDamage : spec.bodyDamage;
+          let baseDmg = hit.hitZone === 'head' ? spec.headDamage : spec.bodyDamage;
+          // Fair, exciting TTK vs Human Players: scale AI-vs-Human damage by 0.55x and cap AI headshot mult at 1.35x!
+          if (!shooter.isPlayerControlled && victim.isPlayerControlled) {
+            if (hit.hitZone === 'head') {
+              baseDmg = Math.min(spec.headDamage, Math.round(spec.bodyDamage * 1.35));
+            }
+            baseDmg = Math.max(1, Math.round(baseDmg * 0.55));
+          }
           const rawDmg = wallBanged
             ? Math.max(1, Math.round(baseDmg * (spec.penetrationDamageMult || 0.55)))
             : baseDmg;
           // Kevlar Armor absorbs 45% of bodyshots until depleted
+          let absorbed = 0;
           if (hit.hitZone === 'body' && victim.armor > 0) {
-            const absorbed = Math.min(victim.armor, Math.round(rawDmg * 0.45));
+            absorbed = Math.min(victim.armor, Math.round(rawDmg * 0.45));
             victim.armor -= absorbed;
             damage = rawDmg - absorbed;
           } else {
@@ -2768,6 +2875,11 @@ export class TacticalSimulation {
           }
           victim.health = Math.max(0, victim.health - damage);
           victim.hitFlashTimer = 0.16;
+
+          if (victim.isPlayerControlled) {
+            this.lastDamageFrom = { x: shooter.position.x, z: shooter.position.z };
+            this.lastDamageTick = this.tick;
+          }
 
           const isCivilian =
             victim.role === 'normie' || victim.role === 'vip' || victim.role === 'hostage';
@@ -2783,8 +2895,9 @@ export class TacticalSimulation {
             if (hit.hitZone === 'head') hsRec.headshots++;
             this.roundHitsByUnit.set(shooter.id, hsRec);
           } else if (victim.role === 'hostage' && shooter.isPlayerControlled && victim.health > 0) {
-            // Hurting a hostage triggers immediate Moral Standing penalty + fine!
+            // Hurting a hostage triggers immediate Reputation penalty, fine & Bounty!
             this.awardCash(-250);
+            this.moralStanding.setBountyActive(true);
             this.moralStanding.applyShift(-12, `Injured Hostage (${victim.callsign})`, this.tick);
           }
 
@@ -2851,12 +2964,15 @@ export class TacticalSimulation {
             if (shooter.isPlayerControlled) {
               if (victim.role === 'hostage') {
                 this.awardCash(-600);
+                this.moralStanding.setBountyActive(true);
                 this.moralStanding.applyShift(-25, `Hostage Casualty (${victim.callsign})`, this.tick);
               } else if (victim.role === 'vip') {
                 this.awardCash(-500);
+                this.moralStanding.setBountyActive(true);
                 this.moralStanding.applyShift(-25, 'Neutralized VIP', this.tick);
               } else if (victim.role === 'normie') {
                 this.awardCash(-500);
+                this.moralStanding.setBountyActive(true);
                 this.moralStanding.applyShift(-20, `Normie Bystander Casualty (${victim.callsign})`, this.tick);
               } else if (this.playerFaction === 'order') {
                 this.awardCash(hit.hitZone === 'head' ? 450 : 300);
@@ -2884,6 +3000,14 @@ export class TacticalSimulation {
               headshot: hit.hitZone === 'head',
               timer: killed ? 0.28 : 0.16,
             };
+            this.lastHitKind = killed
+              ? 'kill'
+              : hit.hitZone === 'head'
+                ? 'head'
+                : absorbed > 0
+                  ? 'armor'
+                  : 'flesh';
+            this.lastHitTick = this.tick;
             this.pushAudio(
               killed ? 'kill_confirm' : hit.hitZone === 'head' ? 'hit_head' : 'hit_body',
               hit.point,
@@ -3162,11 +3286,14 @@ export class TacticalSimulation {
       cb(payload);
     }
 
-    // Chain directly into live M2 Getaway Vehicle & Hot Pursuit phase!
+    // Chain directly into live Getaway Vehicle & Hot Pursuit phase with 1.6s dramatic transition cue!
     if (this.scenario.chainsIntoHotPursuit) {
       activateGetawayChase(this.chase, this.map, this.playerFaction);
+      this.getawayTransitionTimer = 1.6;
       this.contextualPrompt =
-        'GETAWAY LIVE! [WASD] DRIVE  |  [SPACE] DRIFT  |  [V] DRIVER/GUNNER SEAT  |  REACH SW HIGHWAY EXIT';
+        this.playerFaction === 'order'
+          ? 'INTERCEPT LIVE! [WASD] DRIVE  |  [SHIFT] NOS  |  [F] EMP PULSE  |  [C] COCKPIT/CHASE CAM'
+          : 'GETAWAY LIVE! [WASD] DRIVE  |  [SHIFT] NOS  |  [F] SMOKE SCREEN  |  [C] COCKPIT/CHASE CAM';
       return;
     }
 
@@ -3206,17 +3333,20 @@ export class TacticalSimulation {
     );
 
     const van = this.chase.vehicles.find((v) => v.kind === 'getaway_van');
-    if (van) {
-      // Keep commander & living squadmates synchronized inside the Getaway Van
-      cmd.position.x = van.position.x;
-      cmd.position.z = van.position.z;
-      cmd.yaw = this.chase.seat === 'gunner' ? intent.yaw : van.yaw;
+    const playerVehId = (this.chase as { playerVehicleId?: string }).playerVehicleId;
+    const playerVeh =
+      (playerVehId ? this.chase.vehicles.find((v) => v.id === playerVehId) : null) ?? van;
+    if (playerVeh) {
+      // Keep commander & living squadmates synchronized inside the player's active chase vehicle
+      cmd.position.x = playerVeh.position.x;
+      cmd.position.z = playerVeh.position.z;
+      cmd.yaw = this.chase.seat === 'gunner' ? intent.yaw : playerVeh.yaw;
       cmd.pitch = this.chase.seat === 'gunner' ? intent.pitch : 0;
       for (const u of this.units) {
         if (u.alive && u.faction === this.playerFaction && !u.isPlayerControlled) {
-          u.position.x = van.position.x;
-          u.position.z = van.position.z;
-          u.yaw = van.yaw;
+          u.position.x = playerVeh.position.x;
+          u.position.z = playerVeh.position.z;
+          u.yaw = playerVeh.yaw;
         }
       }
     }
@@ -3271,6 +3401,8 @@ export class TacticalSimulation {
         headshot: false,
         timer: res.gunnerHitFeedback.killed ? 0.28 : 0.16,
       };
+      this.lastHitKind = res.gunnerHitFeedback.killed ? 'kill' : 'armor';
+      this.lastHitTick = this.tick;
       this.pushAudio(
         res.gunnerHitFeedback.killed ? 'kill_confirm' : 'hit_body',
         cmd.position,
@@ -3301,8 +3433,10 @@ export class TacticalSimulation {
 
     this.contextualPrompt =
       this.chase.seat === 'driver'
-        ? `[DRIVER] WASD DRIVE • [SHIFT] NOS BOOST • [SPACE] DRIFT • [V] GUNNER • ${Math.round(this.chase.distanceToEscape)}m`
-        : `[GUNNER - AI WHEELMAN] AIM & SHOOT ENFORCERS • [R] RELOAD • [V] TAKE WHEEL • ${Math.round(this.chase.distanceToEscape)}m`;
+        ? this.playerFaction === 'order'
+          ? `[INTERCEPTOR] WASD DRIVE • [SHIFT] NOS • [F] EMP PULSE • [C] CAM • ${Math.round(this.chase.distanceToEscape)}m`
+          : `[DRIVER] WASD DRIVE • [SHIFT] NOS • [SPACE] DRIFT • [F] SMOKE • [C] CAM • ${Math.round(this.chase.distanceToEscape)}m`
+        : `[GUNNER - AI WHEELMAN] AIM & SHOOT • [R] RELOAD • [V] TAKE WHEEL • ${Math.round(this.chase.distanceToEscape)}m`;
 
     if (res.outcome === 'escaped') {
       if (res.comboCashBonus && res.comboCashBonus > 0) {
@@ -3314,11 +3448,10 @@ export class TacticalSimulation {
         this.tick
       );
       this.pushAudio('getaway_trigger', cmd.position, 1.0);
-      this.finishRound(this.playerFaction, res.reason);
+      this.finishRound('outlaw', res.reason);
     } else if (res.outcome === 'busted') {
-      const defFaction: Faction = this.playerFaction === 'order' ? 'outlaw' : 'order';
       this.moralStanding.applyShift(+10, 'Intercepted in Pursuit', this.tick);
-      this.finishRound(defFaction, res.reason);
+      this.finishRound('order', res.reason);
     }
   }
 
@@ -3327,8 +3460,11 @@ export class TacticalSimulation {
     this.phase = 'round_over';
     this.winnerFaction = winner;
     this.winReason = reason;
-    // CS-style Round Win / Loss Cash Payout!
-    this.awardCash(winner === this.playerFaction ? 1500 : 800);
+    // Round Win / Loss Cash Payout + Outlaw Infamy Heist Bonus!
+    const perk = this.moralStanding.getActivePerk();
+    const heistBonus =
+      winner === this.playerFaction && this.playerFaction === 'outlaw' ? perk.heistWinCashBonus : 0;
+    this.awardCash((winner === this.playerFaction ? 1500 : 800) + heistBonus);
 
     // Compute Round-End MVP, Clutch, Top Damage & Headshot % Summary
     const combatants = this.units.filter(
@@ -3391,6 +3527,63 @@ export class TacticalSimulation {
     });
   }
 
+  private computePlayerRoleIdentity(): { headline: string; objective: string } {
+    const isOrder = this.playerFaction === 'order';
+    if (this.chase.active) {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — INTERCEPT THE GETAWAY',
+            objective: 'Ram, EMP [F], or pin the Rat Getaway Car before it reaches the Escape Tunnel.',
+          }
+        : {
+            headline: 'RATS — OUTRUN THE ENFORCERS',
+            objective: 'Use NOS [Shift], draft traffic, drop Smoke [F] & reach the Escape Tunnel.',
+          };
+    }
+    if (this.scenario.objectiveType === 'hostage_rescue') {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — RESCUE THE HOSTAGES',
+            objective: 'Press [E] to lead all living hostages safely to the Extraction Bay.',
+          }
+        : {
+            headline: 'RATS — HOLD THE HOSTAGES',
+            objective: 'Hold the compound until timer expiry or extract the Vault Bag.',
+          };
+    }
+    if (this.scenario.objectiveType === 'vip_extract') {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — ESCORT THE VIP',
+            objective: 'Clear the interior corridor and escort the VIP to the Extraction Bay.',
+          }
+        : {
+            headline: 'RATS — INTERCEPT THE VIP',
+            objective: 'Stop the Enforcers from reaching the Extraction Bay.',
+          };
+    }
+    if (this.scenario.objectiveType === 'eliminate_hostiles') {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — CLEAR THE COMPOUND',
+            objective: 'Coordinate breaches and neutralize all hostile Rats.',
+          }
+        : {
+            headline: 'RATS — HOLD THE COMPOUND',
+            objective: 'Defend the building and eliminate all attacking Enforcers.',
+          };
+    }
+    return isOrder
+      ? {
+          headline: 'ENFORCERS — DEFEND THE VAULT',
+          objective: 'Protect the Vault Bag, secure Normies & stop the heist.',
+        }
+      : {
+          headline: 'RATS — STEAL VAULT BAG & ESCAPE',
+          objective: 'Breach the vault, grab the Bag [E] & extract to launch the Getaway.',
+        };
+  }
+
   public getSnapshot(): MatchSnapshot {
     const normies = this.units.filter((u) => u.role === 'normie');
     const normieStats = {
@@ -3436,6 +3629,11 @@ export class TacticalSimulation {
       outlaw: buildRoster('outlaw'),
     };
 
+    const roleIdentity = this.computePlayerRoleIdentity();
+    const activePerk = this.moralStanding.getActivePerk();
+    const activeTimeScale =
+      this.entrySlowMoTimer > 0 && this.humanPlayerIds.length <= 1 ? 0.48 : 1.0;
+
     return {
       tick: this.tick,
       timeSeconds: this.timeSeconds,
@@ -3478,6 +3676,19 @@ export class TacticalSimulation {
       aimedDoorDist: this.aimedDoorDist,
       aimedPoint: this.aimedPoint ? { ...this.aimedPoint } : null,
       playerHitMarker: { ...this.playerHitMarker },
+      lastDamageFrom: this.lastDamageFrom ? { ...this.lastDamageFrom } : null,
+      lastDamageTick: this.lastDamageTick,
+      lastHitKind: this.lastHitKind,
+      lastHitTick: this.lastHitTick,
+      playerRoleHeadline: roleIdentity.headline,
+      playerRoleObjective: roleIdentity.objective,
+      activePerkLabel: activePerk.label,
+      activePerkDesc: activePerk.desc,
+      bountyActive: activePerk.bountyActive,
+      teamSwapNonce: this.teamSwapNonce,
+      getawayTransitionTimer: this.getawayTransitionTimer,
+      entrySlowMoTimer: this.entrySlowMoTimer,
+      timeScale: activeTimeScale,
       breachedWallIds: this.activeColliders.filter((c) => c.breached).map((c) => c.id),
       aimedSoftWallId: this.aimedSoftWallId,
       blackoutTimer: this.blackoutTimer,

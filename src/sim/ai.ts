@@ -90,8 +90,17 @@ const unitCoverTarget = new Map<string, Vec2>();
 const manualHoldUnits = new Set<string>();
 const doorStackSlotCursor = new Map<string, number>();
 const unitLastSawEnemyTick = new Map<string, number>();
+const unitTargetAcquiredTick = new Map<string, { targetId: string; tick: number }>();
+interface SquadAssaultPlan {
+  phase: 'APPROACH_STACK' | 'CLEAR_SECURE' | 'ESCORT_EXTRACT';
+  entryDoorId: string | null;
+  stackReadyTick: number;
+  breached: boolean;
+}
+
 const unitPrevKills = new Map<string, number>();
 const unitPrevAlive = new Map<string, boolean>();
+const squadAssaultPlans = new Map<string, SquadAssaultPlan>();
 const recentRadioCallouts: RadioCalloutEvent[] = [];
 
 export function getRecentRadioCallouts(): RadioCalloutEvent[] {
@@ -107,8 +116,10 @@ export function clearRadioCallouts(): void {
   manualHoldUnits.clear();
   doorStackSlotCursor.clear();
   unitLastSawEnemyTick.clear();
+  unitTargetAcquiredTick.clear();
   unitPrevKills.clear();
   unitPrevAlive.clear();
+  squadAssaultPlans.clear();
   calloutSeq = 0;
 }
 
@@ -774,9 +785,13 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
   const tacticalRole = getUnitTacticalRole(unit);
 
   if (visibleEnemy) {
+    const prevTargetId = unit.targetUnitId;
     unit.targetUnitId = visibleEnemy.id;
     unit.lastSeenTargetPos = { x: visibleEnemy.position.x, z: visibleEnemy.position.z };
     unitLastSawEnemyTick.set(unit.id, ctx.tick);
+    if (!hadTarget || prevTargetId !== visibleEnemy.id) {
+      unitTargetAcquiredTick.set(unit.id, { targetId: visibleEnemy.id, tick: ctx.tick });
+    }
     if (visibleEnemy.blindedTimer > 0.35) {
       emitRadioCallout(unit, 'Target stunned!', ctx);
     } else if (!hadTarget) {
@@ -800,12 +815,29 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     unit.suppressionTimer = Math.max(0, unit.suppressionTimer - ctx.dt);
   }
 
-  // 2. State machine execution: ALL NPCs can autonomously defend, protect carriers, or secure objectives!
+  // 2. State machine execution: ALL NPCs can autonomously defend, protect carriers, or execute 3-phase tactical assaults!
   const isFriendlyToPlayer = unit.faction === ctx.playerFaction;
   const commanderAlive = ctx.units.some((u) => u.isPlayerControlled && u.alive);
+  const hasManualHold = isUnitHoldingManualOrder(unit);
+
+  // Autonomous 3-Phase Tactical Objective Assault for AI-controlled attacking squads
+  // (friendly 2nd/3rd squads, sq_atk_0 when commander is down, OR enemy attacking squads)
+  const isAutonomousAttackSquad =
+    !hasManualHold &&
+    unit.waypoints.length === 0 &&
+    unit.aiState !== 'ENGAGE' &&
+    unit.aiState !== 'BREACH_CLEAR' &&
+    (unit.squadId.startsWith('sq_atk_') && (unit.squadId !== 'sq_atk_0' || !commanderAlive));
+
+  if (isAutonomousAttackSquad) {
+    const handled = updateAutonomousAttackSquad(unit, tacticalRole, ctx);
+    if (handled) {
+      // Still allow reactive perception/engagement on next lines if enemy is visible!
+      if (!visibleEnemy) return;
+    }
+  }
 
   // Autonomous NPC Protect Carrier: when a teammate carries the Vault Bag, free friendlies escort & protect them!
-  const hasManualHold = isUnitHoldingManualOrder(unit);
   if (
     isFriendlyToPlayer &&
     !hasManualHold &&
@@ -824,6 +856,7 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
   if (
     isFriendlyToPlayer &&
     !hasManualHold &&
+    !isAutonomousAttackSquad &&
     (unit.squadId !== 'sq_atk_0' || !commanderAlive) &&
     (ctx.objective.type === 'vault_bag' || ctx.objective.type === 'vehicle_escape') &&
     !ctx.objective.extracted &&
@@ -1697,24 +1730,43 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     case 'CARRY_OBJECTIVE': {
       openBlockingDoorIfNeeded(unit, null, ctx);
       const ez = ctx.extractionZone;
-      const goal: Vec2 =
+      let goal: Vec2 =
         ctx.objective.carrierId === unit.id
           ? { x: (ez.minX + ez.maxX) / 2, z: (ez.minZ + ez.maxZ) / 2 }
           : { x: ctx.objective.position.x, z: ctx.objective.position.z };
 
-      if (ctx.tick % 35 === 0 || unit.path.length === 0) {
-        unit.path = ctx.navGrid.findPath(
-          { x: unit.position.x, z: unit.position.z },
-          goal,
-          ctx.doors,
-          false
-        );
+      if (ctx.objective.type === 'hostage_rescue' && ctx.objective.carrierId !== unit.id) {
+        const unrescued = ctx.units.find((h) => h.alive && h.role === 'hostage' && !h.hostageRescued);
+        if (unrescued) {
+          goal = { x: unrescued.position.x, z: unrescued.position.z };
+        }
+      }
+
+      if (ctx.tick % 35 === (unit.id.charCodeAt(unit.id.length - 1) % 35) || unit.path.length === 0) {
+        unit.path =
+          tacticalRole === 'FLANKER' && !unit.carryingObjective
+            ? ctx.navGrid.findFlankPath(
+                { x: unit.position.x, z: unit.position.z },
+                goal,
+                ctx.doors,
+                collectTeammateChokes(unit, goal, ctx),
+                3.8
+              )
+            : ctx.navGrid.findPath(
+                { x: unit.position.x, z: unit.position.z },
+                goal,
+                ctx.doors,
+                false
+              );
         unit.pathIndex = 0;
       }
 
-      steerAlongPath(unit, AI_WALK_SPEED * (unit.carryingObjective ? 0.85 : 0.96), ctx);
+      steerAlongPath(unit, AI_WALK_SPEED * (unit.carryingObjective ? 0.85 : 0.92), ctx);
 
-      if (ctx.objective.carrierId === null) {
+      if (
+        (ctx.objective.type === 'vault_bag' || ctx.objective.type === 'vehicle_escape') &&
+        ctx.objective.carrierId === null
+      ) {
         const distBag = Math.hypot(
           ctx.objective.position.x - unit.position.x,
           ctx.objective.position.z - unit.position.z
@@ -1759,6 +1811,200 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
       break;
     }
   }
+}
+
+/**
+ * Coordinates a disciplined 3-phase tactical assault for AI-controlled attacking squads:
+ * Phase 1 (APPROACH_STACK): move cover-to-cover to an exterior door, stack up briefly (1.2s), pop utility, breach cleanly.
+ * Phase 2 (CLEAR_SECURE): advance room-by-room with role-split overwatch/flanking to secure Vault Bag / Hostages / hostiles.
+ * Phase 3 (ESCORT_EXTRACT): carrier moves deliberately to Extraction while squadmates run PROTECT_CARRIER.
+ */
+function updateAutonomousAttackSquad(
+  unit: UnitState,
+  tacticalRole: AITacticalRole,
+  ctx: AIContext
+): boolean {
+  const squadMembers = ctx.units.filter((u) => u.alive && u.squadId === unit.squadId);
+  if (squadMembers.length === 0) return false;
+  const memberIdx = Math.max(0, squadMembers.findIndex((m) => m.id === unit.id));
+
+  let plan = squadAssaultPlans.get(unit.squadId);
+  if (!plan) {
+    // Pick an exterior entry door, spreading multiple attacking squads across different doors!
+    const extDoors = ctx.doors.filter((d) => d.isExterior && d.id !== 'door_rear');
+    const squadNum = parseInt(unit.squadId.replace(/\D/g, ''), 10) || 0;
+    const chosenDoor = extDoors.length > 0 ? extDoors[squadNum % extDoors.length] : ctx.doors[0] ?? null;
+    plan = {
+      phase: chosenDoor && !chosenDoor.isOpen ? 'APPROACH_STACK' : 'CLEAR_SECURE',
+      entryDoorId: chosenDoor?.id ?? null,
+      stackReadyTick: -1,
+      breached: !chosenDoor || chosenDoor.isOpen,
+    };
+    squadAssaultPlans.set(unit.squadId, plan);
+  }
+
+  // Phase 3 trigger: someone on our faction is carrying the objective -> Escort & Extract!
+  const friendlyCarrier = ctx.objective.carrierId
+    ? ctx.units.find((u) => u.id === ctx.objective.carrierId && u.alive && u.faction === unit.faction)
+    : null;
+  if (friendlyCarrier) {
+    plan.phase = 'ESCORT_EXTRACT';
+    if (friendlyCarrier.id === unit.id) {
+      unit.aiState = 'CARRY_OBJECTIVE';
+    } else {
+      unit.aiState = 'PROTECT_CARRIER';
+    }
+    return false; // let standard CARRY_OBJECTIVE / PROTECT_CARRIER state execute
+  }
+
+  // Phase 1: Approach & Stack on Exterior Entry Door (1.2s tactical stack -> pop flash/smoke -> breach!)
+  if (plan.phase === 'APPROACH_STACK' && plan.entryDoorId) {
+    const door = ctx.doors.find((d) => d.id === plan!.entryDoorId);
+    if (!door || door.isOpen) {
+      plan.breached = true;
+      plan.phase = 'CLEAR_SECURE';
+    } else {
+      const side = getDoorSide(door, { x: unit.position.x, z: unit.position.z });
+      const anchors = side === 'A' ? door.stackAnchors.sideA : door.stackAnchors.sideB;
+      const slot = memberIdx % 2;
+      const anchor = anchors[slot];
+      const distAnchor = Math.hypot(anchor.x - unit.position.x, anchor.z - unit.position.z);
+
+      if (distAnchor > 0.95) {
+        unit.crouching = false;
+        unit.aiState = 'FOLLOW_WAYPOINT';
+        if (unit.path.length === 0 || unit.pathIndex >= unit.path.length || ctx.tick % 40 === 0) {
+          const stealth = ctx.navGrid.findPath({ x: unit.position.x, z: unit.position.z }, anchor, ctx.doors, true);
+          unit.path =
+            stealth.length > 1 || distAnchor < 2.5
+              ? stealth
+              : ctx.navGrid.findPath({ x: unit.position.x, z: unit.position.z }, anchor, ctx.doors, false);
+          unit.pathIndex = 0;
+        }
+        steerAlongPath(unit, AI_WALK_SPEED * 0.9, ctx);
+        return true;
+      }
+
+      // Arrived at stack anchor -> brief 1.2s (72 tick) tactical stack before synchronized breach!
+      unit.aiState = 'STACK_UP_DOOR';
+      unit.stackedDoorId = door.id;
+      unit.stackSlotIndex = slot;
+      unit.velocity.x = 0;
+      unit.velocity.z = 0;
+      unit.crouching = true;
+      turnToward(
+        unit,
+        yawFromDelta(door.centerPos.x - unit.position.x, door.centerPos.z - unit.position.z),
+        AI_TURN_RATE,
+        ctx.dt
+      );
+
+      if (plan.stackReadyTick < 0) {
+        plan.stackReadyTick = ctx.tick;
+      }
+      const allStacked = squadMembers.every(
+        (m) => m.aiState === 'STACK_UP_DOOR' && m.stackedDoorId === door.id
+      );
+      if ((allStacked && ctx.tick - plan.stackReadyTick >= 36) || ctx.tick - plan.stackReadyTick >= 72) {
+        // Pop tactical flashbang or smoke into doorway if available, then breach!
+        const fanTargets = side === 'A' ? door.stackAnchors.breachInsideA : door.stackAnchors.breachInsideB;
+        if (unit.flashbangs > 0 && ctx.onThrowFlashbang && canUseTacticalUtility(unit, ctx.tick)) {
+          const thrown = ctx.onThrowFlashbang(unit, fanTargets[0]);
+          if (thrown !== false) {
+            markTacticalUtilityUsed(unit, ctx.tick);
+            emitRadioCallout(unit, 'Flash out!', ctx);
+          }
+        } else if ((unit.smokes ?? 0) > 0 && ctx.onThrowSmoke && canUseTacticalUtility(unit, ctx.tick)) {
+          const thrown = ctx.onThrowSmoke(unit, fanTargets[0]);
+          if (thrown !== false) {
+            markTacticalUtilityUsed(unit, ctx.tick);
+            emitRadioCallout(unit, 'Smoke out!', ctx);
+          }
+        }
+        ctx.onBreachDoor(door, unit);
+        emitRadioCallout(unit, 'Breaching!', ctx);
+        plan.breached = true;
+        plan.phase = 'CLEAR_SECURE';
+
+        for (let i = 0; i < squadMembers.length; i++) {
+          const m = squadMembers[i];
+          const mSlot = i % 2;
+          const target = resolveClearBreachPoint(
+            computeBreachFanTarget(door, side, fanTargets[mSlot], m.aiTrait === 'POINTMAN'),
+            door.centerPos,
+            ctx.colliders
+          );
+          m.breachTargetPos = { ...target };
+          m.aiState = 'BREACH_CLEAR';
+          m.alertTimer = 4.2;
+          m.stackedDoorId = null;
+          m.path = [
+            { x: door.centerPos.x, z: door.centerPos.z },
+            { x: target.x, z: target.z },
+          ];
+          m.pathIndex = 0;
+        }
+        return true;
+      }
+      return true;
+    }
+  }
+
+  // Phase 2: Clear & Secure objective using role-split bounding overwatch
+  if (plan.phase === 'CLEAR_SECURE') {
+    if (
+      (ctx.objective.type === 'vault_bag' ||
+        ctx.objective.type === 'vehicle_escape' ||
+        ctx.objective.type === 'hostage_rescue') &&
+      !ctx.objective.extracted
+    ) {
+      // Designated lead / FLANKER pushes to secure Vault Bag / Hostages while ANCHOR bounds behind in overwatch
+      if (tacticalRole === 'ANCHOR' && squadMembers.length > 1 && memberIdx > 0) {
+        const lead = squadMembers[0];
+        const distLead = Math.hypot(lead.position.x - unit.position.x, lead.position.z - unit.position.z);
+        if (distLead < 4.5 && Math.hypot(lead.velocity.x, lead.velocity.z) > 0.6) {
+          unit.velocity.x = 0;
+          unit.velocity.z = 0;
+          unit.crouching = false;
+          turnToward(unit, lead.yaw, AI_TURN_RATE * 0.75, ctx.dt);
+          emitRadioCallout(unit, 'Covering!', ctx);
+          return true;
+        }
+      }
+      unit.aiState = 'CARRY_OBJECTIVE';
+      return false;
+    }
+
+    // Eliminate Hostiles: push toward nearest living enemy with role-split flanking
+    const nearestHostile = ctx.units.find(
+      (o) => o.alive && o.faction !== unit.faction && o.faction !== 'neutral'
+    );
+    if (nearestHostile && (unit.aiState === 'IDLE' || unit.aiState === 'HOLD_ANGLE')) {
+      const targetPos: Vec2 = { x: nearestHostile.position.x, z: nearestHostile.position.z };
+      unit.aiState = 'ALERT_INVESTIGATE';
+      unit.investigatePos = targetPos;
+      unit.alertTimer = 10.0;
+      unit.path =
+        tacticalRole === 'FLANKER'
+          ? ctx.navGrid.findFlankPath(
+              { x: unit.position.x, z: unit.position.z },
+              targetPos,
+              ctx.doors,
+              collectTeammateChokes(unit, targetPos, ctx),
+              4.0
+            )
+          : ctx.navGrid.findPath(
+              { x: unit.position.x, z: unit.position.z },
+              targetPos,
+              ctx.doors,
+              false
+            );
+      unit.pathIndex = 0;
+      return false;
+    }
+  }
+
+  return false;
 }
 
 function updateVipAI(unit: UnitState, ctx: AIContext): void {
@@ -1875,10 +2121,19 @@ function fireBurstAtTarget(unit: UnitState, target: UnitState, ctx: AIContext): 
   const exactYaw = yawFromDelta(dx, dz);
   const exactPitch = Math.atan2(dy, Math.max(0.1, horiz));
 
-  // Realistic angular inaccuracy scaled by evolving AI skill tier & Nemesis trait
+  // Realistic angular inaccuracy scaled by evolving AI skill tier & Nemesis trait;
+  // widen first acquisition burst (<= 0.65s) by 1.85x vs human players so peeking cracks warning tracers
+  // instead of insta-deleting the player, while keeping AI-vs-AI firefights sharp!
   const skillNorm = Math.max(0, Math.min(1, unit.aiSkillRating / 100));
   const traitMult = unit.aiTrait === 'SHARPSHOOTER' ? 0.72 : 1.0;
-  const spread = (0.082 - skillNorm * 0.054) * traitMult;
+  const acq = unitTargetAcquiredTick.get(unit.id);
+  const isFirstBurstVsHuman =
+    target.isPlayerControlled &&
+    acq !== undefined &&
+    acq.targetId === target.id &&
+    (ctx.tick - acq.tick) * ctx.dt <= 0.65;
+  const acquisitionMult = isFirstBurstVsHuman ? 1.85 : 1.0;
+  const spread = (0.082 - skillNorm * 0.054) * traitMult * acquisitionMult;
   const jitterYaw = (ctx.rand() - 0.5) * 2 * spread;
   const jitterPitch = (ctx.rand() - 0.5) * 2 * (spread * 0.65);
 

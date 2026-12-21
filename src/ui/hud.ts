@@ -113,6 +113,8 @@ export class TacticalHUD {
   private lastCaptainOrderSig = '';
   private lastRadialSig = '';
   private lastCommsSig = '';
+  private lastRoleKey = '';
+  private roleBannerUntilMs = 0;
   private chatOpen = false;
   private chatChannel: ChatChannel = 'team';
   private lastTopDownBarSig = '';
@@ -135,6 +137,7 @@ export class TacticalHUD {
   private readonly captainOrderEl: HTMLDivElement;
   private readonly radialEl: HTMLDivElement;
   private readonly commsDockEl: HTMLDivElement;
+  private readonly roleBannerEl: HTMLDivElement;
   private readonly fpsLayerEl: HTMLDivElement;
   private readonly awpScopeEl: HTMLDivElement;
   private readonly topDownBarEl: HTMLDivElement;
@@ -156,6 +159,7 @@ export class TacticalHUD {
   private readonly crossLeft: HTMLDivElement;
   private readonly crossRight: HTMLDivElement;
   private readonly hitMarkerEl: HTMLDivElement;
+  private readonly dmgArcEl: HTMLDivElement;
   private readonly lockHintEl: HTMLDivElement;
   private readonly promptEl: HTMLDivElement;
   private readonly hpSegsEl: HTMLDivElement;
@@ -255,6 +259,11 @@ export class TacticalHUD {
     this.commsDockEl.className = 'aaa-comms-dock';
     this.root.appendChild(this.commsDockEl);
 
+    // 2i. Tactical Role Transition & Getaway Initiated Banner
+    this.roleBannerEl = document.createElement('div');
+    this.roleBannerEl.className = 'aaa-role-banner hidden';
+    this.root.appendChild(this.roleBannerEl);
+
     // 3. Top-right Kill Feed
     this.killFeedEl = document.createElement('div');
     this.killFeedEl.className = 'kill-feed';
@@ -287,6 +296,7 @@ export class TacticalHUD {
         <div class="ch-dot"></div>
         <div class="hit-marker"></div>
       </div>
+      <div class="dmg-arc-wrap"><div class="dmg-arc-wedge"></div></div>
       <div class="adrenaline-banner hidden">⚡ ADRENALINE RUSH ⚡</div>
       <div class="lock-hint">CLICK VIEWPORT TO LOCK AIM &nbsp;•&nbsp; RMB: ZOOM / ADS &nbsp;•&nbsp; [TAB] TOP-DOWN</div>
       <div class="context-prompt hidden"></div>
@@ -333,6 +343,7 @@ export class TacticalHUD {
     this.crossLeft = this.fpsLayerEl.querySelector('.ch-left')!;
     this.crossRight = this.fpsLayerEl.querySelector('.ch-right')!;
     this.hitMarkerEl = this.fpsLayerEl.querySelector('.hit-marker')!;
+    this.dmgArcEl = this.fpsLayerEl.querySelector('.dmg-arc-wrap')!;
     this.lockHintEl = this.fpsLayerEl.querySelector('.lock-hint')!;
     this.promptEl = this.fpsLayerEl.querySelector('.context-prompt')!;
     this.hpSegsEl = this.fpsLayerEl.querySelector('.aaa-seg-bar')!;
@@ -837,9 +848,13 @@ export class TacticalHUD {
     pointerLocked: boolean,
     viewportW: number,
     viewportH: number,
-    netState: NetClientState
+    netState: NetClientState,
+    chaseCamMode: 'cockpit' | 'chase' = 'cockpit'
   ): void {
+    this.root.classList.toggle('fac-tint-order', snapshot.playerFaction === 'order');
+    this.root.classList.toggle('fac-tint-outlaw', snapshot.playerFaction === 'outlaw');
     this.renderScoreboard(snapshot, netState);
+    this.renderRoleBanner(snapshot);
     this.renderPlanningBar(snapshot);
     this.renderCaptainOrderBanner(snapshot);
     this.renderSquadRoster(snapshot, mode);
@@ -868,7 +883,7 @@ export class TacticalHUD {
     }
 
     this.renderRoundEnd(snapshot);
-    this.renderChaseHud(snapshot);
+    this.renderChaseHud(snapshot, chaseCamMode);
 
     // Flashbang blind whiteout screen
     const blindAlpha = Math.min(0.94, snapshot.playerBlindedTimer / 1.8);
@@ -956,6 +971,43 @@ export class TacticalHUD {
       </div>
       <div class="aaa-sb-obj-pill ${objCls}">${objIcon} <span>${this.escapeHtml(objText)}</span></div>
     `;
+  }
+
+  private renderRoleBanner(snapshot: MatchSnapshot): void {
+    const now = performance.now();
+    if (snapshot.roundOver) {
+      this.roleBannerEl.classList.add('hidden');
+      return;
+    }
+
+    if ((snapshot.getawayTransitionTimer ?? 0) > 0.05) {
+      const isInt = snapshot.chase.playerChaseRole === 'interceptor';
+      this.roleBannerEl.className = 'aaa-role-banner getaway';
+      this.roleBannerEl.innerHTML = `
+        <div class="aaa-role-headline">GETAWAY INITIATED</div>
+        <div class="aaa-role-sub">${isInt ? 'POLICE INTERCEPTOR — BUST THE GETAWAY CAR' : 'GETAWAY DRIVER — REACH THE ESCAPE TUNNEL'}</div>
+      `;
+      return;
+    }
+
+    const roleKey = `${snapshot.scenario.id}|${snapshot.mapSeed}|${snapshot.playerFaction}|${snapshot.teamSwapNonce ?? 0}`;
+    if (roleKey !== this.lastRoleKey) {
+      this.lastRoleKey = roleKey;
+      this.roleBannerUntilMs = now + 2500;
+      const headline =
+        snapshot.playerRoleHeadline ||
+        (snapshot.playerFaction === 'order' ? 'ENFORCERS — DEFEND THE VAULT' : 'RATS — STEAL VAULT BAG & ESCAPE');
+      const sub = snapshot.playerRoleObjective || snapshot.scenario.name;
+      this.roleBannerEl.className = `aaa-role-banner ${snapshot.playerFaction}`;
+      this.roleBannerEl.innerHTML = `
+        <div class="aaa-role-headline">${this.escapeHtml(headline)}</div>
+        <div class="aaa-role-sub">${this.escapeHtml(sub)}</div>
+      `;
+    }
+
+    if (now > this.roleBannerUntilMs) {
+      this.roleBannerEl.classList.add('hidden');
+    }
   }
 
   private renderPlanningBar(snapshot: MatchSnapshot): void {
@@ -1630,11 +1682,33 @@ export class TacticalHUD {
       this.crossRight.style.transform = `translate(${gap}px, -50%)`;
     }
 
-    // Hit marker X
+    // Hit marker X (distinct armor / flesh / headshot / kill styling!)
     const hm = snapshot.playerHitMarker;
+    const hitKind = snapshot.lastHitKind;
     this.hitMarkerEl.classList.toggle('active', hm.active);
-    this.hitMarkerEl.classList.toggle('kill', hm.killed);
-    this.hitMarkerEl.classList.toggle('headshot', hm.headshot && !hm.killed);
+    this.hitMarkerEl.classList.toggle('kill', hm.killed || hitKind === 'kill');
+    this.hitMarkerEl.classList.toggle('headshot', !hm.killed && (hm.headshot || hitKind === 'head'));
+    this.hitMarkerEl.classList.toggle('armor', !hm.killed && !hm.headshot && hitKind === 'armor');
+    this.hitMarkerEl.classList.toggle('flesh', !hm.killed && !hm.headshot && hitKind === 'flesh');
+
+    // Directional Red Damage Indicator Arc pointing toward lastDamageFrom
+    const dmgAgeTicks = snapshot.tick - (snapshot.lastDamageTick ?? -9999);
+    if (snapshot.lastDamageFrom && dmgAgeTicks >= 0 && dmgAgeTicks <= 48) {
+      const dx = snapshot.lastDamageFrom.x - cmd.position.x;
+      const dz = snapshot.lastDamageFrom.z - cmd.position.z;
+      const fx = -Math.sin(cmd.yaw);
+      const fz = -Math.cos(cmd.yaw);
+      const rx = Math.cos(cmd.yaw);
+      const rz = -Math.sin(cmd.yaw);
+      const fwdDot = dx * fx + dz * fz;
+      const rightDot = dx * rx + dz * rz;
+      const angleDeg = (Math.atan2(rightDot, fwdDot) * 180) / Math.PI;
+      const alpha = Math.max(0, 1 - dmgAgeTicks / 48);
+      this.dmgArcEl.style.opacity = alpha.toFixed(2);
+      this.dmgArcEl.style.transform = `translate(-50%, -50%) rotate(${angleDeg.toFixed(1)}deg)`;
+    } else {
+      this.dmgArcEl.style.opacity = '0';
+    }
 
     this.lockHintEl.classList.toggle('hidden', pointerLocked || snapshot.roundOver);
 
@@ -2094,7 +2168,10 @@ export class TacticalHUD {
     this.killFeedEl.innerHTML = killsHtml + calloutsHtml;
   }
 
-  private renderChaseHud(snapshot: MatchSnapshot): void {
+  private renderChaseHud(
+    snapshot: MatchSnapshot,
+    chaseCamMode: 'cockpit' | 'chase' = 'cockpit'
+  ): void {
     if (!snapshot.chase.active || snapshot.roundOver) {
       this.chaseBannerEl.classList.add('hidden');
       this.nfsSpeedoEl.classList.add('hidden');
@@ -2103,7 +2180,11 @@ export class TacticalHUD {
     this.chaseBannerEl.classList.remove('hidden');
     this.nfsSpeedoEl.classList.remove('hidden');
     const van = snapshot.chase.vehicles.find((v) => v.kind === 'getaway_van');
-    const speedKmh = van ? Math.round(Math.abs(van.speed) * 3.6) : 0;
+    const playerVeh =
+      snapshot.chase.vehicles.find((v) => v.id === snapshot.chase.playerVehicleId) ?? van;
+    const isInterceptor = snapshot.chase.playerChaseRole === 'interceptor';
+    const speedKmh = playerVeh ? Math.round(Math.abs(playerVeh.speed) * 3.6) : 0;
+    const myHpPct = playerVeh ? Math.max(0, Math.round((playerVeh.health / playerVeh.maxHealth) * 100)) : 0;
     const vanHpPct = van ? Math.max(0, Math.round((van.health / van.maxHealth) * 100)) : 0;
     const activeInterceptors = snapshot.chase.vehicles.filter(
       (v) => v.kind === 'interceptor' && v.alive
@@ -2116,18 +2197,29 @@ export class TacticalHUD {
     const comboCash = Math.round(snapshot.chase.comboCashBonus ?? 0);
     const showChopperAlert = Boolean(snapshot.chase.chopperWarning || snapshot.chase.chopper?.active);
     const showRoadblockAlert = Boolean(snapshot.chase.roadblockWarning);
-    const airtime = van?.airtime ?? 0;
+    const airtime = playerVeh?.airtime ?? 0;
+    const slipPct = Math.round((snapshot.chase.slipstreamCharge ?? 0) * 100);
+    const cmCd = Math.ceil(snapshot.chase.countermeasureCooldown ?? 0);
+    const cmLabel = snapshot.chase.countermeasureLabel ?? (isInterceptor ? 'EMP PULSE' : 'SMOKE SCREEN');
 
     this.chaseBannerEl.innerHTML = `
       ${snapshot.chase.eventToast ? `<div class="pursuit-toast">${snapshot.chase.eventToast}</div>` : ''}
       <div class="chase-row">
-        <span class="badge badge-alarm">HEAT ${snapshot.chase.heatLevel} ${heatStars}</span>
-        <span class="chase-pill ${snapshot.chase.seat === 'driver' ? 'seat-drv' : 'seat-gun'}">
-          [V] ${snapshot.chase.seat.toUpperCase()} ${snapshot.chase.seat === 'gunner' ? '(AI WHEELMAN)' : ''}
+        <span class="chase-role-pill ${isInterceptor ? 'interceptor' : 'getaway'}">
+          ${isInterceptor ? 'POLICE INTERCEPTOR' : 'GETAWAY DRIVER'}
         </span>
-        <span class="chase-stat">ARMOR ${vanHpPct}%</span>
-        <span class="chase-stat">PURSUERS: ${activeInterceptors}</span>
-        <span class="chase-stat">TD: ${snapshot.chase.takedowns} • NM: ${snapshot.chase.nearMisses}</span>
+        <span class="badge badge-alarm">HEAT ${snapshot.chase.heatLevel} ${heatStars}</span>
+        ${
+          !isInterceptor
+            ? `<span class="chase-pill ${snapshot.chase.seat === 'driver' ? 'seat-drv' : 'seat-gun'}">
+                [V] ${snapshot.chase.seat.toUpperCase()}
+              </span>`
+            : ''
+        }
+        <span class="chase-cm-pill ${cmCd > 0 ? 'cooling' : ''}">[F] ${this.escapeHtml(cmLabel)}${cmCd > 0 ? ` (${cmCd}s)` : ''}</span>
+        <span class="chase-stat">[C] ${chaseCamMode === 'cockpit' ? 'COCKPIT' : 'CHASE CAM'}</span>
+        <span class="chase-stat">${isInterceptor ? `TARGET HP ${vanHpPct}%` : `ARMOR ${myHpPct}%`}</span>
+        <span class="chase-stat">${isInterceptor ? `CRUISERS: ${activeInterceptors}` : `PURSUERS: ${activeInterceptors}`}</span>
         <span class="chase-stat accent">EXIT: ${Math.round(snapshot.chase.distanceToEscape)}m</span>
       </div>
       ${
@@ -2136,6 +2228,14 @@ export class TacticalHUD {
               ${showRoadblockAlert ? `<span class="chase-alert-pill">⚠ ROADBLOCK &amp; SPIKES AHEAD!</span>` : ''}
               ${showChopperAlert ? `<span class="chase-alert-pill chopper">🚁 POLICE CHOPPER SPOTLIGHT</span>` : ''}
               ${airtime > 0.12 ? `<span class="chase-alert-pill chopper">🚀 BIG AIR ${airtime.toFixed(1)}s</span>` : ''}
+            </div>`
+          : ''
+      }
+      ${
+        slipPct > 5
+          ? `<div class="busted-wrap" style="color:#38bdf8;">
+              <span>SLIPSTREAM DRAFT (${slipPct}%)</span>
+              <div class="busted-bar"><div class="busted-fill" style="width:${slipPct}%;background:#38bdf8;"></div></div>
             </div>`
           : ''
       }
@@ -2162,9 +2262,9 @@ export class TacticalHUD {
           : ''
       }
       ${
-        snapshot.chase.bustedProgress > 1
+        snapshot.chase.bustedProgress > 1 || isInterceptor
           ? `<div class="busted-wrap">
-              <span>BUSTED WARNING (${Math.round(snapshot.chase.bustedProgress)}%)</span>
+              <span>${isInterceptor ? `BUST TARGET METER (${Math.round(snapshot.chase.bustedProgress)}%)` : `BUSTED WARNING (${Math.round(snapshot.chase.bustedProgress)}%)`}</span>
               <div class="busted-bar"><div class="busted-fill" style="width:${snapshot.chase.bustedProgress.toFixed(1)}%"></div></div>
             </div>`
           : ''
@@ -2172,16 +2272,16 @@ export class TacticalHUD {
     `;
 
     // Pursuit Speedometer / Gear / RPM / NOS Boost Card
-    if (van) {
+    if (playerVeh) {
       this.nfsSpeedoEl.innerHTML = `
         <div class="pursuit-spd-top">
           <div class="pursuit-kmh">${speedKmh}<span>KM/H</span></div>
-          <div class="pursuit-gear">G${van.gear}</div>
+          <div class="pursuit-gear">G${playerVeh.gear}</div>
         </div>
-        <div class="pursuit-bar-label">RPM ${van.drifting ? '<strong style="color:#facc15;">• DRIFTING!</strong>' : ''}</div>
-        <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(van.rpm * 100)}%;background:${van.rpm > 0.85 ? '#ef4444' : '#facc15'};"></div></div>
-        <div class="pursuit-bar-label" style="margin-top:6px;color:#38bdf8;">[SHIFT] NOS ${Math.round(van.nitro)}% ${van.boosting ? '⚡ BOOST!' : ''}</div>
-        <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(van.nitro)}%;background:#38bdf8;"></div></div>
+        <div class="pursuit-bar-label">RPM ${playerVeh.drifting ? '<strong style="color:#facc15;">• DRIFTING!</strong>' : ''}</div>
+        <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(playerVeh.rpm * 100)}%;background:${playerVeh.rpm > 0.85 ? '#ef4444' : '#facc15'};"></div></div>
+        <div class="pursuit-bar-label" style="margin-top:6px;color:#38bdf8;">[SHIFT] NOS ${Math.round(playerVeh.nitro)}% ${playerVeh.boosting ? '⚡ BOOST!' : ''}</div>
+        <div class="busted-bar"><div class="busted-fill" style="width:${Math.round(playerVeh.nitro)}%;background:#38bdf8;"></div></div>
       `;
     }
   }

@@ -446,6 +446,51 @@ export class TacticalAudio {
     src.start(start, offset, dur + 0.02);
   }
 
+  /**
+   * Juicy procedural hit-confirm cues:
+   * - armor: sharp ceramic crunch
+   * - flesh: crisp tactical hit tick
+   * - head: clean high metallic dink
+   * - kill: punchy low-end thud + crisp confirm chime
+   */
+  public playHitConfirm(kind: 'armor' | 'flesh' | 'head' | 'kill'): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    if (kind === 'armor') {
+      this.playNoiseBurst(0.24, 2900, 3.2, 0.055, 'bandpass');
+      this.playTone(1180, 620, 0.045, 'square', 0.12);
+    } else if (kind === 'flesh') {
+      this.playTone(760, 310, 0.04, 'triangle', 0.14);
+      this.playNoiseBurst(0.12, 1600, 1.5, 0.035, 'bandpass');
+    } else if (kind === 'head') {
+      this.playTone(2550, 2150, 0.095, 'sine', 0.22);
+      this.playTone(3820, 3100, 0.075, 'triangle', 0.14, 0.008);
+      this.playNoiseBurst(0.18, 4200, 2.5, 0.045, 'highpass');
+    } else if (kind === 'kill') {
+      this.playTone(145, 44, 0.13, 'sine', 0.3);
+      this.playTone(1920, 1480, 0.07, 'triangle', 0.16, 0.015);
+      this.playTick(2680, 0.06, 0.12, 0.045);
+    }
+  }
+
+  /**
+   * Turbo blow-off valve flutter + crisp exhaust pop on gear upshift / NOS release.
+   */
+  public playGearShiftPop(isNos = false): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    this.playNoiseBurst(isNos ? 0.2 : 0.13, isNos ? 2400 : 1850, 2.8, 0.085, 'bandpass');
+    this.playNoiseBurst(isNos ? 0.16 : 0.1, 950, 2.0, 0.06, 'bandpass', 0.055);
+    this.playTone(isNos ? 210 : 155, 62, 0.07, 'sawtooth', isNos ? 0.14 : 0.09);
+  }
+
+  /**
+   * Subtle Police Interceptor siren yelp cue when driving an Enforcer cruiser.
+   */
+  public playSirenYelp(): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    this.playTone(690, 1460, 0.18, 'sawtooth', 0.055, 0);
+    this.playTone(1460, 690, 0.2, 'sawtooth', 0.05, 0.18);
+  }
+
   private playTick(freq: number, dur: number, volume: number, delaySec = 0): void {
     if (!this.ctx || !this.out) return;
     const start = this.ctx.currentTime + delaySec;

@@ -111,6 +111,10 @@ export interface VehicleState {
   verticalVelocity?: number;
   jumpY?: number;
   jumpZ?: number;
+  driftHoldTimer?: number;
+  driftExitBoostTimer?: number;
+  smokeBlindTimer?: number;
+  humanDriverUnitId?: string | null;
 }
 
 export interface SpikeStripZone {
@@ -215,6 +219,14 @@ export interface ChaseState {
   roadblockWarning?: boolean;
   chopperWarning?: boolean;
   airtimeTotal?: number;
+  playerVehicleId?: string;
+  playerChaseRole?: 'getaway' | 'interceptor';
+  slipstreamCharge?: number; // 0..1
+  countermeasureCooldown?: number; // seconds
+  countermeasureLabel?: string; // 'SMOKE SCREEN' | 'EMP PULSE'
+  rearSmokes?: Vec3[];
+  steerAngle?: number; // -1..+1 normalized steering for 3D cockpit wheel
+  driftExitBoostTimer?: number;
 }
 
 export interface Waypoint {
@@ -714,6 +726,19 @@ export interface MatchSnapshot {
   aimedDoorDist?: number | null;
   aimedPoint?: Vec2 | null;
   playerHitMarker: { active: boolean; killed: boolean; headshot: boolean; timer: number };
+  lastDamageFrom: Vec2 | null;
+  lastDamageTick: number;
+  lastHitKind: 'armor' | 'flesh' | 'head' | 'kill' | null;
+  lastHitTick: number;
+  playerRoleHeadline: string;
+  playerRoleObjective: string;
+  activePerkLabel: string;
+  activePerkDesc: string;
+  bountyActive?: boolean;
+  teamSwapNonce: number;
+  getawayTransitionTimer: number;
+  entrySlowMoTimer?: number;
+  timeScale?: number;
   breachedWallIds: string[];
   aimedSoftWallId: string | null;
   blackoutTimer: number;
@@ -745,6 +770,7 @@ export interface SecurityCameraState {
   sweepCenter: number;
   sweepRange: number;
   alertProgress: number; // 0..100
+  detectProgress?: number; // 0..1 normalized 2.2s lock-on progress (cyan -> amber -> crimson)
   alive: boolean;
 }
 

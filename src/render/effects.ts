@@ -58,13 +58,22 @@ interface ActiveDustPuff {
 }
 
 interface SmokePuffDef {
-  sprite: THREE.Sprite;
+  obj: THREE.Object3D;
+  sprite?: THREE.Sprite;
+  isBlob: boolean;
   ox: number;
   oy: number;
   oz: number;
   scaleMult: number;
   phase: number;
   rotSpeed: number;
+  // Reactive bullet & explosion parting state
+  partTimer: number;
+  partDuration: number;
+  partStrength: number;
+  pushX: number;
+  pushY: number;
+  pushZ: number;
 }
 
 interface ActiveSmokeVisual {
@@ -74,6 +83,7 @@ interface ActiveSmokeVisual {
   cloudGroup: THREE.Group;
   puffs: SmokePuffDef[];
   puffMats: THREE.SpriteMaterial[];
+  blobMats: THREE.MeshLambertMaterial[];
 }
 
 function createSoftPuffTexture(): THREE.CanvasTexture {
@@ -145,6 +155,46 @@ function createMuzzleStarTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createBulletHoleTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Soft radial charcoal scorch halo
+  const halo = ctx.createRadialGradient(32, 32, 4, 32, 32, 28);
+  halo.addColorStop(0, 'rgba(6, 9, 15, 0.96)');
+  halo.addColorStop(0.32, 'rgba(15, 23, 42, 0.78)');
+  halo.addColorStop(0.68, 'rgba(30, 41, 59, 0.28)');
+  halo.addColorStop(1, 'rgba(30, 41, 59, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(32, 32, 28, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Crisp dark impact crater center + chipped plaster rim
+  ctx.fillStyle = '#020617';
+  ctx.beginPath();
+  ctx.arc(32, 32, 7.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(203, 213, 225, 0.45)';
+  ctx.lineWidth = 1.6;
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2 + 0.3;
+    ctx.beginPath();
+    ctx.moveTo(32 + Math.cos(a) * 8, 32 + Math.sin(a) * 8);
+    ctx.lineTo(32 + Math.cos(a) * 17, 32 + Math.sin(a) * 17);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 /**
  * High-impact tactical combat & pursuit VFX (60fps budgeted, shared geometries/textures):
  * - Weapon-distinct & hit-zone-distinct volumetric hitscan tracers
@@ -163,6 +213,9 @@ export class EffectsRenderer {
   private readonly sparks: ActiveSpark[] = [];
   private readonly casings: ActiveShellCasing[] = [];
   private readonly dustPuffs: ActiveDustPuff[] = [];
+  private readonly bulletDecals: THREE.Mesh[] = [];
+  private bulletDecalCursor = 0;
+  private readonly prevVehicleSpeeds = new Map<string, number>();
   private readonly flashMeshes = new Map<string, THREE.Mesh>();
   private readonly smokeVisuals = new Map<string, ActiveSmokeVisual>();
   private readonly c4Visuals = new Map<
@@ -198,11 +251,15 @@ export class EffectsRenderer {
   private readonly sparkGeo = new THREE.BoxGeometry(0.09, 0.09, 0.09);
   private readonly canisterGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.24, 8);
   private readonly flashSphereGeo = new THREE.SphereGeometry(1.0, 14, 10);
+  private readonly smokeBlobGeo = new THREE.IcosahedronGeometry(0.55, 1);
   private readonly shockRingGeo = new THREE.RingGeometry(0.65, 1.0, 28);
+  private readonly bulletDecalGeo = new THREE.PlaneGeometry(0.18, 0.18);
   private readonly casingGeo: THREE.CylinderGeometry;
   private readonly muzzlePlaneGeo = new THREE.PlaneGeometry(1, 1);
   private readonly puffTex: THREE.CanvasTexture;
   private readonly muzzleStarTex: THREE.CanvasTexture;
+  private readonly bulletHoleTex: THREE.CanvasTexture;
+  private readonly bulletDecalMat: THREE.MeshBasicMaterial;
 
   // Shared shell casing materials
   private readonly brassCasingMat = new THREE.MeshStandardMaterial({
@@ -229,6 +286,16 @@ export class EffectsRenderer {
     this.casingGeo.rotateX(Math.PI / 2);
     this.puffTex = createSoftPuffTexture();
     this.muzzleStarTex = createMuzzleStarTexture();
+    this.bulletHoleTex = createBulletHoleTexture();
+    this.bulletDecalMat = new THREE.MeshBasicMaterial({
+      map: this.bulletHoleTex,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
 
     scene.add(this.group);
     scene.add(this.muzzleLight);
@@ -259,6 +326,7 @@ export class EffectsRenderer {
       const weaponId: WeaponId = shooterWeapons.get(p.shooterId) ?? 'carbine';
       this.spawnTracer(p, weaponId, now);
       this.spawnImpactBurst(p, weaponId, now);
+      this.applyBulletPartingToSmokes(p);
 
       const burstKey = `${p.shooterId}_${p.tick}`;
       if (!shotBurstSeenThisFrame.has(burstKey)) {
@@ -405,11 +473,23 @@ export class EffectsRenderer {
       }
     }
 
-    // Sync tactical smoke grenade canisters & volumetric billboard clouds (`snapshot.smokes`)
-    this.updateSmokeVolumes(snapshot.smokes ?? [], now);
+    // Sync tactical smoke grenade canisters & dense 3D volumetric reactive clouds (`snapshot.smokes`)
+    this.updateSmokeVolumes(snapshot.smokes ?? [], safeDt, now);
 
     // Sync planted C4 breaching charges & dramatic fiery blast shockwave VFX (`snapshot.c4Events`)
     this.updateC4Charges(snapshot.c4Events ?? [], now);
+
+    // Apply radial blast clearing to nearby smoke clouds on fresh C4 / Flashbang detonations!
+    for (const c4 of snapshot.c4Events ?? []) {
+      if (c4.detonated && c4.detonateAge < 0.08) {
+        this.applyExplosionToSmokes(c4.position, Math.max(4.5, c4.blastRadius || 4.5), 1.45, 2.2);
+      }
+    }
+    for (const fb of snapshot.flashbangs) {
+      if (fb.detonated && fb.detonateAge < 0.08) {
+        this.applyExplosionToSmokes(fb.position, Math.max(3.5, fb.radius * 0.75), 1.15, 1.4);
+      }
+    }
 
     // Subtle vehicle drift tire sparks, drift smoke & NOS trail glow during Hot Pursuit
     this.updateVehicleChaseFx(snapshot, safeDt, now);
@@ -490,7 +570,98 @@ export class EffectsRenderer {
     }
   }
 
-  private updateSmokeVolumes(smokes: SmokeGrenadeEvent[], now: number): void {
+  private applyBulletPartingToSmokes(p: ProjectileEvent): void {
+    if (this.smokeVisuals.size === 0) return;
+    const ax = p.origin.x;
+    const ay = p.origin.y;
+    const az = p.origin.z;
+    const abx = p.end.x - ax;
+    const aby = p.end.y - ay;
+    const abz = p.end.z - az;
+    const abLenSq = abx * abx + aby * aby + abz * abz;
+    if (abLenSq < 1e-4) return;
+
+    const partRadius = 0.88;
+    const partRadiusSq = partRadius * partRadius;
+
+    for (const vis of this.smokeVisuals.values()) {
+      if (!vis.cloudGroup.visible) continue;
+      const gx = vis.group.position.x;
+      const gy = vis.group.position.y;
+      const gz = vis.group.position.z;
+
+      for (let i = 0; i < vis.puffs.length; i++) {
+        const pf = vis.puffs[i];
+        const wx = gx + pf.obj.position.x;
+        const wy = gy + pf.obj.position.y;
+        const wz = gz + pf.obj.position.z;
+
+        const t = Math.max(
+          0,
+          Math.min(1, ((wx - ax) * abx + (wy - ay) * aby + (wz - az) * abz) / abLenSq)
+        );
+        const cx = ax + abx * t;
+        const cy = ay + aby * t;
+        const cz = az + abz * t;
+        const dx = wx - cx;
+        const dy = wy - cy;
+        const dz = wz - cz;
+        const dSq = dx * dx + dy * dy + dz * dz;
+
+        if (dSq < partRadiusSq) {
+          const dist = Math.sqrt(dSq) || 0.01;
+          const strength = Math.max(0.45, 1 - dist / partRadius);
+          pf.partDuration = 0.55;
+          pf.partTimer = Math.max(pf.partTimer, 0.55);
+          pf.partStrength = Math.max(pf.partStrength, strength * 0.85);
+          pf.pushX = (dx / dist) * 0.95;
+          pf.pushY = (dy / dist) * 0.65;
+          pf.pushZ = (dz / dist) * 0.95;
+        }
+      }
+    }
+  }
+
+  private applyExplosionToSmokes(
+    epicenter: { x: number; y: number; z: number },
+    blastRadius: number,
+    duration: number,
+    pushDist: number
+  ): void {
+    const maxRange = blastRadius + 3.8;
+    const maxRangeSq = maxRange * maxRange;
+
+    for (const vis of this.smokeVisuals.values()) {
+      if (!vis.cloudGroup.visible) continue;
+      const gx = vis.group.position.x;
+      const gy = vis.group.position.y;
+      const gz = vis.group.position.z;
+
+      for (let i = 0; i < vis.puffs.length; i++) {
+        const pf = vis.puffs[i];
+        const wx = gx + pf.obj.position.x;
+        const wy = gy + pf.obj.position.y;
+        const wz = gz + pf.obj.position.z;
+        const dx = wx - epicenter.x;
+        const dy = wy - epicenter.y;
+        const dz = wz - epicenter.z;
+        const dSq = dx * dx + dy * dy + dz * dz;
+
+        if (dSq < maxRangeSq) {
+          const dist = Math.sqrt(dSq) || 0.01;
+          const falloff = Math.max(0.35, 1 - dist / maxRange);
+          pf.partDuration = duration;
+          pf.partTimer = duration;
+          pf.partStrength = Math.min(0.96, 0.72 + falloff * 0.25);
+          pf.pushX = (dx / dist) * pushDist * falloff;
+          pf.pushY = Math.max(0.2, (dy / dist) * pushDist * 0.55 * falloff);
+          pf.pushZ = (dz / dist) * pushDist * falloff;
+        }
+      }
+    }
+  }
+
+  private updateSmokeVolumes(smokes: SmokeGrenadeEvent[], dt: number, now: number): void {
     const activeIds = new Set<string>();
 
     for (const sm of smokes) {
@@ -519,29 +690,55 @@ export class EffectsRenderer {
         const smoothExpand = 1 - Math.pow(1 - expandT, 3);
         const fadeOutStart = Math.max(0.6, dur - 2.2);
         const fadeT = age > fadeOutStart ? Math.max(0, 1 - (age - fadeOutStart) / 2.2) : 1;
-        const r = Math.max(1.5, sm.radius || 3.6);
+        const r = Math.max(1.8, sm.radius || 3.6);
 
-        // Gently billow & rotate each volumetric billboard puff inside the smoke dome
+        // Gently billow, rotate & apply reactive bullet/explosion parting to all 32 volumetric puffs
         for (let i = 0; i < vis.puffs.length; i++) {
           const pf = vis.puffs[i];
-          const swirlX = Math.sin(now * 0.65 + pf.phase) * 0.22;
-          const swirlZ = Math.cos(now * 0.58 + pf.phase * 1.3) * 0.22;
-          const driftY = Math.sin(now * 0.8 + pf.phase) * 0.14;
+          let partFactor = 0;
+          if (pf.partTimer > 0) {
+            pf.partTimer = Math.max(0, pf.partTimer - dt);
+            const norm = pf.partDuration > 0 ? pf.partTimer / pf.partDuration : 0;
+            // Fast punch open, smooth slow billow-back recovery
+            partFactor = Math.pow(norm, 0.65) * pf.partStrength;
+            if (pf.partTimer <= 0) pf.partStrength = 0;
+          }
 
-          pf.sprite.position.set(
-            (pf.ox * r + swirlX) * smoothExpand,
-            Math.max(0.35, (pf.oy * r * 0.62 + driftY) * smoothExpand + 0.25),
-            (pf.oz * r + swirlZ) * smoothExpand
+          const swirlX = Math.sin(now * 0.6 + pf.phase) * 0.2;
+          const swirlZ = Math.cos(now * 0.55 + pf.phase * 1.3) * 0.2;
+          const driftY = Math.sin(now * 0.78 + pf.phase) * 0.14;
+
+          pf.obj.position.set(
+            (pf.ox * r + swirlX) * smoothExpand + pf.pushX * partFactor,
+            Math.max(0.28, (pf.oy * r * 0.64 + driftY) * smoothExpand + 0.22 + pf.pushY * partFactor),
+            (pf.oz * r + swirlZ) * smoothExpand + pf.pushZ * partFactor
           );
-          const puffSize = r * pf.scaleMult * (0.42 + 0.58 * smoothExpand) * (1 + (1 - fadeT) * 0.25);
-          pf.sprite.scale.set(puffSize, puffSize, 1);
-          pf.sprite.material.rotation = pf.phase + now * pf.rotSpeed;
+
+          const shrink = Math.max(0.14, 1 - partFactor * 0.82);
+          if (pf.isBlob) {
+            const blobSc = r * pf.scaleMult * (0.38 + 0.62 * smoothExpand) * shrink;
+            pf.obj.scale.set(blobSc, blobSc * 0.88, blobSc);
+            pf.obj.rotation.set(
+              pf.phase + now * pf.rotSpeed * 0.5,
+              pf.phase * 1.3 + now * pf.rotSpeed,
+              0
+            );
+          } else if (pf.sprite) {
+            const puffSize =
+              r * pf.scaleMult * (0.42 + 0.58 * smoothExpand) * (1 + (1 - fadeT) * 0.25) * shrink;
+            pf.sprite.scale.set(puffSize, puffSize, 1);
+            pf.sprite.material.rotation = pf.phase + now * pf.rotSpeed;
+          }
         }
 
-        // Shade core denser than rim while fading smoothly on dissipation
-        vis.puffMats[0].opacity = 0.78 * expandT * fadeT;
-        vis.puffMats[1].opacity = 0.66 * expandT * fadeT;
-        vis.puffMats[2].opacity = 0.58 * expandT * fadeT;
+        // Dense opaque-feeling volumetric 3D blobs + soft feathered edge sprites
+        const alpha = expandT * fadeT;
+        vis.blobMats[0].opacity = 0.94 * alpha;
+        vis.blobMats[1].opacity = 0.9 * alpha;
+        vis.blobMats[2].opacity = 0.86 * alpha;
+        vis.puffMats[0].opacity = 0.72 * alpha;
+        vis.puffMats[1].opacity = 0.6 * alpha;
+        vis.puffMats[2].opacity = 0.52 * alpha;
       }
     }
 
@@ -550,6 +747,7 @@ export class EffectsRenderer {
         this.group.remove(vis.group);
         vis.canisterMat.dispose();
         for (const m of vis.puffMats) m.dispose();
+        for (const m of vis.blobMats) m.dispose();
         this.smokeVisuals.delete(id);
       }
     }
@@ -573,8 +771,15 @@ export class EffectsRenderer {
     cloudGroup.visible = false;
     group.add(cloudGroup);
 
-    // Three subtle tonal tiers (bright upper core, mid smoke, darker base) for volumetric depth
-    const tintUpper = sm.throwerFaction === 'order' ? 0xdbeafe : sm.throwerFaction === 'outlaw' ? 0xe5e7eb : 0xe2e8f0;
+    // Three ambient-lit tonal tiers for solid, thick, room-filling 3D volumetric blobs
+    const tintUpper =
+      sm.throwerFaction === 'order' ? 0xdbeafe : sm.throwerFaction === 'outlaw' ? 0xe5e7eb : 0xe2e8f0;
+    const blobMats = [
+      new THREE.MeshLambertMaterial({ color: tintUpper, transparent: true, opacity: 0 }),
+      new THREE.MeshLambertMaterial({ color: 0xb4c2d3, transparent: true, opacity: 0 }),
+      new THREE.MeshLambertMaterial({ color: 0x8695a8, transparent: true, opacity: 0 }),
+    ];
+
     const puffMats = [
       new THREE.SpriteMaterial({
         map: this.puffTex,
@@ -599,7 +804,7 @@ export class EffectsRenderer {
       }),
     ];
 
-    // Deterministic layered dome of 16 overlapping billboard puffs
+    // Deterministic dense 32-puff dome: 20 solid shaded 3D icosahedron blobs + 12 soft perimeter sprites
     let seed = 0;
     for (let i = 0; i < sm.id.length; i++) seed = (seed * 31 + sm.id.charCodeAt(i)) >>> 0;
     const rand = () => {
@@ -608,57 +813,96 @@ export class EffectsRenderer {
     };
 
     const puffs: SmokePuffDef[] = [];
-    const totalPuffs = 16;
-    for (let i = 0; i < totalPuffs; i++) {
+    const blobCount = 20;
+    const spriteCount = 12;
+
+    for (let i = 0; i < blobCount; i++) {
       let ox = 0;
-      let oy = 0.45;
+      let oy = 0.4;
       let oz = 0;
-      let scaleMult = 0.85;
+      let scaleMult = 0.55;
       let matIdx = 1;
 
-      if (i < 4) {
-        // Dense central core
-        const ang = (i / 4) * Math.PI * 2 + rand() * 0.5;
-        const dist = 0.14 + rand() * 0.16;
+      if (i < 6) {
+        // Thick opaque central core blocking sightlines completely
+        const ang = (i / 6) * Math.PI * 2 + rand() * 0.4;
+        const dist = 0.1 + rand() * 0.22;
         ox = Math.cos(ang) * dist;
         oz = Math.sin(ang) * dist;
-        oy = 0.35 + rand() * 0.45;
-        scaleMult = 1.05 + rand() * 0.2;
+        oy = 0.28 + rand() * 0.45;
+        scaleMult = 0.62 + rand() * 0.18;
         matIdx = 0;
-      } else if (i < 12) {
-        // Outer ground-hugging perimeter ring blocking LOS
-        const ang = ((i - 4) / 8) * Math.PI * 2 + (rand() - 0.5) * 0.25;
-        const dist = 0.48 + rand() * 0.24;
+      } else if (i < 15) {
+        // Dense lower/mid wall ring
+        const ang = ((i - 6) / 9) * Math.PI * 2 + (rand() - 0.5) * 0.25;
+        const dist = 0.44 + rand() * 0.24;
         ox = Math.cos(ang) * dist;
         oz = Math.sin(ang) * dist;
-        oy = 0.2 + rand() * 0.32;
-        scaleMult = 0.86 + rand() * 0.24;
+        oy = 0.16 + rand() * 0.34;
+        scaleMult = 0.54 + rand() * 0.18;
         matIdx = i % 2 === 0 ? 1 : 2;
       } else {
-        // Upper billowing crown puffs
-        const ang = ((i - 12) / 4) * Math.PI * 2 + rand() * 0.6;
-        const dist = 0.25 + rand() * 0.24;
+        // Billowing upper volumetric crown
+        const ang = ((i - 15) / 5) * Math.PI * 2 + rand() * 0.5;
+        const dist = 0.2 + rand() * 0.28;
         ox = Math.cos(ang) * dist;
         oz = Math.sin(ang) * dist;
-        oy = 0.72 + rand() * 0.28;
-        scaleMult = 0.8 + rand() * 0.22;
+        oy = 0.68 + rand() * 0.28;
+        scaleMult = 0.52 + rand() * 0.16;
         matIdx = 0;
       }
+
+      const blob = new THREE.Mesh(this.smokeBlobGeo, blobMats[matIdx]);
+      cloudGroup.add(blob);
+      puffs.push({
+        obj: blob,
+        isBlob: true,
+        ox,
+        oy,
+        oz,
+        scaleMult,
+        phase: rand() * Math.PI * 2,
+        rotSpeed: (rand() > 0.5 ? 1 : -1) * (0.2 + rand() * 0.3),
+        partTimer: 0,
+        partDuration: 0.55,
+        partStrength: 0,
+        pushX: 0,
+        pushY: 0,
+        pushZ: 0,
+      });
+    }
+
+    for (let i = 0; i < spriteCount; i++) {
+      const ang = (i / spriteCount) * Math.PI * 2 + (rand() - 0.5) * 0.3;
+      const dist = 0.55 + rand() * 0.26;
+      const ox = Math.cos(ang) * dist;
+      const oz = Math.sin(ang) * dist;
+      const oy = 0.22 + rand() * 0.55;
+      const scaleMult = 0.85 + rand() * 0.25;
+      const matIdx = i % 3;
 
       const sprite = new THREE.Sprite(puffMats[matIdx]);
       cloudGroup.add(sprite);
       puffs.push({
+        obj: sprite,
         sprite,
+        isBlob: false,
         ox,
         oy,
         oz,
         scaleMult,
         phase: rand() * Math.PI * 2,
         rotSpeed: (rand() > 0.5 ? 1 : -1) * (0.14 + rand() * 0.2),
+        partTimer: 0,
+        partDuration: 0.55,
+        partStrength: 0,
+        pushX: 0,
+        pushY: 0,
+        pushZ: 0,
       });
     }
 
-    return { group, canister, canisterMat, cloudGroup, puffs, puffMats };
+    return { group, canister, canisterMat, cloudGroup, puffs, puffMats, blobMats };
   }
 
   private spawnMuzzleBurst(p: ProjectileEvent, weaponId: WeaponId, now: number): void {
@@ -982,6 +1226,9 @@ export class EffectsRenderer {
       );
     }
 
+    // Pooled bullet-impact scorch/hole decal snapped flush to wall/cover/floor (64-slot ring buffer)
+    this.spawnBulletDecal(p, weaponId);
+
     // Concrete/plaster impact dust puffs (1 per shotgun pellet, 2-3 for rifles/snipers)
     const puffCount = weaponId === 'shotgun' ? 1 : weaponId === 'sniper' ? 3 : 2;
     const dustBaseSize = weaponId === 'sniper' ? 0.34 : 0.22;
@@ -1076,23 +1323,70 @@ export class EffectsRenderer {
             now
           );
         }
-        // Subtle billowing tire-smoke puff during hard drifts
-        if (Math.random() < 0.55) {
-          const side = Math.random() > 0.5 ? 1 : -1;
-          const wx = v.position.x - fwdX * (rearDist * 0.9) + rightX * (halfTrack * side);
-          const wz = v.position.z - fwdZ * (rearDist * 0.9) + rightZ * (halfTrack * side);
-          this.spawnDustPuff(
-            wx,
-            0.22,
-            wz,
-            -fwdX * 1.2 + rightX * side * 0.8,
-            0.55,
-            -fwdZ * 1.2 + rightZ * side * 0.8,
-            0xdbeafe,
-            0.45,
-            1.65,
-            0.34,
-            0.42,
+        // Bright billowing dual-wheel tire smoke puffs during hard drifts
+        for (const side of [-1, 1]) {
+          if (Math.random() < 0.72) {
+            const wx = v.position.x - fwdX * (rearDist * 0.9) + rightX * (halfTrack * side);
+            const wz = v.position.z - fwdZ * (rearDist * 0.9) + rightZ * (halfTrack * side);
+            this.spawnDustPuff(
+              wx,
+              0.24,
+              wz,
+              -fwdX * 1.4 + rightX * side * 0.95,
+              0.68,
+              -fwdZ * 1.4 + rightZ * side * 0.95,
+              0xe2e8f0,
+              0.55,
+              2.15,
+              0.46,
+              0.52,
+              now
+            );
+          }
+        }
+      }
+
+      // Metallic spark showers on highway guardrail scrapes!
+      if (shouldEmit && Math.abs(v.position.x) > 19.3 && Math.abs(v.speed) > 8 && this.sparks.length < 155) {
+        const wallSign = v.position.x > 0 ? 1 : -1;
+        const sx = v.position.x + wallSign * (v.width * 0.52);
+        const sz = v.position.z;
+        for (let i = 0; i < 4; i++) {
+          this.spawnSparkChip(
+            sx,
+            0.48 + Math.random() * 0.35,
+            sz + (Math.random() - 0.5) * 1.4,
+            -wallSign * (1.2 + Math.random() * 2.2) - fwdX * (3.5 + Math.random() * 3.0),
+            1.0 + Math.random() * 2.0,
+            -fwdZ * (3.5 + Math.random() * 3.0) + (Math.random() - 0.5) * 1.5,
+            10.5,
+            i === 0 ? 0xffffff : i % 2 === 0 ? 0xfef08a : 0xf97316,
+            1.25,
+            0.16 + Math.random() * 0.08,
+            now
+          );
+        }
+      }
+
+      // Metallic collision / PIT ram spark burst on sudden speed drop or impact flash
+      const prevSpd = this.prevVehicleSpeeds.get(v.id) ?? v.speed;
+      const spdDrop = Math.abs(prevSpd - v.speed);
+      this.prevVehicleSpeeds.set(v.id, v.speed);
+      if ((spdDrop > 5.5 || (v.hitFlashTimer > 0.07 && shouldEmit)) && this.sparks.length < 155) {
+        for (let i = 0; i < 8; i++) {
+          const ang = (i / 8) * Math.PI * 2 + Math.random() * 0.4;
+          const spd = 2.8 + Math.random() * 4.2;
+          this.spawnSparkChip(
+            v.position.x + Math.cos(ang) * (v.width * 0.45),
+            0.65 + Math.random() * 0.4,
+            v.position.z + Math.sin(ang) * (v.length * 0.35),
+            Math.cos(ang) * spd - fwdX * 2.2,
+            1.6 + Math.random() * 2.6,
+            Math.sin(ang) * spd - fwdZ * 2.2,
+            11.0,
+            i % 3 === 0 ? 0xffffff : 0xfbbf24,
+            1.35,
+            0.2 + Math.random() * 0.1,
             now
           );
         }
@@ -1102,6 +1396,41 @@ export class EffectsRenderer {
     if (!anyBoosting) {
       this.nosLight.intensity = 0;
     }
+  }
+
+  private spawnBulletDecal(p: ProjectileEvent, weaponId: WeaponId): void {
+    const MAX_DECALS = 64;
+    let mesh = this.bulletDecals[this.bulletDecalCursor];
+    if (!mesh) {
+      mesh = new THREE.Mesh(this.bulletDecalGeo, this.bulletDecalMat);
+      this.group.add(mesh);
+      this.bulletDecals[this.bulletDecalCursor] = mesh;
+    }
+    this.bulletDecalCursor = (this.bulletDecalCursor + 1) % MAX_DECALS;
+
+    // Snap decal normal to dominant incoming axis (all CQB walls/cover/floors are axis-aligned)
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    if (p.end.y <= 0.08) {
+      ny = 1;
+    } else if (Math.abs(this.tmpDir.x) >= Math.abs(this.tmpDir.z)) {
+      nx = this.tmpDir.x >= 0 ? 1 : -1;
+    } else {
+      nz = this.tmpDir.z >= 0 ? 1 : -1;
+    }
+
+    mesh.position.set(p.end.x + nx * 0.016, Math.max(0.02, p.end.y + ny * 0.016), p.end.z + nz * 0.016);
+    mesh.lookAt(mesh.position.x + nx, mesh.position.y + ny, mesh.position.z + nz);
+    mesh.rotateZ(Math.random() * Math.PI * 2);
+
+    const scale =
+      weaponId === 'sniper' || weaponId === 'deagle'
+        ? 1.45
+        : weaponId === 'lmg' || weaponId === 'shotgun'
+          ? 1.25
+          : 0.92;
+    mesh.scale.setScalar(scale);
   }
 
   private spawnSparkChip(
@@ -1307,6 +1636,12 @@ export class EffectsRenderer {
     }
     this.dustPuffs.length = 0;
 
+    for (const dec of this.bulletDecals) {
+      this.group.remove(dec);
+    }
+    this.bulletDecals.length = 0;
+    this.prevVehicleSpeeds.clear();
+
     for (const m of this.flashMeshes.values()) {
       this.group.remove(m);
       (m.material as THREE.Material).dispose();
@@ -1317,6 +1652,7 @@ export class EffectsRenderer {
       this.group.remove(vis.group);
       vis.canisterMat.dispose();
       for (const m of vis.puffMats) m.dispose();
+      for (const m of vis.blobMats) m.dispose();
     }
     this.smokeVisuals.clear();
 
@@ -1342,11 +1678,15 @@ export class EffectsRenderer {
     this.sparkGeo.dispose();
     this.canisterGeo.dispose();
     this.flashSphereGeo.dispose();
+    this.smokeBlobGeo.dispose();
     this.shockRingGeo.dispose();
+    this.bulletDecalGeo.dispose();
     this.casingGeo.dispose();
     this.muzzlePlaneGeo.dispose();
     this.puffTex.dispose();
     this.muzzleStarTex.dispose();
+    this.bulletHoleTex.dispose();
+    this.bulletDecalMat.dispose();
     this.brassCasingMat.dispose();
     this.shotgunShellMat.dispose();
   }

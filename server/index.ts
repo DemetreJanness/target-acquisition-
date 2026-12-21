@@ -12,6 +12,7 @@ import {
 } from '../src/sim/collision';
 import { FIXED_DT, TacticalSimulation } from '../src/sim/gameLoop';
 import { getScenario } from '../src/sim/scenarios';
+import { applySecondaryVehicleInput } from '../src/sim/vehicles';
 import { getWeapon } from '../src/sim/weapons';
 import type {
   CameraMode,
@@ -76,6 +77,7 @@ interface ConnectedClient {
   accountSub: string | null; // null = ephemeral Guest (saves NOTHING)
   roomId: string | null;
   assignedUnitId: string | null;
+  assignedVehicleId: string | null;
   faction: Faction;
   preferredFaction: 'order' | 'outlaw' | null;
   isSpectator: boolean;
@@ -467,6 +469,7 @@ function removeClientFromCurrentRoom(client: ConnectedClient): void {
   }
   client.roomId = null;
   client.assignedUnitId = null;
+  client.assignedVehicleId = null;
   client.preferredFaction = null;
   client.isSpectator = true;
   client.voiceSpeaking = false;
@@ -518,6 +521,95 @@ function clearEdgeTriggeredIntents(intent: InputIntent): void {
   intent.c4Pressed = false;
   intent.jumpPressed = false;
   intent.crouchJustPressed = false;
+}
+
+function syncAndStepSecondaryChaseVehicles(
+  room: GameRoom,
+  primaryClient: ConnectedClient | null,
+  dt: number
+): void {
+  const snap = room.sim.getSnapshot();
+  if (!snap.chase.active) {
+    for (const c of room.clients.values()) {
+      c.assignedVehicleId = null;
+    }
+    return;
+  }
+
+  const primaryVehId = snap.chase.playerVehicleId ?? 'veh_getaway';
+  if (primaryClient) {
+    primaryClient.assignedVehicleId = primaryVehId;
+  }
+
+  const claimed = new Set<string>([primaryVehId]);
+
+  // Preserve valid existing vehicle assignments for secondary human players
+  for (const c of room.clients.values()) {
+    if (c === primaryClient || c.isSpectator || !c.assignedUnitId) {
+      if (c !== primaryClient) c.assignedVehicleId = null;
+      continue;
+    }
+    if (c.assignedVehicleId) {
+      const existing = snap.chase.vehicles.find(
+        (v) => v.id === c.assignedVehicleId && v.alive && !claimed.has(v.id)
+      );
+      if (existing) {
+        claimed.add(existing.id);
+      } else {
+        c.assignedVehicleId = null;
+      }
+    }
+  }
+
+  // Assign opposing-team pursuit cars to any unassigned secondary human drivers:
+  // Enforcers ('order') -> available Police Interceptors; Rats ('outlaw') -> Getaway Car if free
+  for (const c of room.clients.values()) {
+    if (c === primaryClient || c.isSpectator || !c.assignedUnitId || c.assignedVehicleId) continue;
+
+    if (c.faction === 'order') {
+      const freeInterceptor = snap.chase.vehicles.find(
+        (v) => v.kind === 'interceptor' && v.alive && !claimed.has(v.id)
+      );
+      if (freeInterceptor) {
+        c.assignedVehicleId = freeInterceptor.id;
+        claimed.add(freeInterceptor.id);
+      }
+    } else if (c.faction === 'outlaw') {
+      const freeGetaway = snap.chase.vehicles.find(
+        (v) => v.kind === 'getaway_van' && v.alive && !claimed.has(v.id)
+      );
+      if (freeGetaway) {
+        c.assignedVehicleId = freeGetaway.id;
+        claimed.add(freeGetaway.id);
+      }
+    }
+  }
+
+  // Step secondary human drivers BEFORE sim.step so stepGetawayChase honors humanDriverUnitId
+  for (const c of room.clients.values()) {
+    if (c === primaryClient || c.isSpectator || !c.assignedUnitId || !c.assignedVehicleId) continue;
+
+    applySecondaryVehicleInput(
+      snap.chase,
+      room.sim.map,
+      c.assignedUnitId,
+      c.assignedVehicleId,
+      c.latestIntent,
+      dt
+    );
+
+    // Keep secondary driver's unit position/yaw synced with their vehicle for spatial voice & avatars
+    const veh = snap.chase.vehicles.find((v) => v.id === c.assignedVehicleId);
+    const unit = snap.units.find((u) => u.id === c.assignedUnitId);
+    if (veh && unit) {
+      unit.position.x = veh.position.x;
+      unit.position.y = veh.position.y;
+      unit.position.z = veh.position.z;
+      unit.yaw = veh.yaw;
+    }
+
+    clearEdgeTriggeredIntents(c.latestIntent);
+  }
 }
 
 function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, dt: number): void {
@@ -1346,6 +1438,7 @@ wss.on('connection', (ws) => {
     accountSub: null, // Ephemeral Guest by default until authenticated
     roomId: null,
     assignedUnitId: null,
+    assignedVehicleId: null,
     faction: 'neutral',
     preferredFaction: null,
     isSpectator: true,
@@ -1552,6 +1645,9 @@ const tickInterval = setInterval(() => {
         }
       }
 
+      // Step secondary human pursuit drivers BEFORE room.sim.step so AI yields control of their cars
+      syncAndStepSecondaryChaseVehicles(room, primaryClient, FIXED_DT);
+
       const intent = primaryClient ? primaryClient.latestIntent : EMPTY_INTENT;
       const mode: CameraMode = primaryClient ? primaryClient.mode : 'topdown';
       room.sim.step(intent, mode);
@@ -1560,9 +1656,12 @@ const tickInterval = setInterval(() => {
         clearEdgeTriggeredIntents(primaryClient.latestIntent);
       }
 
-      for (const c of room.clients.values()) {
-        if (c !== primaryClient && !c.isSpectator) {
-          applySecondaryCommanderInput(room, c, FIXED_DT);
+      const postSnap = room.sim.getSnapshot();
+      if (!postSnap.chase.active) {
+        for (const c of room.clients.values()) {
+          if (c !== primaryClient && !c.isSpectator) {
+            applySecondaryCommanderInput(room, c, FIXED_DT);
+          }
         }
       }
 
