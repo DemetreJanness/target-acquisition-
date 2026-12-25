@@ -17,7 +17,7 @@ import { getRecentRadioCallouts } from '../sim/ai';
 import type { TacticalSimulation } from '../sim/gameLoop';
 import { MAP_CATALOG } from '../sim/modularMap';
 import { getScenario } from '../sim/scenarios';
-import type { CameraMode, Faction, MatchSnapshot, ScenarioId } from '../sim/types';
+import type { AttachmentKind, CameraMode, Faction, MatchSnapshot, ScenarioId } from '../sim/types';
 import { getWeapon, WEAPON_LIST, type WeaponId } from '../sim/weapons';
 import { getIconSvg, getWeaponSilhouetteSvg } from './uiIcons';
 
@@ -51,6 +51,8 @@ export interface HudCallbacks {
   onGetInviteLink: (roomId?: string | null) => string;
   onBuyWeapon: (id: WeaponId) => void;
   onBuyGear: (kind: 'armor' | 'flashbang' | 'smoke' | 'c4') => void;
+  onToggleAttachment: (kind: AttachmentKind) => void;
+  onToggleRecon: () => void;
   onSelectUnits: (mode: 'all' | 'mate1' | 'mate2' | 'unit', unitId?: string) => void;
   onGoCode: () => void;
   onRegroup: () => void;
@@ -113,6 +115,9 @@ export class TacticalHUD {
   private lastCaptainOrderSig = '';
   private lastRadialSig = '';
   private lastCommsSig = '';
+  private lastCtxControlsSig = '';
+  private lastReconSig = '';
+  private lastKillCamSig = '';
   private lastRoleKey = '';
   private roleBannerUntilMs = 0;
   private chatOpen = false;
@@ -138,6 +143,9 @@ export class TacticalHUD {
   private readonly radialEl: HTMLDivElement;
   private readonly commsDockEl: HTMLDivElement;
   private readonly roleBannerEl: HTMLDivElement;
+  private readonly ctxControlsEl: HTMLDivElement;
+  private readonly reconOverlayEl: HTMLDivElement;
+  private readonly killCamEl: HTMLDivElement;
   private readonly fpsLayerEl: HTMLDivElement;
   private readonly awpScopeEl: HTMLDivElement;
   private readonly topDownBarEl: HTMLDivElement;
@@ -263,6 +271,21 @@ export class TacticalHUD {
     this.roleBannerEl = document.createElement('div');
     this.roleBannerEl.className = 'aaa-role-banner hidden';
     this.root.appendChild(this.roleBannerEl);
+
+    // 2j. Smart Contextual Controls Strip (shows only 4-5 relevant keycaps)
+    this.ctxControlsEl = document.createElement('div');
+    this.ctxControlsEl.className = 'aaa-ctx-controls';
+    this.root.appendChild(this.ctxControlsEl);
+
+    // 2k. Live Recon Drone / CCTV Scanline Overlay
+    this.reconOverlayEl = document.createElement('div');
+    this.reconOverlayEl.className = 'aaa-recon-overlay hidden';
+    this.root.appendChild(this.reconOverlayEl);
+
+    // 2l. Cinematic Final Kill Cam Letterbox Overlay
+    this.killCamEl = document.createElement('div');
+    this.killCamEl.className = 'aaa-killcam-overlay hidden';
+    this.root.appendChild(this.killCamEl);
 
     // 3. Top-right Kill Feed
     this.killFeedEl = document.createElement('div');
@@ -856,8 +879,10 @@ export class TacticalHUD {
     this.renderScoreboard(snapshot, netState);
     this.renderRoleBanner(snapshot);
     this.renderPlanningBar(snapshot);
+    this.renderReconOverlay(snapshot);
     this.renderCaptainOrderBanner(snapshot);
     this.renderSquadRoster(snapshot, mode);
+    this.renderContextualControls(snapshot, mode);
     if (this.settings.showMinimap) {
       this.renderMinimap(snapshot);
     }
@@ -882,6 +907,7 @@ export class TacticalHUD {
       }
     }
 
+    this.renderFinalKillCam(snapshot);
     this.renderRoundEnd(snapshot);
     this.renderChaseHud(snapshot, chaseCamMode);
 
@@ -1064,9 +1090,19 @@ export class TacticalHUD {
     const humans = snapshot.humanPlayerIds.length || 1;
     const readyCount = snapshot.readyPlayerIds.length;
     const amReady = snapshot.readyPlayerIds.includes(snapshot.commanderId);
-    const sig = `${tStr}|${readyCount}/${humans}|${amReady}|${snapshot.playerFaction}`;
+    const reconActive = Boolean(snapshot.reconState?.active);
+    const sig = `${tStr}|${readyCount}/${humans}|${amReady}|${snapshot.playerFaction}|${reconActive}`;
     if (sig === this.lastPlanningSig) return;
     this.lastPlanningSig = sig;
+
+    const reconLabel =
+      snapshot.playerFaction === 'order'
+        ? reconActive
+          ? 'EXIT CCTV [V]'
+          : 'VIEW CCTV FEEDS [V]'
+        : reconActive
+          ? 'EXIT DRONE [V]'
+          : 'LAUNCH RECON DRONE [V]';
 
     this.planningBarEl.innerHTML = `
       <div class="aaa-plan-top">
@@ -1075,8 +1111,11 @@ export class TacticalHUD {
         <span class="aaa-plan-ready-count">READY: ${readyCount} / ${humans}</span>
       </div>
       <div class="aaa-plan-actions">
-        <button class="aaa-ready-btn ${amReady ? 'is-ready' : ''}" data-plan="ready">
+        <button class="aaa-ready-btn ${amReady ? 'is-ready' : ''}" data-plan="ready" data-tooltip="Mark ready to start round immediately">
           ${amReady ? '✓ READY — WAITING [F4]' : '✓ READY UP [F4]'}
+        </button>
+        <button class="aaa-plan-team-btn ${reconActive ? 'order active' : ''}" data-plan="recon" data-tooltip="Scout enemies before the round starts">
+          ${getIconSvg('radar', 12)} ${reconLabel}
         </button>
         <button class="aaa-plan-team-btn order ${snapshot.playerFaction === 'order' ? 'active' : ''}" data-plan-team="order">
           ${getIconSvg('enforcerShield', 12)} ENFORCERS
@@ -1085,12 +1124,16 @@ export class TacticalHUD {
           ${getIconSvg('ratEmblem', 12)} RATS
         </button>
       </div>
-      <div class="aaa-plan-hint">Plan routes [Tab] • Buy gear [U] • Talk to team [I/O/Enter] • Ready up to breach!</div>
+      <div class="aaa-plan-hint">Plan routes [Tab] • Recon [V] • Buy gear [U] • Ready up [F4] to breach!</div>
     `;
 
     this.planningBarEl.querySelector('[data-plan="ready"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.callbacks.onReadyUp(!amReady);
+    });
+    this.planningBarEl.querySelector('[data-plan="recon"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onToggleRecon();
     });
     this.planningBarEl.querySelectorAll('[data-plan-team]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -1101,6 +1144,121 @@ export class TacticalHUD {
         }
       });
     });
+  }
+
+  private renderReconOverlay(snapshot: MatchSnapshot): void {
+    const rs = snapshot.reconState;
+    if (!rs || !rs.active || snapshot.phase !== 'planning') {
+      if (!this.reconOverlayEl.classList.contains('hidden')) {
+        this.reconOverlayEl.classList.add('hidden');
+        this.lastReconSig = '';
+      }
+      return;
+    }
+    this.reconOverlayEl.classList.remove('hidden');
+    const sig = `${rs.mode}|${rs.activeCamIdx}|${rs.taggedUnitIds.length}`;
+    if (sig === this.lastReconSig) return;
+    this.lastReconSig = sig;
+
+    const text =
+      rs.mode === 'cctv'
+        ? `LIVE CCTV FEED #${rs.activeCamIdx + 1} • [Q]/[E] CYCLE CAM • [V] EXIT • TAGGED: ${rs.taggedUnitIds.length}`
+        : `RECON DRONE LIVE • WASD DRIVE • [V] EXIT • HOSTILES TAGGED: ${rs.taggedUnitIds.length}`;
+    this.reconOverlayEl.innerHTML = `<div class="aaa-recon-badge">${getIconSvg('radar', 13)} <span>${text}</span></div>`;
+  }
+
+  private renderContextualControls(snapshot: MatchSnapshot, mode: CameraMode): void {
+    if (snapshot.roundOver) {
+      this.ctxControlsEl.classList.add('hidden');
+      return;
+    }
+    this.ctxControlsEl.classList.remove('hidden');
+    const rs = snapshot.reconState;
+    let items: Array<[string, string]>;
+    if (rs?.active && snapshot.phase === 'planning') {
+      items =
+        rs.mode === 'cctv'
+          ? [
+              ['Q/E', 'Cycle Cam'],
+              ['V', 'Exit CCTV'],
+              ['F4', 'Ready Up'],
+            ]
+          : [
+              ['WASD', 'Drive Drone'],
+              ['V', 'Exit Drone'],
+              ['F4', 'Ready Up'],
+            ];
+    } else if (snapshot.phase === 'planning') {
+      items = [
+        ['F4', 'Ready'],
+        ['Tab', 'Plan'],
+        ['V', snapshot.playerFaction === 'order' ? 'CCTV' : 'Drone'],
+        ['U', 'Buy'],
+        ['O', 'Voice'],
+      ];
+    } else if (snapshot.chase.active) {
+      items = [
+        ['Shift', 'NOS'],
+        ['Space', 'Drift'],
+        ['F', snapshot.chase.countermeasureLabel ?? 'Countermeasure'],
+        ['C', 'Cam'],
+        ['V', 'Gunner'],
+      ];
+    } else if (mode === 'topdown') {
+      items = [
+        ['LMB', 'Select'],
+        ['RMB', 'Move/Stack'],
+        ['G', 'Go-Code'],
+        ['Alt', 'Ping'],
+        ['Tab', 'FPS'],
+      ];
+    } else {
+      items = [
+        ['RMB', 'Zoom'],
+        ['F', 'Hold Wheel'],
+        ['Alt', 'Ping'],
+        ['H', 'Smoke'],
+        ['4', 'C4'],
+        ['N', 'Light'],
+      ];
+    }
+
+    const sig = items.map(([k, v]) => `${k}:${v}`).join('|');
+    if (sig === this.lastCtxControlsSig) return;
+    this.lastCtxControlsSig = sig;
+
+    this.ctxControlsEl.innerHTML = items
+      .map(
+        ([k, v]) =>
+          `<span class="aaa-ctx-item"><span class="aaa-keycap">${this.escapeHtml(k)}</span><span>${this.escapeHtml(v)}</span></span>`
+      )
+      .join('');
+  }
+
+  private renderFinalKillCam(snapshot: MatchSnapshot): void {
+    const fk = snapshot.finalKillReplay;
+    if (!fk || !fk.active) {
+      if (!this.killCamEl.classList.contains('hidden')) {
+        this.killCamEl.classList.add('hidden');
+        this.lastKillCamSig = '';
+      }
+      return;
+    }
+    this.killCamEl.classList.remove('hidden');
+    const secStr = fk.timer.toFixed(1);
+    const sig = `${fk.shooterCallsign}|${fk.targetCallsign}|${fk.weaponName}|${secStr}`;
+    if (sig === this.lastKillCamSig) return;
+    this.lastKillCamSig = sig;
+
+    this.killCamEl.innerHTML = `
+      <div class="aaa-killcam-bar">
+        <span class="aaa-killcam-kicker">★ FINAL KILL CAM</span>
+        <span class="aaa-killcam-title">${this.escapeHtml(fk.shooterCallsign)} eliminated ${this.escapeHtml(fk.targetCallsign)} • ${this.escapeHtml(fk.weaponName)}${fk.headshot ? ' [HEADSHOT]' : ''}</span>
+      </div>
+      <div class="aaa-killcam-bar bottom">
+        <span class="aaa-killcam-sub">${this.escapeHtml(fk.reason)} • MATCH SUMMARY IN ${secStr}s</span>
+      </div>
+    `;
   }
 
   private renderCaptainOrderBanner(snapshot: MatchSnapshot): void {
@@ -2170,6 +2328,23 @@ export class TacticalHUD {
       }
     }
 
+    // Floating 3D Tactical Ping Labels (ENEMY / BREACH / WATCH)
+    if (snapshot.pings && snapshot.pings.length > 0) {
+      for (const ping of snapshot.pings) {
+        const p = project(ping.position.x, ping.position.y + 0.85, ping.position.z);
+        if (!p.visible) continue;
+        const lbl =
+          ping.kind === 'enemy'
+            ? `⚠ ENEMY • ${ping.issuerCallsign}`
+            : ping.kind === 'breach'
+              ? `⚡ BREACH • ${ping.issuerCallsign}`
+              : `◎ WATCH • ${ping.issuerCallsign}`;
+        fragments.push(
+          `<div class="aaa-ping-tag ${ping.kind}" style="left:${p.sx.toFixed(1)}px;top:${p.sy.toFixed(1)}px">${this.escapeHtml(lbl)}</div>`
+        );
+      }
+    }
+
     // Floating damage numbers in BOTH modes
     for (const dmg of snapshot.recentDamage) {
       const age = snapshot.timeSeconds - dmg.timestamp;
@@ -2355,7 +2530,9 @@ export class TacticalHUD {
 
   private renderBuyMenu(snapshot: MatchSnapshot): void {
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
-    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.ownedWeapons.join(',')}|${snapshot.activePerkLabel ?? ''}`;
+    const atts = snapshot.playerAttachments ?? { suppressor: false, extendedMag: false, flashlight: false };
+    const unlockedAtts = snapshot.unlockedAttachments ?? [];
+    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.ownedWeapons.join(',')}|${snapshot.activePerkLabel ?? ''}|${atts.suppressor}:${atts.extendedMag}:${atts.flashlight}|${unlockedAtts.join(',')}`;
     if (sig === this.lastBuyMenuSig) return;
     this.lastBuyMenuSig = sig;
     const perkLabel = snapshot.activePerkLabel ?? 'CLEAN RECORD';
@@ -2409,10 +2586,23 @@ export class TacticalHUD {
         </div>
 
         <div class="buy-gear-row" style="flex-wrap:wrap;">
-          <button class="re-btn primary" data-buy-gear="armor">BUY KEVLAR (+50 AP) — $650 (${cmd ? Math.ceil(cmd.armor) : 0})</button>
-          <button class="re-btn emerald" data-buy-gear="flashbang">BUY FLASH x2 — $300 (${cmd?.flashbangs ?? 0}/4)</button>
-          <button class="re-btn" data-buy-gear="smoke">BUY SMOKE x2 — $250 (${snapshot.playerSmokes}/4)</button>
-          <button class="re-btn" data-buy-gear="c4" style="border-color:#f97316;color:#fed7aa;">BUY C4 CHARGE [4] — $350 (${snapshot.playerC4 ?? 0}/2)</button>
+          <button class="re-btn primary" data-buy-gear="armor" data-tooltip="Absorbs 45% of body damage">BUY KEVLAR (+50 AP) — $650 (${cmd ? Math.ceil(cmd.armor) : 0})</button>
+          <button class="re-btn emerald" data-buy-gear="flashbang" data-tooltip="Blinds nearby enemies for 2.4s">BUY FLASH x2 — $300 (${cmd?.flashbangs ?? 0}/4)</button>
+          <button class="re-btn" data-buy-gear="smoke" data-tooltip="Volumetric smoke cloud blocking AI &amp; camera sightlines">BUY SMOKE x2 — $250 (${snapshot.playerSmokes}/4)</button>
+          <button class="re-btn" data-buy-gear="c4" data-tooltip="1.4s blast charge shattering doors/walls &amp; stunning far side" style="border-color:#f97316;color:#fed7aa;">BUY C4 CHARGE [4] — $350 (${snapshot.playerC4 ?? 0}/2)</button>
+        </div>
+
+        <div class="aaa-att-row">
+          <span class="aaa-att-label">ATTACHMENTS:</span>
+          <button class="aaa-att-btn ${atts.suppressor ? 'active' : ''}" data-buy-att="suppressor" data-tooltip="60% quieter shots &amp; tighter recoil ($200 unlock, free toggle)">
+            ${atts.suppressor ? '✓ ' : ''}SUPPRESSOR ${unlockedAtts.includes('suppressor') ? (atts.suppressor ? '[ON]' : '[OFF]') : '($200)'}
+          </button>
+          <button class="aaa-att-btn ${atts.extendedMag ? 'active' : ''}" data-buy-att="extendedMag" data-tooltip="+40% magazine &amp; reserve ammo capacity ($200 unlock, free toggle)">
+            ${atts.extendedMag ? '✓ ' : ''}EXTENDED MAG ${unlockedAtts.includes('extendedMag') ? (atts.extendedMag ? '[ON]' : '[OFF]') : '($200)'}
+          </button>
+          <button class="aaa-att-btn ${atts.flashlight ? 'active' : ''}" data-buy-att="flashlight" data-tooltip="3D tactical barrel spotlight for dark rooms — quick toggle [N]">
+            ${atts.flashlight ? '✓ ' : ''}FLASHLIGHT [N] ${unlockedAtts.includes('flashlight') ? (atts.flashlight ? '[ON]' : '[OFF]') : '($200)'}
+          </button>
         </div>
         <div class="t-log" style="margin-top:10px;">
           EARN CASH: Kill +$300 (+$150 HS) • Vault Bag +$500 • Takedown +$400 • Near Miss +$100 • Secure Normie +$250 • Camera/Laser +$150 • Round Win +$1,500 • Fine for shooting Normies -$500
@@ -2437,10 +2627,17 @@ export class TacticalHUD {
         this.lastBuyMenuSig = '';
       })
     );
+    this.buyMenuEl.querySelectorAll('[data-buy-att]').forEach((el) =>
+      el.addEventListener('click', () => {
+        const a = (el as HTMLElement).dataset.buyAtt as AttachmentKind;
+        this.callbacks.onToggleAttachment(a);
+        this.lastBuyMenuSig = '';
+      })
+    );
   }
 
   private renderRoundEnd(snapshot: MatchSnapshot): void {
-    if (!snapshot.roundOver) {
+    if (!snapshot.roundOver || snapshot.finalKillReplay?.active) {
       this.roundEndEl.classList.add('hidden');
       this.lastRoundOverSig = '';
       return;

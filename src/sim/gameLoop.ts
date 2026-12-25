@@ -32,6 +32,7 @@ import { getWeapon, type WeaponId } from './weapons';
 import type {
   AABB,
   AITrait,
+  AttachmentKind,
   AudioEvent,
   BombState,
   C4ChargeEvent,
@@ -40,6 +41,7 @@ import type {
   DamageNumberEvent,
   DoorState,
   Faction,
+  FinalKillReplay,
   FlashbangEvent,
   GetawayEventPayload,
   HostageStats,
@@ -52,6 +54,7 @@ import type {
   MatchSnapshot,
   ObjectiveState,
   ProjectileEvent,
+  ReconState,
   RosterByTeam,
   RoundSummary,
   ScenarioConfig,
@@ -60,11 +63,13 @@ import type {
   ShatterEvent,
   SmokeGrenadeEvent,
   SquadState,
+  TacticalPing,
   TeamCaptains,
   TeamRosterEntry,
   UnitState,
   Vec2,
   Vec3,
+  WeaponAttachments,
 } from './types';
 
 export const FIXED_DT = 1 / 60;
@@ -159,6 +164,30 @@ export class TacticalSimulation {
   private playerCash = 1600; // Starting CS economy bank so players can buy immediately or save for AWP!
   private ownedWeapons: WeaponId[] = ['pistol', 'carbine'];
   private equippedWeaponId: WeaponId = 'carbine';
+  private playerAttachments: WeaponAttachments = {
+    suppressor: false,
+    extendedMag: false,
+    flashlight: false,
+  };
+  private unlockedAttachments: AttachmentKind[] = [];
+  private pings: TacticalPing[] = [];
+  private reconState: ReconState = {
+    active: false,
+    mode: 'drone',
+    dronePos: { x: 0, y: 0.25, z: 14 },
+    droneYaw: 0,
+    activeCamIdx: 0,
+    taggedUnitIds: [],
+  };
+  private finalKillReplay: FinalKillReplay | null = null;
+  private lastCombatKill: {
+    shooterPos: Vec3;
+    targetPos: Vec3;
+    shooterCallsign: string;
+    targetCallsign: string;
+    weaponName: string;
+    headshot: boolean;
+  } | null = null;
   private alarmBeepAccum = 0;
   private playerHitMarker = { active: false, killed: false, headshot: false, timer: 0 };
   private lastDamageFrom: Vec2 | null = null;
@@ -251,6 +280,9 @@ export class TacticalSimulation {
     this.smokes = [];
     this.c4Events = [];
     this.shatterEvents = [];
+    this.pings = [];
+    this.finalKillReplay = null;
+    this.lastCombatKill = null;
     this.bombBeepAccum = 0;
     this.roundSummary = null;
     this.roundDamageByUnit.clear();
@@ -611,14 +643,23 @@ export class TacticalSimulation {
       this.units.push(n);
     }
 
-    // Apply player's currently equipped weapon & active Reputation Perks on round start
+    // Apply player's currently equipped weapon, attachments & active Reputation Perks on round start
     const cmd = this.getCommander();
     const activePerk = this.moralStanding.getActivePerk();
     if (cmd) {
+      cmd.attachments = { ...this.playerAttachments };
       this.equipWeaponOnUnit(cmd, this.equippedWeaponId);
       cmd.flashbangs = Math.min(4, cmd.flashbangs + activePerk.bonusFlashbangs);
       cmd.smokes = Math.min(4, cmd.smokes + activePerk.bonusSmokes);
       cmd.c4Charges = Math.min(2, (cmd.c4Charges ?? 0) + activePerk.bonusC4);
+      this.reconState = {
+        active: false,
+        mode: this.playerFaction === 'order' ? 'cctv' : 'drone',
+        dronePos: { x: cmd.position.x, y: 0.25, z: cmd.position.z - 0.9 },
+        droneYaw: cmd.yaw,
+        activeCamIdx: 0,
+        taggedUnitIds: [],
+      };
     }
     if (activePerk.id === 'command_rep') {
       for (const u of this.units) {
@@ -699,7 +740,204 @@ export class TacticalSimulation {
     if (this.phase !== 'planning') return;
     this.phase = 'live';
     this.planningTimer = 0;
+    this.reconState.active = false;
     this.pushAudio('getaway_trigger', this.getCommander().position, 0.9);
+  }
+
+  // ==================== WEAPON ATTACHMENTS, 3D PINGS & LIVE RECON ====================
+
+  public toggleAttachment(
+    kind: AttachmentKind,
+    unitId?: string
+  ): { ok: boolean; enabled: boolean; msg: string } {
+    const unit = (unitId ? this.units.find((u) => u.id === unitId) : null) ?? this.getCommander();
+    if (!unit || !unit.alive) return { ok: false, enabled: false, msg: 'Unit unavailable' };
+
+    const isPrimaryCmd = unit.id === this.commanderId;
+    if (isPrimaryCmd && !this.unlockedAttachments.includes(kind)) {
+      const mult = this.moralStanding.getActivePerk().gearDiscountMult;
+      const cost = Math.round(200 * mult);
+      if (this.playerCash < cost) {
+        return { ok: false, enabled: false, msg: `Need $${cost} to unlock ${kind}` };
+      }
+      this.playerCash -= cost;
+      this.unlockedAttachments.push(kind);
+    }
+
+    if (!unit.attachments) {
+      unit.attachments = { suppressor: false, extendedMag: false, flashlight: false };
+    }
+    const next = !unit.attachments[kind];
+    unit.attachments[kind] = next;
+    if (isPrimaryCmd) {
+      this.playerAttachments[kind] = next;
+    }
+
+    if (kind === 'extendedMag') {
+      const spec = getWeapon(unit.weaponId);
+      const nextMag = next ? Math.round(spec.magSize * 1.4) : spec.magSize;
+      const nextReserve = next ? Math.round(spec.reserveAmmo * 1.4) : spec.reserveAmmo;
+      const bonus = Math.max(0, nextMag - unit.magSize);
+      unit.magSize = nextMag;
+      unit.ammo = Math.min(nextMag, unit.ammo + bonus);
+      unit.reserveAmmo = Math.min(nextReserve, next ? unit.reserveAmmo + Math.round(spec.reserveAmmo * 0.4) : unit.reserveAmmo);
+    }
+
+    this.pushAudio('door_open', unit.position, 0.75);
+    const label =
+      kind === 'suppressor'
+        ? 'Suppressor'
+        : kind === 'extendedMag'
+          ? 'Extended Mag'
+          : 'Tactical Flashlight';
+    return { ok: true, enabled: next, msg: `${label} ${next ? 'ON' : 'OFF'}` };
+  }
+
+  public dropTacticalPing(
+    unitId: string,
+    kindOverride?: TacticalPing['kind'],
+    overridePos?: Vec3
+  ): TacticalPing | null {
+    const unit = this.units.find((u) => u.id === unitId) ?? this.getCommander();
+    if (!unit || !unit.alive) return null;
+
+    let kind: TacticalPing['kind'] = kindOverride ?? 'move';
+    let pos: Vec3;
+
+    if (overridePos) {
+      pos = { ...overridePos };
+    } else {
+      const eye = this.getEffectiveEyePos(unit);
+      const dir = forwardFromYawPitch(unit.yaw, unit.pitch);
+      const hit = raycastHitscan(
+        eye,
+        dir,
+        45,
+        unit.id,
+        this.activeColliders,
+        this.doors,
+        this.units
+      );
+      pos = { ...hit.point };
+      if (!kindOverride) {
+        if (hit.unitId) {
+          const target = this.units.find((u) => u.id === hit.unitId);
+          if (
+            target &&
+            target.alive &&
+            target.faction !== unit.faction &&
+            target.role !== 'normie' &&
+            target.role !== 'vip' &&
+            target.role !== 'hostage'
+          ) {
+            kind = 'enemy';
+          }
+        } else if (hit.doorId) {
+          kind = 'breach';
+        } else if (hit.colliderId) {
+          const col = this.activeColliders.find((c) => c.id === hit.colliderId);
+          if (col && (col.kind === 'soft_wall' || col.kind === 'glass')) {
+            kind = 'breach';
+          }
+        }
+      }
+    }
+
+    const ping: TacticalPing = {
+      id: `ping_${++this.eventCounter}`,
+      faction: unit.faction,
+      issuerCallsign: unit.callsign,
+      kind,
+      position: pos,
+      age: 0,
+      duration: 6.5,
+    };
+    this.pings.push(ping);
+    if (this.pings.length > 6) {
+      this.pings.shift();
+    }
+    this.pushAudio('go_code', pos, kind === 'enemy' ? 0.9 : 0.65);
+    return ping;
+  }
+
+  public toggleReconMode(): boolean {
+    if (this.phase !== 'planning') {
+      this.reconState.active = false;
+      return false;
+    }
+    this.reconState.active = !this.reconState.active;
+    this.reconState.mode = this.playerFaction === 'order' ? 'cctv' : 'drone';
+    if (this.reconState.active && this.reconState.mode === 'drone') {
+      const cmd = this.getCommander();
+      const fwd = forwardFromYawPitch(cmd.yaw, 0);
+      if (Math.hypot(this.reconState.dronePos.x, this.reconState.dronePos.z) < 0.01) {
+        this.reconState.dronePos = {
+          x: cmd.position.x + fwd.x * 1.1,
+          y: 0.25,
+          z: cmd.position.z + fwd.z * 1.1,
+        };
+      }
+      this.reconState.droneYaw = cmd.yaw;
+    }
+    this.pushAudio('go_code', this.getCommander().position, 0.7);
+    return this.reconState.active;
+  }
+
+  public cycleCctvCamera(delta = 1): void {
+    const aliveCams = this.securityCameras.filter((c) => c.alive);
+    if (aliveCams.length === 0) return;
+    const len = this.securityCameras.length;
+    this.reconState.activeCamIdx = ((this.reconState.activeCamIdx + delta) % len + len) % len;
+    this.pushAudio('door_open', this.securityCameras[this.reconState.activeCamIdx].position, 0.6);
+  }
+
+  public stepReconDrone(moveForward: number, moveRight: number, yaw: number, dt: number): void {
+    if (this.phase !== 'planning' || !this.reconState.active || this.reconState.mode !== 'drone') {
+      return;
+    }
+    this.reconState.droneYaw = yaw;
+    const fwd = forwardFromYawPitch(yaw, 0);
+    const right = rightFromYaw(yaw);
+    let mx = fwd.x * moveForward + right.x * moveRight;
+    let mz = fwd.z * moveForward + right.z * moveRight;
+    const len = Math.hypot(mx, mz);
+    if (len > 1) {
+      mx /= len;
+      mz /= len;
+    }
+    const speed = 6.2;
+    const nextPos = resolveCircleWorldCollision(
+      {
+        x: this.reconState.dronePos.x + mx * speed * dt,
+        z: this.reconState.dronePos.z + mz * speed * dt,
+      },
+      0.22,
+      this.activeColliders,
+      this.doors
+    );
+    this.reconState.dronePos.x = nextPos.x;
+    this.reconState.dronePos.z = nextPos.z;
+    this.reconState.dronePos.y = 0.25;
+
+    // Auto-tag visible enemy defenders within 14m of the recon drone
+    const droneEye: Vec3 = { x: nextPos.x, y: 0.45, z: nextPos.z };
+    for (const u of this.units) {
+      if (
+        !u.alive ||
+        u.faction === this.playerFaction ||
+        u.role === 'normie' ||
+        u.role === 'vip' ||
+        u.role === 'hostage'
+      ) {
+        continue;
+      }
+      if (this.reconState.taggedUnitIds.includes(u.id)) continue;
+      const dist = Math.hypot(u.position.x - nextPos.x, u.position.z - nextPos.z);
+      if (dist <= 14.0 && hasLineOfSight(droneEye, getUnitEyePos(u), this.activeColliders, this.doors)) {
+        this.reconState.taggedUnitIds.push(u.id);
+        this.pushAudio('hit_body', u.position, 0.75);
+      }
+    }
   }
 
   /**
@@ -927,10 +1165,11 @@ export class TacticalSimulation {
 
   private equipWeaponOnUnit(u: UnitState, weaponId: WeaponId): void {
     const spec = getWeapon(weaponId);
+    const hasExt = Boolean(u.attachments?.extendedMag);
     u.weaponId = weaponId;
-    u.magSize = spec.magSize;
-    u.ammo = spec.magSize;
-    u.reserveAmmo = spec.reserveAmmo;
+    u.magSize = hasExt ? Math.round(spec.magSize * 1.4) : spec.magSize;
+    u.ammo = u.magSize;
+    u.reserveAmmo = hasExt ? Math.round(spec.reserveAmmo * 1.4) : spec.reserveAmmo;
     u.reloadDuration = spec.reloadDuration;
     u.reloading = false;
     u.reloadTimer = 0;
@@ -1219,6 +1458,7 @@ export class TacticalSimulation {
       hostageRescued: false,
 
       weaponId: 'carbine',
+      attachments: { suppressor: false, extendedMag: false, flashlight: false },
       armor: params.isPlayerControlled ? 50 : params.role === 'defender' ? 25 : 0,
       maxArmor: 50,
       ammo: 30,
@@ -1815,6 +2055,22 @@ export class TacticalSimulation {
     }
     if (this.getawayTransitionTimer > 0) {
       this.getawayTransitionTimer = Math.max(0, this.getawayTransitionTimer - dt);
+    }
+
+    // Age & expire 3D Tactical Pings (6.5s)
+    for (let i = this.pings.length - 1; i >= 0; i--) {
+      this.pings[i].age += FIXED_DT;
+      if (this.pings[i].age >= this.pings[i].duration) {
+        this.pings.splice(i, 1);
+      }
+    }
+
+    // Tick Final Kill Slow-Mo Replay timer (3.6s) even while roundOver is true!
+    if (this.finalKillReplay && this.finalKillReplay.active) {
+      this.finalKillReplay.timer = Math.max(0, this.finalKillReplay.timer - FIXED_DT);
+      if (this.finalKillReplay.timer <= 0) {
+        this.finalKillReplay.active = false;
+      }
     }
 
     // Step Moral Standing probation drift
@@ -2461,6 +2717,35 @@ export class TacticalSimulation {
     }
 
     if (mode === 'fps') {
+      // Live Planning Recon Mode (Rats pilot Recon Drone; Enforcers view live CCTV cameras)
+      if (this.phase === 'planning' && this.reconState.active) {
+        cmd.velocity.x = 0;
+        cmd.velocity.z = 0;
+        cmd.sprinting = false;
+        if (this.reconState.mode === 'drone') {
+          this.stepReconDrone(intent.moveForward, intent.moveRight, intent.yaw, dt);
+          this.contextualPrompt = 'RECON DRONE LIVE — [WASD] DRIVE  |  [V] EXIT DRONE  |  [F4] READY UP';
+        } else {
+          if (intent.interactPressed) this.cycleCctvCamera(1);
+          if (intent.regroupPressed) this.cycleCctvCamera(-1);
+          const cam = this.securityCameras[this.reconState.activeCamIdx];
+          if (cam && cam.alive) {
+            for (const u of this.units) {
+              if (!u.alive || u.faction === this.playerFaction || u.role === 'normie' || u.role === 'vip' || u.role === 'hostage') continue;
+              if (this.reconState.taggedUnitIds.includes(u.id)) continue;
+              if (
+                Math.hypot(u.position.x - cam.position.x, u.position.z - cam.position.z) <= 16.0 &&
+                hasLineOfSight(cam.position, getUnitEyePos(u), this.activeColliders, this.doors)
+              ) {
+                this.reconState.taggedUnitIds.push(u.id);
+              }
+            }
+          }
+          this.contextualPrompt = `CCTV CAM #${this.reconState.activeCamIdx + 1} — [Q]/[E] SWITCH CAM  |  [V] EXIT CCTV  |  [F4] READY UP`;
+        }
+        return;
+      }
+
       cmd.yaw = intent.yaw;
       cmd.pitch = Math.max(-1.42, Math.min(1.42, intent.pitch));
 
@@ -2701,11 +2986,12 @@ export class TacticalSimulation {
             cmd.pitch + cmd.recoilPitch + jitterPitch
           );
           cmd.shotsFiredBurst = Math.min(8, cmd.shotsFiredBurst + 1);
-          // Crisp controllable vertical recoil kick scaled by equipped weapon & ADS stabilization
+          // Crisp controllable vertical recoil kick scaled by equipped weapon, ADS & suppressor
           const adsRecoilMult = adsBlend > 0.1 ? 1 - 0.35 * adsBlend : 1.0;
-          const rKick = wSpec.recoilPitch * adsRecoilMult;
+          const supRecoilMult = cmd.attachments?.suppressor ? 0.88 : 1.0;
+          const rKick = wSpec.recoilPitch * adsRecoilMult * supRecoilMult;
           cmd.recoilPitch = Math.min(0.11, cmd.recoilPitch + (cmd.crouching ? rKick * 0.72 : rKick));
-          cmd.recoilYaw += (this.rand() - 0.5) * 0.009 * adsRecoilMult;
+          cmd.recoilYaw += (this.rand() - 0.5) * 0.009 * adsRecoilMult * supRecoilMult;
         } else if (cmd.reserveAmmo > 0) {
           cmd.reloading = true;
           cmd.reloadTimer = cmd.reloadDuration;
@@ -3067,6 +3353,9 @@ export class TacticalSimulation {
         const victim = this.units.find((u) => u.id === hit.unitId);
         if (victim && victim.alive && !victim.hostageRescued && victim.faction !== shooter.faction) {
           let baseDmg = hit.hitZone === 'head' ? spec.headDamage : spec.bodyDamage;
+          if (shooter.attachments?.suppressor && hit.hitZone === 'body') {
+            baseDmg = Math.max(1, Math.round(baseDmg * 0.95));
+          }
           // Fair, exciting TTK vs Human Players: scale AI-vs-Human damage by 0.55x and cap AI headshot mult at 1.35x!
           if (!shooter.isPlayerControlled && victim.isPlayerControlled) {
             if (hit.hitZone === 'head') {
@@ -3140,6 +3429,14 @@ export class TacticalSimulation {
             killed = true;
             if (!isCivilian) {
               shooter.kills++;
+              this.lastCombatKill = {
+                shooterPos: { x: shooter.position.x, y: shooter.position.y + 1.5, z: shooter.position.z },
+                targetPos: { x: victim.position.x, y: victim.position.y + 1.2, z: victim.position.z },
+                shooterCallsign: shooter.callsign,
+                targetCallsign: victim.callsign,
+                weaponName: spec.name,
+                headshot: hit.hitZone === 'head',
+              };
               // Killstreak Reward: 3 hostile kills within 10s triggers 8s ADRENALINE (2x reload + move boost)!
               const killWindow = this.unitKillTimestamps.get(shooter.id) ?? [];
               killWindow.push(this.timeSeconds);
@@ -3252,9 +3549,10 @@ export class TacticalSimulation {
       shooter.isPlayerControlled ? 1.0 : 0.88
     );
 
+    const gunfireNoiseRadius = shooter.attachments?.suppressor ? 18.5 * 0.4 : 18.5;
     notifyAIOfSound(
       { x: shooter.position.x, z: shooter.position.z },
-      18.5,
+      gunfireNoiseRadius,
       shooter.faction,
       this.units,
       this.doors,
@@ -3793,6 +4091,36 @@ export class TacticalSimulation {
       cashEarned: Math.round(this.roundCashEarned),
     };
 
+    // Record 3.6s Final Kill / Decisive Play Replay snapshot for cinematic round-end cam
+    const cmdEnd = this.getCommander();
+    if (this.lastCombatKill) {
+      this.finalKillReplay = {
+        active: true,
+        timer: 3.6,
+        duration: 3.6,
+        shooterPos: { ...this.lastCombatKill.shooterPos },
+        targetPos: { ...this.lastCombatKill.targetPos },
+        shooterCallsign: this.lastCombatKill.shooterCallsign,
+        targetCallsign: this.lastCombatKill.targetCallsign,
+        weaponName: this.lastCombatKill.weaponName,
+        headshot: this.lastCombatKill.headshot,
+        reason,
+      };
+    } else if (cmdEnd) {
+      this.finalKillReplay = {
+        active: true,
+        timer: 3.6,
+        duration: 3.6,
+        shooterPos: { x: cmdEnd.position.x, y: cmdEnd.position.y + 1.6, z: cmdEnd.position.z },
+        targetPos: { ...this.objective.position },
+        shooterCallsign: cmdEnd.callsign,
+        targetCallsign: winner === 'order' ? 'ENFORCERS' : 'RATS',
+        weaponName: getWeapon(cmdEnd.weaponId).name,
+        headshot: false,
+        reason,
+      };
+    }
+
     this.evolveAISkillsAtRoundEnd(winner);
   }
 
@@ -4031,6 +4359,21 @@ export class TacticalSimulation {
       doubleOrNothingStreak: this.doubleOrNothingStreak,
       playerCash: this.playerCash,
       ownedWeapons: [...this.ownedWeapons],
+      playerAttachments: { ...this.playerAttachments },
+      unlockedAttachments: [...this.unlockedAttachments],
+      pings: this.pings.map((p) => ({ ...p, position: { ...p.position } })),
+      reconState: {
+        ...this.reconState,
+        dronePos: { ...this.reconState.dronePos },
+        taggedUnitIds: [...this.reconState.taggedUnitIds],
+      },
+      finalKillReplay: this.finalKillReplay
+        ? {
+            ...this.finalKillReplay,
+            shooterPos: { ...this.finalKillReplay.shooterPos },
+            targetPos: { ...this.finalKillReplay.targetPos },
+          }
+        : null,
       securityCameras: this.securityCameras,
       laserTripwires: this.laserTripwires,
     };

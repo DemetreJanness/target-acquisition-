@@ -293,6 +293,7 @@ export interface UnitState {
 
   // Weapon & Armor state
   weaponId: WeaponId;
+  attachments?: WeaponAttachments;
   armor: number;
   maxArmor: number;
   ammo: number;
@@ -463,6 +464,46 @@ export interface KothState {
   holder: Faction | 'contested' | null;
   zoneCenter: Vec2;
   radius: number;
+}
+
+export interface WeaponAttachments {
+  suppressor: boolean;
+  extendedMag: boolean;
+  flashlight: boolean;
+}
+
+export type AttachmentKind = keyof WeaponAttachments;
+
+export interface TacticalPing {
+  id: string;
+  faction: Faction;
+  issuerCallsign: string;
+  kind: 'enemy' | 'breach' | 'move';
+  position: Vec3;
+  age: number;
+  duration: number;
+}
+
+export interface ReconState {
+  active: boolean;
+  mode: 'drone' | 'cctv';
+  dronePos: Vec3;
+  droneYaw: number;
+  activeCamIdx: number;
+  taggedUnitIds: string[];
+}
+
+export interface FinalKillReplay {
+  active: boolean;
+  timer: number;
+  duration: number;
+  shooterPos: Vec3;
+  targetPos: Vec3;
+  shooterCallsign: string;
+  targetCallsign: string;
+  weaponName: string;
+  headshot: boolean;
+  reason: string;
 }
 
 export interface CaptainOrder {
@@ -799,6 +840,11 @@ export interface MatchSnapshot {
   doubleOrNothingStreak: number;
   playerCash: number;
   ownedWeapons: WeaponId[];
+  playerAttachments: WeaponAttachments;
+  unlockedAttachments: AttachmentKind[];
+  pings: TacticalPing[];
+  reconState: ReconState;
+  finalKillReplay: FinalKillReplay | null;
   securityCameras: SecurityCameraState[];
   laserTripwires: LaserTripwireState[];
 }

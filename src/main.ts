@@ -525,6 +525,16 @@ function bootstrap(): void {
         sim.buyGear(kind);
       }
     },
+    onToggleAttachment: (kind) => {
+      if (netClient.isConnected()) {
+        netClient.sendToggleAttachment(kind);
+      } else {
+        sim.toggleAttachment(kind);
+      }
+    },
+    onToggleRecon: () => {
+      sim.toggleReconMode();
+    },
     onSelectUnits: (mode, unitId) => {
       if (netClient.isConnected()) netClient.sendTacticalCmd({ cmd: 'select', mode, unitId });
       else sim.selectUnits(mode, unitId);
@@ -746,6 +756,31 @@ function bootstrap(): void {
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) {
       return;
     }
+    if ((e.code === 'AltLeft' || e.code === 'KeyJ') && !e.repeat && !aaaMenu.isOpen()) {
+      e.preventDefault();
+      if (netClient.isConnected()) {
+        netClient.sendPing();
+      } else {
+        sim.dropTacticalPing(sim.getSnapshot().commanderId);
+      }
+      return;
+    }
+    if (e.code === 'KeyV' && !e.repeat && !aaaMenu.isOpen()) {
+      const snap = sim.getSnapshot();
+      if (snap.phase === 'planning' && !snap.chase.active) {
+        e.preventDefault();
+        sim.toggleReconMode();
+        return;
+      }
+    }
+    if ((e.code === 'KeyQ' || e.code === 'KeyE') && !e.repeat && !aaaMenu.isOpen()) {
+      const snap = sim.getSnapshot();
+      if (snap.phase === 'planning' && snap.reconState?.active && snap.reconState.mode === 'cctv') {
+        e.preventDefault();
+        sim.cycleCctvCamera(e.code === 'KeyE' ? 1 : -1);
+        return;
+      }
+    }
     if (e.code === 'KeyC' && !e.repeat && !aaaMenu.isOpen()) {
       const snap = netClient.isConnected()
         ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
@@ -802,6 +837,10 @@ function bootstrap(): void {
         const resp = e.code === 'KeyY' ? 'roger' : 'declined';
         if (netClient.isConnected()) netClient.sendOrderResponse(resp);
         else sim.respondToCaptainOrder(myId, resp);
+      } else if (e.code === 'KeyN') {
+        e.preventDefault();
+        if (netClient.isConnected()) netClient.sendToggleAttachment('flashlight');
+        else sim.toggleAttachment('flashlight');
       }
     } else if (e.code === gameSettings.keybinds.creator && !e.repeat) {
       e.preventDefault();
@@ -879,7 +918,17 @@ function bootstrap(): void {
       if (netClient.isConnected()) {
         netClient.sendInput(cameraCtrl.mode, intent);
       } else if (!aaaMenu.isOpen()) {
-        sim.step(intent, cameraCtrl.mode);
+        const preSnap = sim.getSnapshot();
+        if (
+          preSnap.phase === 'planning' &&
+          preSnap.reconState?.active &&
+          preSnap.reconState.mode === 'drone'
+        ) {
+          sim.stepReconDrone(intent.moveForward, intent.moveRight, intent.yaw, FIXED_DT);
+          sim.step({ ...intent, moveForward: 0, moveRight: 0 }, cameraCtrl.mode);
+        } else {
+          sim.step(intent, cameraCtrl.mode);
+        }
         const stepSnap = sim.getSnapshot();
         audio.playEvents(stepSnap.recentAudio);
       }

@@ -964,6 +964,20 @@ function handleTacticalCommand(
     return;
   }
 
+  // 1-Click 3D Tactical Ping (any active human player can ping for their team)
+  if (payload.cmd === 'ping') {
+    if (!client.assignedUnitId || client.isSpectator) return;
+    sim.dropTacticalPing(client.assignedUnitId, payload.kind, payload.pos);
+    return;
+  }
+
+  // Weapon Attachment Quick-Toggle (suppressor / extendedMag / flashlight)
+  if (payload.cmd === 'toggle_attachment') {
+    if (!client.assignedUnitId || client.isSpectator) return;
+    sim.toggleAttachment(payload.kind, client.assignedUnitId);
+    return;
+  }
+
   // Squad orders gated to friendly squad commanders (opposing P2 cannot hijack P1's squad!)
   if (
     payload.cmd === 'select' ||

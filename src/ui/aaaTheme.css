@@ -2259,3 +2259,205 @@
     padding: 8px 14px;
   }
 }
+
+/* ==================== SMART CONTEXTUAL CONTROLS STRIP & TOOLTIPS (#206) ==================== */
+.aaa-ctx-controls {
+  position: fixed;
+  bottom: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  border-radius: 99px;
+  background: rgba(9, 14, 26, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 10px;
+  font-weight: 800;
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+.aaa-ctx-controls.hidden {
+  display: none !important;
+}
+.aaa-ctx-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Crisp hover tooltips via data-tooltip */
+[data-tooltip] {
+  position: relative;
+}
+[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(2, 6, 23, 0.96);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #f8fafc;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 95;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.65);
+}
+
+/* ==================== 3D TACTICAL PING TAGS (#206) ==================== */
+.aaa-ping-tag {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(9, 14, 26, 0.88);
+  border: 1px solid #38bdf8;
+  color: #bae6fd;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  text-shadow: 0 1px 3px #000;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+}
+.aaa-ping-tag.enemy {
+  border-color: #ef4444;
+  color: #fecaca;
+  box-shadow: 0 0 14px rgba(239, 68, 68, 0.6);
+}
+.aaa-ping-tag.breach {
+  border-color: #f59e0b;
+  color: #fde68a;
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.55);
+}
+
+/* ==================== BUY MENU ATTACHMENTS ROW (#206) ==================== */
+.aaa-att-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+}
+.aaa-att-label {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  color: #94a3b8;
+  margin-right: 4px;
+}
+.aaa-att-btn {
+  padding: 6px 11px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+.aaa-att-btn.active {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+}
+
+/* ==================== LIVE RECON DRONE / CCTV OVERLAY (#206) ==================== */
+.aaa-recon-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 20;
+  border: 2px solid rgba(56, 189, 248, 0.45);
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(56, 189, 248, 0.03) 0px,
+      rgba(56, 189, 248, 0.03) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+}
+.aaa-recon-overlay.hidden {
+  display: none !important;
+}
+.aaa-recon-badge {
+  position: fixed;
+  top: 162px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 14px;
+  border-radius: 4px;
+  background: rgba(9, 14, 26, 0.88);
+  border: 1px solid #38bdf8;
+  color: #7dd3fc;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ==================== CINEMATIC FINAL KILL CAM LETTERBOX (#206) ==================== */
+.aaa-killcam-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 29;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.aaa-killcam-overlay.hidden {
+  display: none !important;
+}
+.aaa-killcam-bar {
+  background: rgba(2, 6, 23, 0.92);
+  border-bottom: 1px solid rgba(250, 204, 21, 0.55);
+  padding: 12px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+.aaa-killcam-bar.bottom {
+  border-bottom: none;
+  border-top: 1px solid rgba(250, 204, 21, 0.55);
+}
+.aaa-killcam-kicker {
+  padding: 3px 9px;
+  border-radius: 3px;
+  background: #eab308;
+  color: #020617;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+}
+.aaa-killcam-title {
+  font-size: 15px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #f8fafc;
+}
+.aaa-killcam-sub {
+  font-size: 11px;
+  font-weight: 700;
+  color: #94a3b8;
+}

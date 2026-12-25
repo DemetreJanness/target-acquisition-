@@ -37,10 +37,14 @@ export class CameraController {
   private readonly chaseDesiredPos = new THREE.Vector3();
   private readonly chaseDesiredLook = new THREE.Vector3();
 
-  // Detailed 8-weapon 3D FPS viewmodel rig attached to camera (supports live Weapon Camo Finishes!)
+  // Detailed 8-weapon 3D FPS viewmodel rig attached to camera (supports live Weapon Camo Finishes & Attachments!)
   private readonly weaponRig = new THREE.Group();
   private readonly weaponModels = new Map<WeaponId, THREE.Group>();
   private readonly weaponMagMeshes = new Map<WeaponId, { mesh: THREE.Mesh; baseY: number }>();
+  private readonly weaponSuppressorMeshes = new Map<WeaponId, THREE.Mesh>();
+  private weaponFlashlight!: THREE.SpotLight;
+  private weaponFlashlightTarget!: THREE.Object3D;
+  private weaponFlashlightLens!: THREE.Mesh;
   private weaponBodyMat!: THREE.MeshStandardMaterial;
   private weaponAccentMat!: THREE.MeshStandardMaterial;
   private activeWeaponId: WeaponId = 'carbine';
@@ -228,10 +232,47 @@ export class CameraController {
     addBox(sniper, 0.008, 0.008, 0.008, bx, by + 0.078, bz + 0.082, holoCyan);
     this.weaponModels.set('sniper', sniper);
 
+    // Toggleable cylindrical 3D Suppressor per weapon barrel tip
+    const suppressorMat = new THREE.MeshStandardMaterial({ color: 0x0b1120, roughness: 0.55, metalness: 0.5 });
+    const muzzleOffsets: Record<WeaponId, { x: number; y: number; z: number; r: number; len: number }> = {
+      pistol: { x: bx, y: by + 0.024, z: bz - 0.27, r: 0.017, len: 0.16 },
+      deagle: { x: bx, y: by + 0.025, z: bz - 0.26, r: 0.02, len: 0.18 },
+      smg: { x: bx, y: by + 0.012, z: bz - 0.39, r: 0.024, len: 0.14 },
+      p90: { x: bx, y: by + 0.01, z: bz - 0.35, r: 0.019, len: 0.16 },
+      shotgun: { x: bx, y: by + 0.02, z: bz - 0.54, r: 0.024, len: 0.18 },
+      carbine: { x: bx, y: by + 0.012, z: bz - 0.59, r: 0.019, len: 0.19 },
+      lmg: { x: bx + 0.01, y: by + 0.01, z: bz - 0.65, r: 0.022, len: 0.2 },
+      sniper: { x: bx, y: by + 0.02, z: bz - 0.70, r: 0.021, len: 0.22 },
+    };
+
     for (const [id, group] of this.weaponModels.entries()) {
+      const m = muzzleOffsets[id];
+      const sup = addCyl(group, m.r, m.r, m.len, m.x, m.y, m.z, suppressorMat);
+      sup.visible = false;
+      this.weaponSuppressorMeshes.set(id, sup);
+
       group.visible = id === this.activeWeaponId;
       this.weaponRig.add(group);
     }
+
+    // Tactical Weapon Flashlight (real Three.js SpotLight + glowing lens dot attached to camera/weaponRig)
+    this.weaponFlashlight = new THREE.SpotLight(0xfff6e5, 3.4, 28, Math.PI / 5.5, 0.42, 1.3);
+    this.weaponFlashlight.position.set(bx, by + 0.02, bz - 0.14);
+    this.weaponFlashlight.visible = false;
+    this.weaponFlashlightTarget = new THREE.Object3D();
+    this.weaponFlashlightTarget.position.set(0, 0, -12);
+    this.weaponFlashlight.target = this.weaponFlashlightTarget;
+    this.camera.add(this.weaponFlashlight);
+    this.camera.add(this.weaponFlashlightTarget);
+
+    this.weaponFlashlightLens = new THREE.Mesh(
+      new THREE.BoxGeometry(0.016, 0.016, 0.012),
+      new THREE.MeshBasicMaterial({ color: 0xfffbeb })
+    );
+    this.weaponFlashlightLens.position.set(bx + 0.032, by + 0.005, bz - 0.18);
+    this.weaponFlashlightLens.visible = false;
+    this.weaponRig.add(this.weaponFlashlightLens);
+
     this.weaponRig.visible = false;
   }
 
@@ -387,6 +428,99 @@ export class CameraController {
 
   public update(snapshot: MatchSnapshot, dt: number): void {
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
+    const safeDt = Math.min(0.05, Math.max(0.001, dt));
+
+    // 1. Final Kill Slow-Mo Replay Cam (3.6s dramatic tracking sweep + telephoto orbit on round end!)
+    const replay = snapshot.finalKillReplay;
+    if (replay?.active && replay.timer > 0) {
+      this.weaponRig.visible = false;
+      this.cockpitRig.visible = false;
+      if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
+      const dur = Math.max(0.1, replay.duration || 3.6);
+      const progress = Math.max(0, Math.min(1, 1 - replay.timer / dur));
+      const targetFov = 44;
+      if (Math.abs(this.camera.fov - targetFov) > 0.08) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, safeDt * 8);
+        this.camera.updateProjectionMatrix();
+      }
+      const sp = replay.shooterPos;
+      const tp = replay.targetPos;
+      const dx = tp.x - sp.x;
+      const dz = tp.z - sp.z;
+      const baseAngle = Math.atan2(dx, dz);
+
+      if (progress < 0.48) {
+        const t = progress / 0.48;
+        const ease = t * t * (3 - 2 * t);
+        const sideX = Math.cos(baseAngle) * 1.4 * (1 - ease * 0.4);
+        const sideZ = -Math.sin(baseAngle) * 1.4 * (1 - ease * 0.4);
+        const camX = sp.x + dx * (ease * 0.72) + sideX - Math.sin(baseAngle) * 2.4 * (1 - ease);
+        const camY = 1.85 + Math.sin(ease * Math.PI) * 0.65;
+        const camZ = sp.z + dz * (ease * 0.72) + sideZ - Math.cos(baseAngle) * 2.4 * (1 - ease);
+        this.camera.position.set(camX, camY, camZ);
+      } else {
+        const t = (progress - 0.48) / 0.52;
+        const orbitAngle = baseAngle + 0.45 + t * 1.35;
+        const radius = 4.2;
+        this.camera.position.set(
+          tp.x + Math.sin(orbitAngle) * radius,
+          tp.y + 1.85 + Math.sin(t * Math.PI) * 0.4,
+          tp.z + Math.cos(orbitAngle) * radius
+        );
+      }
+      this.camera.up.set(0, 1, 0);
+      this.camera.lookAt(tp.x, tp.y + 1.1, tp.z);
+      return;
+    }
+
+    // 2. Live Planning-Phase Recon Camera (Rats: Ground-Level Recon Drone | Enforcers: Live Building CCTV!)
+    const recon = snapshot.reconState;
+    if (recon?.active && snapshot.phase === 'planning') {
+      this.weaponRig.visible = false;
+      this.cockpitRig.visible = false;
+      if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
+      this.camera.up.set(0, 1, 0);
+
+      if (recon.mode === 'drone') {
+        const targetFov = 78;
+        if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+          this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, safeDt * 12);
+          this.camera.updateProjectionMatrix();
+        }
+        const dp = recon.dronePos;
+        this.camera.position.set(dp.x, 0.35, dp.z);
+        this.camera.rotation.order = 'YXZ';
+        this.camera.rotation.y = recon.droneYaw;
+        this.camera.rotation.x = -0.04;
+        this.camera.rotation.z = 0;
+        return;
+      }
+
+      // Enforcer CCTV Camera Feed
+      const cams = snapshot.securityCameras.filter((c) => c.alive);
+      const activeCam =
+        cams.length > 0
+          ? cams[Math.abs(recon.activeCamIdx) % cams.length]
+          : snapshot.securityCameras[0];
+      const targetFov = 68;
+      if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, safeDt * 12);
+        this.camera.updateProjectionMatrix();
+      }
+      if (activeCam) {
+        this.camera.position.set(
+          activeCam.position.x,
+          Math.max(1.8, activeCam.position.y - 0.12),
+          activeCam.position.z
+        );
+        this.camera.rotation.order = 'YXZ';
+        this.camera.rotation.y = activeCam.yaw;
+        this.camera.rotation.x = -0.34;
+        this.camera.rotation.z = 0;
+        return;
+      }
+    }
+
     const chaseVan = snapshot.chase.active
       ? (snapshot.chase.playerVehicleId
           ? snapshot.chase.vehicles.find((v) => v.id === snapshot.chase.playerVehicleId)
@@ -394,6 +528,7 @@ export class CameraController {
       : undefined;
 
     if (chaseVan) {
+      if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
       if (this.mode === 'topdown') {
         this.chaseCamInitialized = false;
         this.weaponRig.visible = false;
@@ -660,6 +795,7 @@ export class CameraController {
 
     if (this.mode === 'topdown') {
       this.weaponRig.visible = false;
+      if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
       // High-angle blueprint perspective (slight southern tilt gives 3D wall/door readability without distorting clicks)
       const tiltZ = this.topDownHeight * 0.24;
       this.camera.position.set(
@@ -687,8 +823,22 @@ export class CameraController {
       this.camera.updateProjectionMatrix();
     }
 
-    // Hide greybox viewmodel while scoped into the AWP overlay so sight picture stays crystal clear
+    // Hide 3D viewmodel while scoped into the AWP overlay so sight picture stays crystal clear
     this.weaponRig.visible = cmd.alive && !(isSniper && adsBlend > 0.55);
+
+    // Sync 3D Weapon Attachments: Suppressor, Extended Mag & Tactical Flashlight SpotLight!
+    const attachments = snapshot.playerAttachments ?? cmd.attachments;
+    const supMesh = this.weaponSuppressorMeshes.get(cmd.weaponId);
+    if (supMesh) {
+      supMesh.visible = Boolean(attachments?.suppressor);
+    }
+    const flashlightOn = Boolean(cmd.alive && attachments?.flashlight);
+    if (this.weaponFlashlight) {
+      this.weaponFlashlight.visible = flashlightOn;
+    }
+    if (this.weaponFlashlightLens) {
+      this.weaponFlashlightLens.visible = flashlightOn;
+    }
 
     const baseEye = cmd.alive
       ? cmd.stance === 'sliding'
@@ -773,6 +923,19 @@ export class CameraController {
       }
     } else if (magEntry) {
       magEntry.mesh.position.y = magEntry.baseY;
+    }
+
+    // Apply visibly Extended Magazine scale when attachments.extendedMag is active
+    if (magEntry) {
+      const ext = Boolean(attachments?.extendedMag);
+      if (cmd.weaponId === 'p90') {
+        magEntry.mesh.scale.set(ext ? 1.18 : 1.0, ext ? 1.3 : 1.0, 1.0);
+      } else {
+        magEntry.mesh.scale.set(1.0, ext ? 1.42 : 1.0, 1.0);
+      }
+      if (!cmd.reloading) {
+        magEntry.mesh.position.y = magEntry.baseY - (ext && cmd.weaponId !== 'p90' ? 0.022 : 0);
+      }
     }
 
     const bob = speed > 0.2 ? Math.sin(snapshot.timeSeconds * (wantsSprintTuck ? 14 : 11)) * (wantsSprintTuck ? 0.013 : 0.008) * bobScale : 0;

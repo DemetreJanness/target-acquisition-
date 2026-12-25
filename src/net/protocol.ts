@@ -1,5 +1,6 @@
 import type { PlayerAccountStats } from '../sim/achievements';
 import type {
+  AttachmentKind,
   CameraMode,
   Faction,
   InputIntent,
@@ -7,6 +8,7 @@ import type {
   ScenarioId,
   TournamentPhase,
   Vec2,
+  Vec3,
 } from '../sim/types';
 import type { WeaponId } from '../sim/weapons';
 
@@ -139,6 +141,8 @@ export type TacticalCmdPayload =
   | { cmd: 'order_response'; response: 'roger' | 'declined' }
   | { cmd: 'buy_weapon'; weaponId: WeaponId }
   | { cmd: 'buy_gear'; kind: 'armor' | 'flashbang' | 'smoke' | 'c4' }
+  | { cmd: 'ping'; kind?: 'enemy' | 'breach' | 'move'; pos?: Vec3 }
+  | { cmd: 'toggle_attachment'; kind: AttachmentKind }
   | { cmd: 'moral_shift'; delta: number; reason: string }
   | { cmd: 'map_seed'; seed: number }
   | { cmd: 'launch_scenario'; scenarioId: ScenarioId }

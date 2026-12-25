@@ -1,4 +1,12 @@
-import type { CameraMode, Faction, InputIntent, MatchSnapshot, Vec2 } from '../sim/types';
+import type {
+  AttachmentKind,
+  CameraMode,
+  Faction,
+  InputIntent,
+  MatchSnapshot,
+  Vec2,
+  Vec3,
+} from '../sim/types';
 import type {
   AccountProfile,
   ChatChannel,
@@ -658,6 +666,14 @@ export class NetClient {
 
   public sendSwitchTeam(faction: Faction): void {
     this.sendTacticalCmd({ cmd: 'switch_team', faction });
+  }
+
+  public sendPing(kind?: 'enemy' | 'breach' | 'move', pos?: Vec3): void {
+    this.sendTacticalCmd({ cmd: 'ping', kind, pos });
+  }
+
+  public sendToggleAttachment(kind: AttachmentKind): void {
+    this.sendTacticalCmd({ cmd: 'toggle_attachment', kind });
   }
 
   public onChatMessage(cb: (msg: ChatMessage) => void): () => void {

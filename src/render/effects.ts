@@ -321,10 +321,12 @@ export class EffectsRenderer {
     const now = snapshot.timeSeconds;
     const safeDt = Math.min(0.05, Math.max(0.001, dt));
 
-    // Build quick shooter weapon lookup for distinct tracer/muzzle/casing styling
+    // Build quick shooter weapon & suppressor lookup for distinct tracer/muzzle/casing styling
     const shooterWeapons = new Map<string, WeaponId>();
+    const shooterSuppressed = new Map<string, boolean>();
     for (const u of snapshot.units) {
       shooterWeapons.set(u.id, u.weaponId);
+      shooterSuppressed.set(u.id, Boolean(u.attachments?.suppressor));
     }
 
     // Track per-frame shotgun pellet de-duplication so 1 shotgun blast spawns 1 muzzle flash & 1 shell
@@ -336,6 +338,7 @@ export class EffectsRenderer {
       this.seenProjectileIds.add(p.id);
 
       const weaponId: WeaponId = shooterWeapons.get(p.shooterId) ?? 'carbine';
+      const suppressed = shooterSuppressed.get(p.shooterId) ?? false;
       this.spawnTracer(p, weaponId, now);
       this.spawnImpactBurst(p, weaponId, now);
       this.applyBulletPartingToSmokes(p);
@@ -343,7 +346,7 @@ export class EffectsRenderer {
       const burstKey = `${p.shooterId}_${p.tick}`;
       if (!shotBurstSeenThisFrame.has(burstKey)) {
         shotBurstSeenThisFrame.add(burstKey);
-        this.spawnMuzzleBurst(p, weaponId, now);
+        this.spawnMuzzleBurst(p, weaponId, now, suppressed);
         this.spawnShellCasing(p, weaponId, now);
 
         const isCmd = p.shooterId === snapshot.commanderId;
@@ -353,7 +356,11 @@ export class EffectsRenderer {
         let peak = 5.4;
         let dur = 0.05;
         let hex = 0xfef08a;
-        if (weaponId === 'sniper' || weaponId === 'shotgun') {
+        if (suppressed) {
+          hex = 0xbae6fd;
+          peak = isCmd ? 2.1 : 1.4;
+          dur = 0.028;
+        } else if (weaponId === 'sniper' || weaponId === 'shotgun') {
           hex = 0xfde047;
           peak = isCmd ? 8.5 : 5.8;
           dur = 0.068;
@@ -939,7 +946,12 @@ export class EffectsRenderer {
     return { group, canister, canisterMat, cloudGroup, puffs, puffMats, blobMats };
   }
 
-  private spawnMuzzleBurst(p: ProjectileEvent, weaponId: WeaponId, now: number): void {
+  private spawnMuzzleBurst(
+    p: ProjectileEvent,
+    weaponId: WeaponId,
+    now: number,
+    suppressed = false
+  ): void {
     if (this.muzzleBursts.length >= 24) return;
 
     this.tmpDir
@@ -949,7 +961,12 @@ export class EffectsRenderer {
     let color = 0xfef08a;
     let baseScale = 0.34;
     let duration = 0.045;
-    if (weaponId === 'sniper' || weaponId === 'deagle') {
+    if (suppressed) {
+      // Subtler tight cyan-white suppressed flash instead of a fiery starburst
+      color = 0xbae6fd;
+      baseScale = 0.17;
+      duration = 0.026;
+    } else if (weaponId === 'sniper' || weaponId === 'deagle') {
       color = 0xfde047;
       baseScale = weaponId === 'sniper' ? 0.58 : 0.48;
       duration = weaponId === 'sniper' ? 0.06 : 0.052;

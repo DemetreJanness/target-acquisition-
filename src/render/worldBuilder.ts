@@ -2282,6 +2282,108 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     return b;
   };
 
+  // 5c. Pooled 3D Tactical Ping Beacons (`snapshot.pings`: Red enemy, Amber breach, Cyan move)
+  const pingBeaconGroup = new THREE.Group();
+  root.add(pingBeaconGroup);
+  const pingDiamondGeo = trackGeo(new THREE.OctahedronGeometry(0.24, 0));
+  const pingStemGeo = trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.45, 6));
+
+  interface PingBeaconVisual {
+    root: THREE.Group;
+    diamond: THREE.Mesh;
+    stem: THREE.Mesh;
+    ring: THREE.Mesh;
+    diamondMat: THREE.MeshStandardMaterial;
+    stemMat: THREE.MeshBasicMaterial;
+    ringMat: THREE.MeshBasicMaterial;
+  }
+  const pingBeaconPool: PingBeaconVisual[] = [];
+
+  const getPingBeacon = (index: number): PingBeaconVisual => {
+    let pb = pingBeaconPool[index];
+    if (pb) return pb;
+
+    const grp = new THREE.Group();
+    const diamondMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x38bdf8,
+        emissiveIntensity: 2.2,
+        roughness: 0.18,
+        metalness: 0.3,
+        transparent: true,
+        opacity: 1,
+      })
+    );
+    const stemMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    const ringMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+
+    const diamond = new THREE.Mesh(pingDiamondGeo, diamondMat);
+    diamond.position.y = 1.65;
+    grp.add(diamond);
+
+    const stem = new THREE.Mesh(pingStemGeo, stemMat);
+    stem.position.y = 0.78;
+    grp.add(stem);
+
+    const ring = new THREE.Mesh(beaconPulseRingGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.055;
+    grp.add(ring);
+
+    grp.visible = false;
+    pingBeaconGroup.add(grp);
+    pb = { root: grp, diamond, stem, ring, diamondMat, stemMat, ringMat };
+    pingBeaconPool[index] = pb;
+    return pb;
+  };
+
+  // 5d. Sleek Wheeled 3D Tactical Recon Drone (`snapshot.reconState`)
+  const reconDroneGroup = new THREE.Group();
+  reconDroneGroup.visible = false;
+  const droneBodyMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.65 })
+  );
+  const droneLensMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0xff2222,
+      emissiveIntensity: 2.6,
+      roughness: 0.1,
+    })
+  );
+  addScaledBox(reconDroneGroup, 0.32, 0.11, 0.38, 0, 0.14, 0, droneBodyMat, { edges: null });
+  addScaledBox(reconDroneGroup, 0.18, 0.08, 0.08, 0, 0.15, -0.2, droneLensMat, {
+    edges: null,
+    cast: false,
+  });
+  // Twin side wheels + rear mini-antennae
+  for (const sx of [-0.21, 0.21]) {
+    addScaledBox(reconDroneGroup, 0.09, 0.22, 0.22, sx, 0.11, 0, capMat, { edges: null });
+    addScaledBox(reconDroneGroup, 0.022, 0.28, 0.022, sx * 0.5, 0.3, 0.14, droneBodyMat, {
+      edges: null,
+      cast: false,
+    });
+  }
+  root.add(reconDroneGroup);
+
   // 6. Bright Green Vault Bag Objective (#22c55e) + Dual Emissive Pulsing Floor Rings
   const vaultBagGroup = new THREE.Group();
   const bagMat = trackMat(
@@ -3637,6 +3739,48 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       captainBeaconPool[i].root.visible = false;
     }
 
+    // Sync 3D Tactical Ping Beacons (`snapshot.pings`: enemy=red, breach=amber, move=cyan)
+    const activePings = snapshot.pings ?? [];
+    for (let i = 0; i < activePings.length; i++) {
+      const ping = activePings[i];
+      const pb = getPingBeacon(i);
+      pb.root.visible = true;
+      pb.root.position.set(ping.position.x, Math.max(0, ping.position.y * 0.15), ping.position.z);
+
+      const hex =
+        ping.kind === 'enemy' ? 0xef4444 : ping.kind === 'breach' ? 0xf59e0b : 0x38bdf8;
+      const rem = Math.max(0, ping.duration - ping.age);
+      const fade = rem < 1.2 ? rem / 1.2 : 1;
+
+      pb.diamondMat.color.setHex(hex);
+      pb.diamondMat.emissive.setHex(hex);
+      pb.diamondMat.emissiveIntensity = (1.8 + 0.6 * Math.sin(time * 8 + i)) * fade;
+      pb.diamondMat.opacity = fade;
+      pb.diamond.position.y = 1.65 + Math.sin(time * 5.2 + i) * 0.14;
+      pb.diamond.rotation.y = time * 2.6 + i;
+
+      pb.stemMat.color.setHex(hex);
+      pb.stemMat.opacity = 0.52 * fade;
+
+      const wave = (time * 1.15 + i * 0.25) % 1;
+      const ringScale = 0.65 + wave * 1.35;
+      pb.ring.scale.set(ringScale, ringScale, 1);
+      pb.ringMat.color.setHex(hex);
+      pb.ringMat.opacity = (1 - wave) * 0.85 * fade;
+    }
+    for (let i = activePings.length; i < pingBeaconPool.length; i++) {
+      pingBeaconPool[i].root.visible = false;
+    }
+
+    // Sync 3D Recon Drone mesh when active in planning phase (`snapshot.reconState`)
+    const recon = snapshot.reconState;
+    const showDrone = Boolean(recon?.active && recon.mode === 'drone' && !snapshot.chase.active);
+    reconDroneGroup.visible = showDrone;
+    if (showDrone && recon) {
+      reconDroneGroup.position.set(recon.dronePos.x, 0, recon.dronePos.z);
+      reconDroneGroup.rotation.y = recon.droneYaw;
+    }
+
     // Getaway van lights up when OnGetawayTriggered fires!
     if (snapshot.getawayEvent?.triggered) {
       const flash = Math.sin(time * 14) > 0;
@@ -3658,6 +3802,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     roadblockVisuals.clear();
     doorHighlightExtras.clear();
     captainBeaconPool.length = 0;
+    pingBeaconPool.length = 0;
     rearSmokePool.length = 0;
     for (const g of ownedGeometries) g.dispose();
     for (const m of ownedMaterials) m.dispose();
