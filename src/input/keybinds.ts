@@ -18,11 +18,25 @@ export type KeyAction =
   | 'regroup'
   | 'flashbang'
   | 'smoke'
+  | 'c4Breach'
+  | 'flashlight'
+  | 'ping'
   | 'leanLeft'
   | 'leanRight'
   | 'toggleView'
+  | 'reconToggle'
+  | 'readyUp'
+  | 'squad1'
+  | 'squad2'
+  | 'squad3'
+  | 'squadAll'
   | 'buyMenu'
   | 'seatSwap'
+  | 'chaseCam'
+  | 'voiceMute'
+  | 'voiceChannel'
+  | 'pushToTalk'
+  | 'textChat'
   | 'serverBrowser'
   | 'creator'
   | 'ranks';
@@ -80,15 +94,29 @@ export const KEY_ACTION_META: readonly KeyActionMeta[] = [
   { action: 'interact', label: 'Interact / Breach', group: 'COMBAT' },
   { action: 'flashbang', label: 'Flashbang', group: 'COMBAT' },
   { action: 'smoke', label: 'Smoke Grenade', group: 'COMBAT' },
+  { action: 'c4Breach', label: 'C4 Breach Charge', group: 'COMBAT' },
+  { action: 'flashlight', label: 'Tactical Flashlight', group: 'COMBAT' },
   { action: 'seatSwap', label: 'Vehicle Seat Swap', group: 'COMBAT' },
-  { action: 'squadOrder', label: 'Squad Order', group: 'TACTICAL' },
+  { action: 'chaseCam', label: 'Cockpit / Chase Cam', group: 'COMBAT' },
+  { action: 'squadOrder', label: 'Squad Order / Hold Wheel', group: 'TACTICAL' },
   { action: 'goCode', label: 'Execute Go-Code', group: 'TACTICAL' },
   { action: 'regroup', label: 'Squad Regroup', group: 'TACTICAL' },
+  { action: 'ping', label: '3D Tactical Ping', group: 'TACTICAL' },
+  { action: 'squad1', label: 'Select Squadmate 1', group: 'TACTICAL' },
+  { action: 'squad2', label: 'Select Squadmate 2', group: 'TACTICAL' },
+  { action: 'squad3', label: 'Select Squadmate 3', group: 'TACTICAL' },
+  { action: 'squadAll', label: 'Select All Squad', group: 'TACTICAL' },
   { action: 'toggleView', label: 'FPS / Top-Down View', group: 'TACTICAL' },
-  { action: 'buyMenu', label: 'CS Buy Menu', group: 'INTERFACE' },
+  { action: 'reconToggle', label: 'Recon Drone / CCTV', group: 'TACTICAL' },
+  { action: 'readyUp', label: 'Planning Ready Up', group: 'TACTICAL' },
+  { action: 'voiceMute', label: 'Mic Mute / Unmute', group: 'INTERFACE' },
+  { action: 'voiceChannel', label: 'Team / Proximity Voice', group: 'INTERFACE' },
+  { action: 'pushToTalk', label: 'Push-To-Talk (Hold)', group: 'INTERFACE' },
+  { action: 'textChat', label: 'Team / All Text Chat', group: 'INTERFACE' },
+  { action: 'buyMenu', label: 'Buy Menu', group: 'INTERFACE' },
   { action: 'serverBrowser', label: 'Server Browser', group: 'INTERFACE' },
   { action: 'creator', label: 'Operator Creator', group: 'INTERFACE' },
-  { action: 'ranks', label: 'Ranks & 470 Badges', group: 'INTERFACE' },
+  { action: 'ranks', label: 'Ranks & Achievements', group: 'INTERFACE' },
 ] as const;
 
 export const DEFAULT_KEYBINDS: KeyBindings = {
@@ -106,11 +134,25 @@ export const DEFAULT_KEYBINDS: KeyBindings = {
   regroup: 'KeyQ',
   flashbang: 'KeyX',
   smoke: 'KeyH',
+  c4Breach: 'Digit4',
+  flashlight: 'KeyN',
+  ping: 'AltLeft',
   leanLeft: 'KeyZ',
   leanRight: 'KeyV',
   toggleView: 'Tab',
+  reconToggle: 'KeyV',
+  readyUp: 'F4',
+  squad1: 'Digit1',
+  squad2: 'Digit2',
+  squad3: 'Digit3',
+  squadAll: 'Digit0',
   buyMenu: 'KeyU',
   seatSwap: 'KeyV',
+  chaseCam: 'KeyC',
+  voiceMute: 'KeyI',
+  voiceChannel: 'KeyO',
+  pushToTalk: 'CapsLock',
+  textChat: 'Enter',
   serverBrowser: 'KeyB',
   creator: 'KeyK',
   ranks: 'KeyL',

@@ -500,6 +500,12 @@ function bootstrap(): void {
     onToggleInstall: toggleInstall,
     onOpenMenu: () => setMenuOpen(true),
     onOpenSettings: toggleSettings,
+    onOpenKeybinds: () => {
+      if (!settingsPanel.isOpen()) {
+        toggleSettings();
+      }
+      settingsPanel.openTab('controls');
+    },
     onTriggerPwaInstall: triggerPwaInstall,
     onSignInGoogle: (tokenOrName) => void netClient.signInWithGoogle(tokenOrName),
     onPlayAsGuest: () => netClient.playAsGuest(),
@@ -756,7 +762,8 @@ function bootstrap(): void {
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) {
       return;
     }
-    if ((e.code === 'AltLeft' || e.code === 'KeyJ') && !e.repeat && !aaaMenu.isOpen()) {
+    const kb = gameSettings.keybinds;
+    if ((e.code === kb.ping || e.code === 'KeyJ') && !e.repeat && !aaaMenu.isOpen()) {
       e.preventDefault();
       if (netClient.isConnected()) {
         netClient.sendPing();
@@ -765,7 +772,7 @@ function bootstrap(): void {
       }
       return;
     }
-    if (e.code === 'KeyV' && !e.repeat && !aaaMenu.isOpen()) {
+    if (e.code === kb.reconToggle && !e.repeat && !aaaMenu.isOpen()) {
       const snap = sim.getSnapshot();
       if (snap.phase === 'planning' && !snap.chase.active) {
         e.preventDefault();
@@ -773,15 +780,15 @@ function bootstrap(): void {
         return;
       }
     }
-    if ((e.code === 'KeyQ' || e.code === 'KeyE') && !e.repeat && !aaaMenu.isOpen()) {
+    if ((e.code === kb.regroup || e.code === kb.interact) && !e.repeat && !aaaMenu.isOpen()) {
       const snap = sim.getSnapshot();
       if (snap.phase === 'planning' && snap.reconState?.active && snap.reconState.mode === 'cctv') {
         e.preventDefault();
-        sim.cycleCctvCamera(e.code === 'KeyE' ? 1 : -1);
+        sim.cycleCctvCamera(e.code === kb.interact ? 1 : -1);
         return;
       }
     }
-    if (e.code === 'KeyC' && !e.repeat && !aaaMenu.isOpen()) {
+    if (e.code === kb.chaseCam && !e.repeat && !aaaMenu.isOpen()) {
       const snap = netClient.isConnected()
         ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
         : sim.getSnapshot();
@@ -797,7 +804,7 @@ function bootstrap(): void {
     } else if (e.code === 'F3' && !e.repeat) {
       e.preventDefault();
       hud.toggleDebugTelemetry();
-    } else if (e.code === 'F4' && !e.repeat) {
+    } else if (e.code === kb.readyUp && !e.repeat) {
       const snap = netClient.isConnected()
         ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
         : sim.getSnapshot();
@@ -808,23 +815,23 @@ function bootstrap(): void {
         if (netClient.isConnected()) netClient.sendReadyUp(nextReady);
         else sim.setPlayerReady(myId, nextReady);
       }
-    } else if (e.code === 'KeyI' && !e.repeat && !aaaMenu.isOpen()) {
+    } else if (e.code === kb.voiceMute && !e.repeat && !aaaMenu.isOpen()) {
       e.preventDefault();
       const st = voiceChat.getLocalState();
       if (!st.micEnabled && !st.listenOnly) void voiceChat.enableMic();
       else voiceChat.toggleMute();
-    } else if (e.code === 'KeyO' && !e.repeat && !aaaMenu.isOpen()) {
+    } else if (e.code === kb.voiceChannel && !e.repeat && !aaaMenu.isOpen()) {
       e.preventDefault();
       voiceChat.toggleChannel();
-    } else if (e.code === 'CapsLock' && !e.repeat && !aaaMenu.isOpen()) {
+    } else if (e.code === kb.pushToTalk && !e.repeat && !aaaMenu.isOpen()) {
       const st = voiceChat.getLocalState();
       if (!st.micEnabled && !st.listenOnly) void voiceChat.enableMic();
       voiceChat.setPushToTalkHeld(true);
-    } else if (e.code === 'Enter' && !e.repeat && !aaaMenu.isOpen()) {
+    } else if (e.code === kb.textChat && !e.repeat && !aaaMenu.isOpen()) {
       e.preventDefault();
       input.releasePointerLock();
       hud.openChatInput();
-    } else if ((e.code === 'KeyY' || e.code === 'KeyN') && !e.repeat && !aaaMenu.isOpen()) {
+    } else if ((e.code === 'KeyY' || e.code === 'KeyN' || e.code === kb.flashlight) && !e.repeat && !aaaMenu.isOpen()) {
       const snap = netClient.isConnected()
         ? (netClient.getLatestSnapshot() ?? sim.getSnapshot())
         : sim.getSnapshot();
@@ -832,20 +839,20 @@ function bootstrap(): void {
       const pendingOrder = snap.captainOrders.find(
         (o) => o.targetUnitId === myId && o.status === 'pending'
       );
-      if (pendingOrder) {
+      if (pendingOrder && (e.code === 'KeyY' || e.code === 'KeyN')) {
         e.preventDefault();
         const resp = e.code === 'KeyY' ? 'roger' : 'declined';
         if (netClient.isConnected()) netClient.sendOrderResponse(resp);
         else sim.respondToCaptainOrder(myId, resp);
-      } else if (e.code === 'KeyN') {
+      } else if (e.code === kb.flashlight) {
         e.preventDefault();
         if (netClient.isConnected()) netClient.sendToggleAttachment('flashlight');
         else sim.toggleAttachment('flashlight');
       }
-    } else if (e.code === gameSettings.keybinds.creator && !e.repeat) {
+    } else if (e.code === kb.creator && !e.repeat) {
       e.preventDefault();
       toggleCreator();
-    } else if (e.code === gameSettings.keybinds.ranks && !e.repeat) {
+    } else if (e.code === kb.ranks && !e.repeat) {
       e.preventDefault();
       toggleRanks();
     } else if (e.code === 'Escape') {
@@ -882,7 +889,7 @@ function bootstrap(): void {
   });
 
   window.addEventListener('keyup', (e) => {
-    if (e.code === 'CapsLock') {
+    if (e.code === gameSettings.keybinds.pushToTalk) {
       voiceChat.setPushToTalkHeld(false);
     }
   });

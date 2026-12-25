@@ -269,10 +269,10 @@ export class InputManager {
       this.keys.add(e.code);
 
       if (!e.repeat) {
-        if (e.code === 'Digit1') this.dispatchSelectSlot(1);
-        else if (e.code === 'Digit2') this.dispatchSelectSlot(2);
-        else if (e.code === 'Digit3') this.dispatchSelectSlot(3);
-        else if (e.code === 'Digit0' || e.code === 'Backquote') this.dispatchSelectSlot(0);
+        if (e.code === kb.squad1) this.dispatchSelectSlot(1);
+        else if (e.code === kb.squad2) this.dispatchSelectSlot(2);
+        else if (e.code === kb.squad3) this.dispatchSelectSlot(3);
+        else if (e.code === kb.squadAll || e.code === 'Backquote') this.dispatchSelectSlot(0);
 
         if (e.code === kb.goCode) this.goCodePressed = true;
         if (e.code === kb.regroup) this.regroupPressed = true;
@@ -314,7 +314,7 @@ export class InputManager {
           if (e.code === kb.smoke) {
             this.smokePressed = true;
           }
-          if (e.code === 'Digit4') {
+          if (e.code === kb.c4Breach) {
             this.c4Pressed = true;
           }
         } else {

@@ -1172,8 +1172,9 @@
 
 /* Bottom-Left Visual Vitals Card */
 .aaa-vitals-card {
-  min-width: 240px;
-  padding: 12px 14px;
+  width: 236px;
+  max-width: 240px;
+  padding: 10px 12px;
   border-radius: 6px;
   background: var(--aaa-bg-obsidian);
   backdrop-filter: blur(14px);
@@ -1268,8 +1269,9 @@
 
 /* Bottom-Right Visual Weapon & Gear Card */
 .aaa-weapon-card {
-  min-width: 256px;
-  padding: 12px 14px;
+  width: 255px;
+  max-width: 255px;
+  padding: 10px 12px;
   border-radius: 6px;
   background: var(--aaa-bg-obsidian);
   backdrop-filter: blur(14px);
@@ -1374,6 +1376,10 @@
 
 /* Center-Bottom Clean Keycap Context Prompt */
 .context-prompt {
+  top: auto !important;
+  bottom: 48px !important;
+  left: 50% !important;
+  transform: translateX(-50%) !important;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1454,14 +1460,15 @@
 /* ==================== SQUAD ROSTER & ORDER STRIP (#106) ==================== */
 .aaa-squad-roster {
   position: fixed;
-  left: 18px;
-  bottom: 164px;
+  left: 16px;
+  bottom: 152px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   pointer-events: auto;
   z-index: 16;
-  max-width: 260px;
+  width: 236px;
+  max-width: 236px;
 }
 .aaa-squad-roster.hidden {
   display: none !important;
@@ -1813,14 +1820,15 @@
 /* ==================== VOICE CHAT & TEXT COMMS WIDGET (#117) ==================== */
 .aaa-comms-dock {
   position: fixed;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  right: 16px;
+  bottom: 154px;
+  left: auto;
+  transform: none;
   z-index: 19;
   pointer-events: auto;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-end;
   gap: 6px;
 }
 .aaa-comms-dock.hidden {
@@ -1896,27 +1904,29 @@
   color: #fef3c7;
 }
 .aaa-chat-overlay {
-  width: 380px;
+  width: 300px;
   max-width: 90vw;
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 3px;
   pointer-events: none;
 }
 .aaa-chat-float-list {
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 3px;
   max-height: 150px;
   overflow-y: auto;
   pointer-events: none;
 }
 .aaa-chat-float-line {
-  align-self: flex-start;
+  align-self: flex-end;
   padding: 2px 7px;
   border-radius: 3px;
   background: rgba(9, 14, 26, 0.42);
-  border-left: 2px solid rgba(56, 189, 248, 0.75);
+  border-right: 2px solid rgba(56, 189, 248, 0.75);
   font-size: 11px;
   line-height: 1.35;
   color: #f8fafc;
@@ -1926,7 +1936,7 @@
   animation: aaaSlideInRight 0.16s ease-out;
 }
 .aaa-chat-float-line.all {
-  border-left-color: rgba(250, 204, 21, 0.85);
+  border-right-color: rgba(250, 204, 21, 0.85);
 }
 .aaa-chat-float-line.fading {
   opacity: 0.35;
@@ -2263,21 +2273,24 @@
 /* ==================== SMART CONTEXTUAL CONTROLS STRIP & TOOLTIPS (#206) ==================== */
 .aaa-ctx-controls {
   position: fixed;
-  bottom: 54px;
+  bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 16;
   pointer-events: none;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 4px 12px;
+  justify-content: center;
+  gap: 8px;
+  max-width: calc(100vw - 560px);
+  overflow: hidden;
+  padding: 4px 11px;
   border-radius: 99px;
-  background: rgba(9, 14, 26, 0.72);
+  background: rgba(9, 14, 26, 0.78);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  font-size: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  font-size: 10.5px;
   font-weight: 800;
   color: #cbd5e1;
   white-space: nowrap;

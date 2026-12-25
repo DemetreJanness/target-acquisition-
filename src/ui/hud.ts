@@ -44,6 +44,7 @@ export interface HudCallbacks {
   onToggleInstall: () => void;
   onOpenMenu: () => void;
   onOpenSettings: () => void;
+  onOpenKeybinds: () => void;
   onTriggerPwaInstall: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   onSignInGoogle: (tokenOrName: string) => void;
   onPlayAsGuest: () => void;
@@ -743,6 +744,11 @@ export class TacticalHUD {
           : 'MIC LIVE'
         : 'MIC MUTED';
 
+    const kb = this.settings.keybinds;
+    const micKey = formatKeyLabel(kb.voiceMute);
+    const chanKey = formatKeyLabel(kb.voiceChannel);
+    const chatKey = formatKeyLabel(kb.textChat);
+    const pttKey = formatKeyLabel(kb.pushToTalk);
     this.commsDockEl.innerHTML = `
       ${
         activeSpeakers.length > 0
@@ -768,14 +774,14 @@ export class TacticalHUD {
         </div>
       </div>
       <div class="aaa-comms-pill">
-        <button class="aaa-comms-btn ${micLive ? 'mic-live' : 'mic-muted'}" data-comms="mic" title="${this.escapeHtml(voiceLocal.micError || 'Toggle Microphone [I] • Hold [CapsLock] PTT')}">
-          ${getIconSvg('volume', 12)} [I] ${micLabel}
+        <button class="aaa-comms-btn ${micLive ? 'mic-live' : 'mic-muted'}" data-comms="mic" title="${this.escapeHtml(voiceLocal.micError || `Toggle Microphone [${micKey}] • Hold [${pttKey}] PTT`)}">
+          ${getIconSvg('volume', 12)} [${micKey}] ${micLabel}
         </button>
-        <button class="aaa-comms-btn ${voiceLocal.channel === 'proximity' ? 'chan-prox' : 'chan-team'}" data-comms="channel" title="Switch Voice Channel [O]">
-          [O] ${voiceLocal.channel === 'proximity' ? '🔊 PROXIMITY ALL' : '📻 TEAM RADIO'}
+        <button class="aaa-comms-btn ${voiceLocal.channel === 'proximity' ? 'chan-prox' : 'chan-team'}" data-comms="channel" title="Switch Voice Channel [${chanKey}]">
+          [${chanKey}] ${voiceLocal.channel === 'proximity' ? '🔊 PROXIMITY ALL' : '📻 TEAM RADIO'}
         </button>
-        <button class="aaa-comms-btn" data-comms="chat" title="Chat [Enter]">
-          [ENTER] CHAT
+        <button class="aaa-comms-btn" data-comms="chat" title="Chat [${chatKey}]">
+          [${chatKey}] CHAT
         </button>
       </div>
     `;
@@ -859,6 +865,10 @@ export class TacticalHUD {
     this.minimapFrameEl.classList.toggle('hidden', !next.showMinimap);
     this.applyCrosshairColor();
     this.lastWeaponHudSig = '';
+    this.lastCtxControlsSig = '';
+    this.lastPlanningSig = '';
+    this.lastSquadRosterSig = '';
+    this.lastCommsSig = '';
   }
 
   private applyCrosshairColor(): void {
@@ -1101,18 +1111,21 @@ export class TacticalHUD {
     const readyCount = snapshot.readyPlayerIds.length;
     const amReady = snapshot.readyPlayerIds.includes(snapshot.commanderId);
     const reconActive = Boolean(snapshot.reconState?.active);
-    const sig = `${tStr}|${readyCount}/${humans}|${amReady}|${snapshot.playerFaction}|${reconActive}`;
+    const kb = this.settings.keybinds;
+    const readyKey = formatKeyLabel(kb.readyUp);
+    const reconKey = formatKeyLabel(kb.reconToggle);
+    const sig = `${tStr}|${readyCount}/${humans}|${amReady}|${snapshot.playerFaction}|${reconActive}|${readyKey}|${reconKey}`;
     if (sig === this.lastPlanningSig) return;
     this.lastPlanningSig = sig;
 
     const reconLabel =
       snapshot.playerFaction === 'order'
         ? reconActive
-          ? 'EXIT CCTV [V]'
-          : 'VIEW CCTV FEEDS [V]'
+          ? `EXIT CCTV [${reconKey}]`
+          : `VIEW CCTV FEEDS [${reconKey}]`
         : reconActive
-          ? 'EXIT DRONE [V]'
-          : 'LAUNCH RECON DRONE [V]';
+          ? `EXIT DRONE [${reconKey}]`
+          : `LAUNCH RECON DRONE [${reconKey}]`;
 
     this.planningBarEl.innerHTML = `
       <div class="aaa-plan-top">
@@ -1122,7 +1135,7 @@ export class TacticalHUD {
       </div>
       <div class="aaa-plan-actions">
         <button class="aaa-ready-btn ${amReady ? 'is-ready' : ''}" data-plan="ready" data-tooltip="Mark ready to start round immediately">
-          ${amReady ? '✓ READY — WAITING [F4]' : '✓ READY UP [F4]'}
+          ${amReady ? `✓ READY — WAITING [${readyKey}]` : `✓ READY UP [${readyKey}]`}
         </button>
         <button class="aaa-plan-team-btn ${reconActive ? 'order active' : ''}" data-plan="recon" data-tooltip="Scout enemies before the round starts">
           ${getIconSvg('radar', 12)} ${reconLabel}
@@ -1133,8 +1146,11 @@ export class TacticalHUD {
         <button class="aaa-plan-team-btn outlaw ${snapshot.playerFaction === 'outlaw' ? 'active' : ''}" data-plan-team="outlaw">
           ${getIconSvg('ratEmblem', 12)} RATS
         </button>
+        <button class="aaa-plan-team-btn" data-plan="keybinds" data-tooltip="Customize all keyboard controls">
+          ${getIconSvg('keyboard', 12)} KEYBINDS
+        </button>
       </div>
-      <div class="aaa-plan-hint">Plan routes [Tab] • Recon [V] • Buy gear [U] • Ready up [F4] to breach!</div>
+      <div class="aaa-plan-hint">Plan [${formatKeyLabel(kb.toggleView)}] • Recon [${reconKey}] • Buy [${formatKeyLabel(kb.buyMenu)}] • Ready up [${readyKey}] to breach!</div>
     `;
 
     this.planningBarEl.querySelector('[data-plan="ready"]')?.addEventListener('click', (e) => {
@@ -1144,6 +1160,10 @@ export class TacticalHUD {
     this.planningBarEl.querySelector('[data-plan="recon"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.callbacks.onToggleRecon();
+    });
+    this.planningBarEl.querySelector('[data-plan="keybinds"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onOpenKeybinds();
     });
     this.planningBarEl.querySelectorAll('[data-plan-team]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -1222,58 +1242,60 @@ export class TacticalHUD {
   }
 
   private renderContextualControls(snapshot: MatchSnapshot, mode: CameraMode): void {
-    if (snapshot.roundOver) {
+    // Hide contextual strip when Top-Down Planning Bottom Bar is visible (zero bottom-center overlap!)
+    if (snapshot.roundOver || (mode === 'topdown' && !snapshot.chase.active && !snapshot.reconState?.active)) {
       this.ctxControlsEl.classList.add('hidden');
       return;
     }
     this.ctxControlsEl.classList.remove('hidden');
     const rs = snapshot.reconState;
+    const kb = this.settings.keybinds;
     let items: Array<[string, string]>;
     if (rs?.active && snapshot.phase === 'planning') {
       items =
         rs.mode === 'cctv'
           ? [
-              ['Q/E', 'Cycle Cam'],
-              ['V', 'Exit CCTV'],
-              ['F4', 'Ready Up'],
+              [`${formatKeyLabel(kb.regroup)}/${formatKeyLabel(kb.interact)}`, 'Cycle Cam'],
+              [formatKeyLabel(kb.reconToggle), 'Exit CCTV'],
+              [formatKeyLabel(kb.readyUp), 'Ready Up'],
             ]
           : [
               ['WASD', 'Drive Drone'],
-              ['V', 'Exit Drone'],
-              ['F4', 'Ready Up'],
+              [formatKeyLabel(kb.reconToggle), 'Exit Drone'],
+              [formatKeyLabel(kb.readyUp), 'Ready Up'],
             ];
     } else if (snapshot.phase === 'planning') {
       items = [
-        ['F4', 'Ready'],
-        ['Tab', 'Plan'],
-        ['V', snapshot.playerFaction === 'order' ? 'CCTV' : 'Drone'],
-        ['U', 'Buy'],
-        ['O', 'Voice'],
+        [formatKeyLabel(kb.readyUp), 'Ready'],
+        [formatKeyLabel(kb.toggleView), 'Plan'],
+        [formatKeyLabel(kb.reconToggle), snapshot.playerFaction === 'order' ? 'CCTV' : 'Drone'],
+        [formatKeyLabel(kb.buyMenu), 'Buy'],
+        [formatKeyLabel(kb.voiceChannel), 'Voice'],
       ];
     } else if (snapshot.chase.active) {
       items = [
-        ['Shift', 'NOS'],
-        ['Space', 'Drift'],
-        ['F', snapshot.chase.countermeasureLabel ?? 'Countermeasure'],
-        ['C', 'Cam'],
-        ['V', 'Gunner'],
+        [formatKeyLabel(kb.sprint), 'NOS'],
+        [formatKeyLabel(kb.jumpVault), 'Drift'],
+        [formatKeyLabel(kb.squadOrder), snapshot.chase.countermeasureLabel ?? 'Countermeasure'],
+        [formatKeyLabel(kb.chaseCam), 'Cam'],
+        [formatKeyLabel(kb.seatSwap), 'Gunner'],
       ];
     } else if (mode === 'topdown') {
       items = [
         ['LMB', 'Select'],
         ['RMB', 'Move/Stack'],
-        ['G', 'Go-Code'],
-        ['Alt', 'Ping'],
-        ['Tab', 'FPS'],
+        [formatKeyLabel(kb.goCode), 'Go-Code'],
+        [formatKeyLabel(kb.ping), 'Ping'],
+        [formatKeyLabel(kb.toggleView), 'FPS'],
       ];
     } else {
       items = [
         ['RMB', 'Zoom'],
-        ['F', 'Hold Wheel'],
-        ['Alt', 'Ping'],
-        ['H', 'Smoke'],
-        ['4', 'C4'],
-        ['N', 'Light'],
+        [formatKeyLabel(kb.squadOrder), 'Hold Wheel'],
+        [formatKeyLabel(kb.ping), 'Ping'],
+        [formatKeyLabel(kb.smoke), 'Smoke'],
+        [formatKeyLabel(kb.c4Breach), 'C4'],
+        [formatKeyLabel(kb.flashlight), 'Light'],
       ];
     }
 
@@ -2109,9 +2131,9 @@ export class TacticalHUD {
           <span class="aaa-keycap">${formatKeyLabel(kb.smoke)}</span>
           <span>${snapshot.playerSmokes}</span>
         </span>
-        <span class="aaa-gear-slot ${c4Count === 0 ? 'empty' : ''}" title="C4 Breach Charge [4]">
+        <span class="aaa-gear-slot ${c4Count === 0 ? 'empty' : ''}" title="C4 Breach Charge [${formatKeyLabel(kb.c4Breach)}]">
           ${getIconSvg('c4', 13)}
-          <span class="aaa-keycap">4</span>
+          <span class="aaa-keycap">${formatKeyLabel(kb.c4Breach)}</span>
           <span>${c4Count}</span>
         </span>
         <span class="aaa-gear-slot" title="Buy Menu">

@@ -38,9 +38,9 @@ const GROUP_ORDER: readonly KeyActionGroup[] = ['MOVEMENT', 'COMBAT', 'TACTICAL'
 
 const GROUP_LABELS: Record<KeyActionGroup, string> = {
   MOVEMENT: 'MOVEMENT & STANCE',
-  COMBAT: 'WEAPONS & GADGETS',
-  TACTICAL: 'SQUAD & VIEW',
-  INTERFACE: 'MENUS & OVERLAYS',
+  COMBAT: 'COMBAT & GEAR',
+  TACTICAL: 'SQUAD & TACTICAL',
+  INTERFACE: 'COMMS & MENUS',
 };
 
 function injectStyles(): void {
@@ -692,6 +692,13 @@ export class SettingsPanel {
     }
   }
 
+  public openTab(tab: SettingsTab): void {
+    this.activeTab = tab;
+    this.updateTabButtons();
+    this.setOpen(true);
+    this.renderBody();
+  }
+
   public isListeningForKey(): boolean {
     return this.listeningAction !== null;
   }
@@ -787,17 +794,35 @@ export class SettingsPanel {
   }
 
   private renderControlsTab(): void {
+    // Detect shared key codes across actions for clear conflict visibility
+    const codeOwners = new Map<string, string[]>();
+    for (const meta of KEY_ACTION_META) {
+      const code = this.settings.keybinds[meta.action];
+      if (!code) continue;
+      const list = codeOwners.get(code) ?? [];
+      list.push(meta.label);
+      codeOwners.set(code, list);
+    }
+
     const groupsHtml = GROUP_ORDER.map((group) => {
       const items = KEY_ACTION_META.filter((m) => m.group === group);
       const rows = items
         .map((item) => {
           const isListening = this.listeningAction === item.action;
-          const label = isListening
-            ? 'PRESS KEY...'
-            : formatKeyLabel(this.settings.keybinds[item.action]);
+          const code = this.settings.keybinds[item.action];
+          const label = isListening ? 'PRESS KEY...' : formatKeyLabel(code);
+          const owners = (codeOwners.get(code) ?? []).filter((l) => l !== item.label);
+          const hasConflict = owners.length > 0;
           return `
             <div class="ta-kb-row">
-              <span class="ta-kb-label">${item.label}</span>
+              <span class="ta-kb-label">
+                ${item.label}
+                ${
+                  hasConflict
+                    ? `<span style="margin-left:5px;padding:1px 4px;border-radius:2px;font-size:8.5px;font-weight:900;background:rgba(234,179,8,0.22);border:1px solid rgba(250,204,21,0.55);color:#fde047;" title="Also bound to: ${owners.join(', ')}">SHARED</span>`
+                    : ''
+                }
+              </span>
               <button
                 type="button"
                 class="ta-keycap-btn${isListening ? ' listening' : ''}"

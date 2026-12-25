@@ -174,7 +174,7 @@ export class AAAMenu {
           <button class="aaa-menu-tab" data-aaa="servers" data-tooltip="Browse live multiplayer rooms or host your own">${getIconSvg('servers', 13)} SERVERS</button>
           <button class="aaa-menu-tab" data-aaa="creator" data-tooltip="Customize Enforcer &amp; Rat faces, gear &amp; weapon camos">${getIconSvg('operator', 13)} OPERATORS</button>
           <button class="aaa-menu-tab" data-aaa="ranks" data-tooltip="View Ranked Leaderboard &amp; 536 Achievements">${getIconSvg('trophy', 13)} RANKS</button>
-          <button class="aaa-menu-tab" data-aaa="settings" data-tooltip="Rebind controls, aim sensitivity, FOV, audio &amp; graphics">${getIconSvg('settings', 13)} SETTINGS</button>
+          <button class="aaa-menu-tab" data-aaa="settings" data-tooltip="Rebind controls, aim sensitivity, FOV, audio &amp; graphics">${getIconSvg('settings', 13)} CONTROLS &amp; SETTINGS</button>
           <button class="aaa-menu-tab" data-aaa="guide" data-tooltip="Tactical Field Guide &amp; Interactive Bootcamp">${getIconSvg('guide', 13)} GUIDE</button>
           <button class="aaa-menu-tab install-accent" data-aaa="install-pwa" data-tooltip="Install standalone desktop app or share game link">
             ${getIconSvg('download', 13)} ${isInstalled ? 'INSTALLED' : 'INSTALL'}
