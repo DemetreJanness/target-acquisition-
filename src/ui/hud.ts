@@ -118,6 +118,9 @@ export class TacticalHUD {
   private lastCtxControlsSig = '';
   private lastReconSig = '';
   private lastKillCamSig = '';
+  private lastCountdownPhase: MatchSnapshot['phase'] = 'planning';
+  private lastCountdownSec = -1;
+  private breachBurstUntilMs = 0;
   private lastRoleKey = '';
   private roleBannerUntilMs = 0;
   private chatOpen = false;
@@ -146,6 +149,7 @@ export class TacticalHUD {
   private readonly ctxControlsEl: HTMLDivElement;
   private readonly reconOverlayEl: HTMLDivElement;
   private readonly killCamEl: HTMLDivElement;
+  private readonly countdownEl: HTMLDivElement;
   private readonly fpsLayerEl: HTMLDivElement;
   private readonly awpScopeEl: HTMLDivElement;
   private readonly topDownBarEl: HTMLDivElement;
@@ -286,6 +290,11 @@ export class TacticalHUD {
     this.killCamEl = document.createElement('div');
     this.killCamEl.className = 'aaa-killcam-overlay hidden';
     this.root.appendChild(this.killCamEl);
+
+    // 2m. Big 10-Second Round-Start Countdown Overlay
+    this.countdownEl = document.createElement('div');
+    this.countdownEl.className = 'aaa-countdown-overlay hidden';
+    this.root.appendChild(this.countdownEl);
 
     // 3. Top-right Kill Feed
     this.killFeedEl = document.createElement('div');
@@ -879,6 +888,7 @@ export class TacticalHUD {
     this.renderScoreboard(snapshot, netState);
     this.renderRoleBanner(snapshot);
     this.renderPlanningBar(snapshot);
+    this.renderCountdown(snapshot);
     this.renderReconOverlay(snapshot);
     this.renderCaptainOrderBanner(snapshot);
     this.renderSquadRoster(snapshot, mode);
@@ -1144,6 +1154,50 @@ export class TacticalHUD {
         }
       });
     });
+  }
+
+  private renderCountdown(snapshot: MatchSnapshot): void {
+    const now = performance.now();
+    if (this.lastCountdownPhase === 'planning' && snapshot.phase === 'live') {
+      this.breachBurstUntilMs = now + 900;
+      this.lastCountdownSec = 0;
+      this.countdownEl.classList.remove('hidden');
+      this.countdownEl.innerHTML = `
+        <div class="aaa-cd-label">WEAPONS HOT</div>
+        <div class="aaa-cd-num cd-go">BREACH!</div>
+      `;
+    }
+    this.lastCountdownPhase = snapshot.phase;
+
+    if (snapshot.roundOver) {
+      this.countdownEl.classList.add('hidden');
+      this.lastCountdownSec = -1;
+      return;
+    }
+
+    if (snapshot.phase === 'planning' && snapshot.planningTimer <= 10 && snapshot.planningTimer > 0) {
+      const sec = Math.ceil(snapshot.planningTimer);
+      this.countdownEl.classList.remove('hidden');
+      if (sec !== this.lastCountdownSec) {
+        this.lastCountdownSec = sec;
+        const cls = sec >= 6 ? 'cd-ice' : sec >= 4 ? 'cd-amber' : 'cd-red';
+        this.countdownEl.innerHTML = `
+          <div class="aaa-cd-label">BREACH IN</div>
+          <div class="aaa-cd-num ${cls}">${sec}</div>
+        `;
+      }
+      return;
+    }
+
+    if (now < this.breachBurstUntilMs) {
+      this.countdownEl.classList.remove('hidden');
+      return;
+    }
+
+    if (!this.countdownEl.classList.contains('hidden')) {
+      this.countdownEl.classList.add('hidden');
+      this.lastCountdownSec = -1;
+    }
   }
 
   private renderReconOverlay(snapshot: MatchSnapshot): void {

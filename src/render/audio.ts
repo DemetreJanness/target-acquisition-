@@ -491,6 +491,27 @@ export class TacticalAudio {
     this.playTone(1460, 690, 0.2, 'sawtooth', 0.05, 0.18);
   }
 
+  /**
+   * 10-second round-start countdown audio cues:
+   * - 10..4: subtle tactical pip
+   * - 3..1: sharper tension double-tone
+   * - 0: punchy GO / BREACH chord
+   */
+  public playCountdownTick(secondsLeft: number): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    if (secondsLeft <= 0) {
+      this.playTone(135, 52, 0.18, 'sine', 0.28, 0);
+      this.playTone(523.25, 523.25, 0.22, 'triangle', 0.16, 0);
+      this.playTone(659.25, 659.25, 0.24, 'triangle', 0.15, 0.02);
+      this.playTone(1046.5, 1046.5, 0.28, 'sine', 0.14, 0.04);
+    } else if (secondsLeft <= 3) {
+      this.playTone(980, 920, 0.09, 'triangle', 0.18, 0);
+      this.playTick(1470, 0.06, 0.12, 0.03);
+    } else {
+      this.playTick(720, 0.045, 0.09, 0);
+    }
+  }
+
   private playTick(freq: number, dur: number, volume: number, delaySec = 0): void {
     if (!this.ctx || !this.out) return;
     const start = this.ctx.currentTime + delaySec;

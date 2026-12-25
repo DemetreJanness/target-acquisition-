@@ -902,6 +902,8 @@ function bootstrap(): void {
   let lastPlayerGear = 1;
   let lastNosBoosting = false;
   let sirenYelpTimer = 0;
+  let lastCountdownAudioPhase: string = 'planning';
+  let lastCountdownAudioSec = -1;
 
   const frame = (now: number): void => {
     requestAnimationFrame(frame);
@@ -968,6 +970,25 @@ function bootstrap(): void {
     } else if (snapshot.tick < lastHitAudioTick) {
       lastHitAudioTick = -1;
     }
+
+    // 10-second round-start countdown audio pips & BREACH GO chord (#215)
+    if (lastCountdownAudioPhase === 'planning' && snapshot.phase === 'live') {
+      audio.playCountdownTick(0);
+      lastCountdownAudioSec = -1;
+    } else if (
+      snapshot.phase === 'planning' &&
+      snapshot.planningTimer <= 10 &&
+      snapshot.planningTimer > 0
+    ) {
+      const sec = Math.ceil(snapshot.planningTimer);
+      if (sec !== lastCountdownAudioSec) {
+        lastCountdownAudioSec = sec;
+        audio.playCountdownTick(sec);
+      }
+    } else if (snapshot.phase !== 'planning') {
+      lastCountdownAudioSec = -1;
+    }
+    lastCountdownAudioPhase = snapshot.phase;
 
     if (snapshot.chase.active && !snapshot.roundOver) {
       const playerVeh =
