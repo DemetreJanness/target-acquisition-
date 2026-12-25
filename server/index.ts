@@ -148,6 +148,21 @@ const EMPTY_INTENT: InputIntent = {
  *     GET  /api/servers      -> lists active rooms
  *     POST /api/servers      -> spins up a new custom authoritative room
  */
+const VALID_SCENARIO_IDS: readonly ScenarioId[] = [
+  'heist_extract',
+  'vip_escort',
+  'tactical_raid',
+  'hot_pursuit',
+  'hostage_rescue',
+  'bomb_defusal',
+  'king_of_vault',
+  'convoy_ambush',
+];
+
+function isValidScenarioId(id: unknown): id is ScenarioId {
+  return typeof id === 'string' && (VALID_SCENARIO_IDS as readonly string[]).includes(id);
+}
+
 const rooms = new Map<string, GameRoom>();
 const allClients = new Map<string, ConnectedClient>();
 let roomCounter = 0;
@@ -562,25 +577,37 @@ function syncAndStepSecondaryChaseVehicles(
   }
 
   // Assign opposing-team pursuit cars to any unassigned secondary human drivers:
-  // Enforcers ('order') -> available Police Interceptors; Rats ('outlaw') -> Getaway Car if free
+  // Matches by vehicle faction first (handles both Hot Pursuit & Convoy Ambush cleanly!)
   for (const c of room.clients.values()) {
     if (c === primaryClient || c.isSpectator || !c.assignedUnitId || c.assignedVehicleId) continue;
 
-    if (c.faction === 'order') {
-      const freeInterceptor = snap.chase.vehicles.find(
-        (v) => v.kind === 'interceptor' && v.alive && !claimed.has(v.id)
+    if (c.faction === 'order' || c.faction === 'outlaw') {
+      const factionMatch = snap.chase.vehicles.find(
+        (v) =>
+          v.faction === c.faction &&
+          (v.kind === 'getaway_van' || v.kind === 'interceptor') &&
+          v.alive &&
+          !claimed.has(v.id)
       );
-      if (freeInterceptor) {
-        c.assignedVehicleId = freeInterceptor.id;
-        claimed.add(freeInterceptor.id);
-      }
-    } else if (c.faction === 'outlaw') {
-      const freeGetaway = snap.chase.vehicles.find(
-        (v) => v.kind === 'getaway_van' && v.alive && !claimed.has(v.id)
-      );
-      if (freeGetaway) {
-        c.assignedVehicleId = freeGetaway.id;
-        claimed.add(freeGetaway.id);
+      if (factionMatch) {
+        c.assignedVehicleId = factionMatch.id;
+        claimed.add(factionMatch.id);
+      } else if (c.faction === 'order') {
+        const freeInterceptor = snap.chase.vehicles.find(
+          (v) => v.kind === 'interceptor' && v.alive && !claimed.has(v.id)
+        );
+        if (freeInterceptor) {
+          c.assignedVehicleId = freeInterceptor.id;
+          claimed.add(freeInterceptor.id);
+        }
+      } else if (c.faction === 'outlaw') {
+        const freeGetaway = snap.chase.vehicles.find(
+          (v) => v.kind === 'getaway_van' && v.alive && !claimed.has(v.id)
+        );
+        if (freeGetaway) {
+          c.assignedVehicleId = freeGetaway.id;
+          claimed.add(freeGetaway.id);
+        }
       }
     }
   }
@@ -811,28 +838,48 @@ function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, d
       room.sim.triggerC4Breach(unit);
     }
 
-    // Secondary commander interact: breach nearby soft wall or open/close nearby door
+    // Secondary commander interact: bomb plant/defuse, breach nearby soft wall, or open/close nearby door
     if (intent.interactPressed) {
-      const nearWall = activeCols.find((c) => {
-        if (c.kind !== 'soft_wall') return false;
-        const cx = (c.minX + c.maxX) / 2;
-        const cz = (c.minZ + c.maxZ) / 2;
-        return Math.hypot(cx - unit.position.x, cz - unit.position.z) < 2.4;
-      });
-      if (nearWall) {
-        room.sim.breachSoftWall(nearWall.id);
-      } else {
-        let closestDoor = null;
-        let closestDist = 2.6;
-        for (const d of snap.doors) {
-          const dist = Math.hypot(d.centerPos.x - unit.position.x, d.centerPos.z - unit.position.z);
-          if (dist < closestDist) {
-            closestDist = dist;
-            closestDoor = d;
+      let handledBomb = false;
+      if (snap.phase !== 'planning' && snap.bombState) {
+        const site = snap.bombState.sitePos;
+        const distToSite = Math.hypot(site.x - unit.position.x, site.z - unit.position.z);
+        if (distToSite <= 2.6) {
+          if (unit.faction === 'outlaw' && !snap.bombState.planted) {
+            handledBomb = room.sim.plantBomb(unit);
+          } else if (
+            unit.faction === 'order' &&
+            snap.bombState.planted &&
+            !snap.bombState.defused &&
+            !snap.bombState.exploded
+          ) {
+            handledBomb = room.sim.defuseBomb(unit);
           }
         }
-        if (closestDoor && !(snap.phase === 'planning' && closestDoor.isExterior)) {
-          closestDoor.isOpen = !closestDoor.isOpen;
+      }
+
+      if (!handledBomb) {
+        const nearWall = activeCols.find((c) => {
+          if (c.kind !== 'soft_wall') return false;
+          const cx = (c.minX + c.maxX) / 2;
+          const cz = (c.minZ + c.maxZ) / 2;
+          return Math.hypot(cx - unit.position.x, cz - unit.position.z) < 2.4;
+        });
+        if (nearWall) {
+          room.sim.breachSoftWall(nearWall.id);
+        } else {
+          let closestDoor = null;
+          let closestDist = 2.6;
+          for (const d of snap.doors) {
+            const dist = Math.hypot(d.centerPos.x - unit.position.x, d.centerPos.z - unit.position.z);
+            if (dist < closestDist) {
+              closestDist = dist;
+              closestDoor = d;
+            }
+          }
+          if (closestDoor && !(snap.phase === 'planning' && closestDoor.isExterior)) {
+            closestDoor.isOpen = !closestDoor.isOpen;
+          }
         }
       }
     }
@@ -959,6 +1006,7 @@ function handleTacticalCommand(
       assignSlotsForRoom(room);
       broadcastRoomList();
     } else {
+      if (!isValidScenarioId(payload.scenarioId)) return;
       sim.tournament.selectScenarioImmediate(payload.scenarioId);
       const sc = getScenario(payload.scenarioId);
       sim.resetRound(payload.scenarioId, sc.attackerFactionDefault);
@@ -1326,17 +1374,9 @@ const httpServer = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const reqData = JSON.parse(body || '{}') as QuickMatchRequest;
-      const validScenarios: ScenarioId[] = [
-        'heist_extract',
-        'vip_escort',
-        'tactical_raid',
-        'hot_pursuit',
-        'hostage_rescue',
-      ];
-      const preferredScenario =
-        reqData.preferredScenario && validScenarios.includes(reqData.preferredScenario)
-          ? reqData.preferredScenario
-          : undefined;
+      const preferredScenario = isValidScenarioId(reqData.preferredScenario)
+        ? reqData.preferredScenario
+        : undefined;
       const callsign =
         typeof reqData.callsign === 'string' && reqData.callsign.trim().length > 0
           ? reqData.callsign.trim().slice(0, 20)
@@ -1391,13 +1431,9 @@ const httpServer = http.createServer(async (req, res) => {
     try {
       const body = await readJsonBody(req);
       const cfg = JSON.parse(body) as Partial<CreateRoomRequest>;
-      const scenarioId: ScenarioId =
-        cfg.scenarioId &&
-        ['heist_extract', 'vip_escort', 'tactical_raid', 'hot_pursuit', 'hostage_rescue'].includes(
-          cfg.scenarioId
-        )
-          ? cfg.scenarioId
-          : 'heist_extract';
+      const scenarioId: ScenarioId = isValidScenarioId(cfg.scenarioId)
+        ? cfg.scenarioId
+        : 'heist_extract';
       const room = createRoom({
         name: cfg.name || `CUSTOM SERVER #${roomCounter + 1}`,
         hostName: cfg.hostName || 'PLAYER HOST',

@@ -33,6 +33,7 @@ import type {
   AABB,
   AITrait,
   AudioEvent,
+  BombState,
   C4ChargeEvent,
   CaptainOrder,
   ChaseState,
@@ -44,6 +45,7 @@ import type {
   HostageStats,
   InputIntent,
   KillFeedEntry,
+  KothState,
   LaserTripwireState,
   MapData,
   MatchPhase,
@@ -55,6 +57,7 @@ import type {
   ScenarioConfig,
   ScenarioId,
   SecurityCameraState,
+  ShatterEvent,
   SmokeGrenadeEvent,
   SquadState,
   TeamCaptains,
@@ -141,6 +144,10 @@ export class TacticalSimulation {
   private flashbangs: FlashbangEvent[] = [];
   private smokes: SmokeGrenadeEvent[] = [];
   private c4Events: C4ChargeEvent[] = [];
+  private shatterEvents: ShatterEvent[] = [];
+  private bombState: BombState | null = null;
+  private bombBeepAccum = 0;
+  private kothState: KothState | null = null;
   private roundSummary: RoundSummary | null = null;
   private readonly roundDamageByUnit = new Map<string, number>();
   private readonly roundHitsByUnit = new Map<string, { hits: number; headshots: number }>();
@@ -211,7 +218,8 @@ export class TacticalSimulation {
 
     this.tick = 0;
     this.timeSeconds = 0;
-    const hotStartPhase = this.scenario.id === 'hot_pursuit';
+    const hotStartPhase =
+      this.scenario.id === 'hot_pursuit' || this.scenario.id === 'convoy_ambush';
     this.phase = hotStartPhase ? 'live' : 'planning';
     this.planningTimer = hotStartPhase ? 0 : 60;
     this.readyPlayerIds = [];
@@ -242,6 +250,8 @@ export class TacticalSimulation {
     this.flashbangs = [];
     this.smokes = [];
     this.c4Events = [];
+    this.shatterEvents = [];
+    this.bombBeepAccum = 0;
     this.roundSummary = null;
     this.roundDamageByUnit.clear();
     this.roundHitsByUnit.clear();
@@ -353,7 +363,8 @@ export class TacticalSimulation {
     this.rand = createSeededRng(19980821 + this.tournament.getState().roundNumber * 7919);
 
     // Build objective state
-    const hotStart = this.scenario.id === 'hot_pursuit';
+    const hotStart =
+      this.scenario.id === 'hot_pursuit' || this.scenario.id === 'convoy_ambush';
     this.objective = {
       type: this.scenario.objectiveType,
       position: { ...this.map.objectiveSpawn },
@@ -366,7 +377,38 @@ export class TacticalSimulation {
       reinforcementsSpawned: false,
     };
 
-    this.chase = createInitialChaseState(this.map, hotStart, this.playerFaction);
+    this.bombState =
+      this.scenario.objectiveType === 'bomb_defusal'
+        ? {
+            planted: false,
+            timer: 35,
+            maxTimer: 35,
+            defused: false,
+            exploded: false,
+            sitePos: { ...this.map.objectiveSpawn },
+            planterId: null,
+          }
+        : null;
+
+    this.kothState =
+      this.scenario.objectiveType === 'king_of_vault'
+        ? {
+            orderScore: 0,
+            outlawScore: 0,
+            holder: null,
+            zoneCenter: { x: this.map.objectiveSpawn.x, z: this.map.objectiveSpawn.z },
+            radius: 4.5,
+          }
+        : null;
+
+    const isConvoyMode = this.scenario.id === 'convoy_ambush';
+    this.chase = createInitialChaseState(
+      this.map,
+      hotStart,
+      this.playerFaction,
+      this.playerFaction,
+      isConvoyMode
+    );
 
     // Spawn squads dynamically according to tournament's squadsPerFaction
     const squadsPerFaction = this.tournament.getSquadsPerFaction();
@@ -1577,6 +1619,101 @@ export class TacticalSimulation {
    * Blows open a soft (drywall) interior wall mid-round, dynamically rebaking NavGrid walkability,
    * alerting nearby defenders, and startling nearby Normies.
    */
+  public plantBomb(unit: UnitState): boolean {
+    if (
+      this.phase !== 'live' ||
+      !this.bombState ||
+      this.bombState.planted ||
+      !unit.alive ||
+      unit.faction !== 'outlaw'
+    ) {
+      return false;
+    }
+    const dist = Math.hypot(
+      unit.position.x - this.bombState.sitePos.x,
+      unit.position.z - this.bombState.sitePos.z
+    );
+    if (dist > 2.8) return false;
+    this.bombState.planted = true;
+    this.bombState.timer = this.bombState.maxTimer;
+    this.bombState.planterId = unit.id;
+    this.objective.alarmTriggered = true;
+    this.objective.heatLevel = Math.max(2, this.objective.heatLevel);
+    this.pushAudio('bag_pickup', this.bombState.sitePos, 1.0);
+    this.pushAudio('alarm_pulse', this.bombState.sitePos, 0.9);
+    if (unit.isPlayerControlled) {
+      this.awardCash(300);
+    }
+    notifyAIOfSound(
+      { x: this.bombState.sitePos.x, z: this.bombState.sitePos.z },
+      60,
+      unit.faction,
+      this.units,
+      this.doors,
+      this.navGrid
+    );
+    return true;
+  }
+
+  public defuseBomb(unit: UnitState): boolean {
+    if (
+      this.phase !== 'live' ||
+      !this.bombState ||
+      !this.bombState.planted ||
+      this.bombState.defused ||
+      this.bombState.exploded ||
+      !unit.alive ||
+      unit.faction !== 'order'
+    ) {
+      return false;
+    }
+    const dist = Math.hypot(
+      unit.position.x - this.bombState.sitePos.x,
+      unit.position.z - this.bombState.sitePos.z
+    );
+    if (dist > 2.8) return false;
+    this.bombState.defused = true;
+    this.pushAudio('getaway_trigger', this.bombState.sitePos, 1.0);
+    if (unit.isPlayerControlled) {
+      this.awardCash(400);
+      this.moralStanding.applyShift(+15, 'Defused Vault Bomb', this.tick);
+    }
+    this.finishRound('order', 'BOMB DEFUSED — ENFORCERS WIN');
+    return true;
+  }
+
+  private damageDestructibleCollider(col: AABB, amount: number): boolean {
+    if (!col.destructible || col.breached) return false;
+    const maxHp = col.maxHp ?? (col.kind === 'glass' ? 25 : 150);
+    const curHp = col.hp ?? maxHp;
+    col.maxHp = maxHp;
+    col.hp = Math.max(0, curHp - amount);
+    if (col.hp <= 0) {
+      col.breached = true;
+      this.navGrid.rebake(this.activeColliders);
+      const center = {
+        x: (col.minX + col.maxX) * 0.5,
+        y: (col.minY + col.maxY) * 0.5,
+        z: (col.minZ + col.maxZ) * 0.5,
+      };
+      this.shatterEvents.push({
+        id: `shat_${++this.eventCounter}`,
+        colliderId: col.id,
+        kind: col.kind === 'glass' ? 'glass' : 'cover',
+        position: center,
+        size: {
+          x: Math.max(0.12, col.maxX - col.minX),
+          y: Math.max(0.12, col.maxY - col.minY),
+          z: Math.max(0.12, col.maxZ - col.minZ),
+        },
+        timestamp: this.timeSeconds,
+      });
+      this.pushAudio(col.kind === 'glass' ? 'spike_hit' : 'door_breach', center, 0.9);
+      return true;
+    }
+    return false;
+  }
+
   public breachSoftWall(wallId: string): boolean {
     if (this.phase === 'planning') return false;
     const col = this.activeColliders.find((c) => c.id === wallId && c.kind === 'soft_wall' && !c.breached);
@@ -1653,6 +1790,7 @@ export class TacticalSimulation {
       (p) => this.timeSeconds - p.timestamp < 0.16
     );
     this.recentDamage = this.recentDamage.filter((d) => this.timeSeconds - d.timestamp < 0.85);
+    this.shatterEvents = this.shatterEvents.filter((s) => this.timeSeconds - s.timestamp < 0.85);
 
     if (this.goCodePulseTimer > 0) {
       this.goCodePulseTimer = Math.max(0, this.goCodePulseTimer - dt);
@@ -1786,10 +1924,14 @@ export class TacticalSimulation {
       playerFaction: this.playerFaction,
       rand: this.rand,
       smokes: this.smokes,
+      bombState: this.bombState,
+      kothState: this.kothState,
       onFireWeapon: (shooter: UnitState, aimYaw: number, aimPitch: number) =>
         this.fireHitscanShot(shooter, aimYaw, aimPitch),
       onBreachDoor: (door: DoorState, unit: UnitState) => this.breachDoor(door, unit),
       onPickupObjective: (unit: UnitState) => this.pickupObjective(unit),
+      onPlantBomb: (unit: UnitState) => this.plantBomb(unit),
+      onDefuseBomb: (unit: UnitState) => this.defuseBomb(unit),
       onThrowSmoke: (unit: UnitState) => this.throwSmokeGrenade(unit),
       onThrowFlashbang: (unit: UnitState) => this.throwFlashbang(unit),
       onNormieEscaped: (normie: UnitState) => {
@@ -2102,6 +2244,16 @@ export class TacticalSimulation {
             door.breached = true;
           }
           this.pushAudio('wall_breach', c4.position, 1.0);
+        }
+
+        // C4 blast instantly shatters any destructible glass or cover within blastRadius!
+        for (const col of this.activeColliders) {
+          if (!col.destructible || col.breached) continue;
+          const cx = (col.minX + col.maxX) * 0.5;
+          const cz = (col.minZ + col.maxZ) * 0.5;
+          if (Math.hypot(cx - c4.position.x, cz - c4.position.z) <= c4.blastRadius) {
+            this.damageDestructibleCollider(col, 999);
+          }
         }
 
         notifyAIOfSound(
@@ -2639,7 +2791,31 @@ export class TacticalSimulation {
           ? 'SQUAD'
           : selectedTargets[0]?.callsign ?? 'SQUAD';
 
-      if (nearbyHostage) {
+      const canPlantBomb =
+        this.bombState !== null &&
+        !this.bombState.planted &&
+        this.playerFaction === 'outlaw' &&
+        Math.hypot(
+          this.bombState.sitePos.x - cmd.position.x,
+          this.bombState.sitePos.z - cmd.position.z
+        ) < 2.6;
+
+      const canDefuseBomb =
+        this.bombState !== null &&
+        this.bombState.planted &&
+        !this.bombState.defused &&
+        !this.bombState.exploded &&
+        this.playerFaction === 'order' &&
+        Math.hypot(
+          this.bombState.sitePos.x - cmd.position.x,
+          this.bombState.sitePos.z - cmd.position.z
+        ) < 2.6;
+
+      if (canDefuseBomb) {
+        this.contextualPrompt = `[E] DEFUSE BOMB (${Math.ceil(this.bombState!.timer)}s LEFT)`;
+      } else if (canPlantBomb) {
+        this.contextualPrompt = '[E] PLANT 35s BOMB AT VAULT SITE (+$300)';
+      } else if (nearbyHostage) {
         this.contextualPrompt =
           nearbyHostage.hostageFollowingId === cmd.id
             ? `[E] HOLD ${nearbyHostage.callsign} HERE  |  ESCORT TO EXTRACTION BAY`
@@ -2678,9 +2854,13 @@ export class TacticalSimulation {
         this.contextualPrompt = null;
       }
 
-      // [E] Interact: Hostage Escort, Vault Bag, Soft Wall Breach, Normie Secure/Intimidate, or Close-Range Door (<= 2.6m)
+      // [E] Interact: Bomb Plant/Defuse, Hostage Escort, Vault Bag, Soft Wall Breach, Normie Secure/Intimidate, or Close-Range Door (<= 2.6m)
       if (intent.interactPressed) {
-        if (nearbyHostage && !isPlanning) {
+        if (canDefuseBomb && !isPlanning) {
+          this.defuseBomb(cmd);
+        } else if (canPlantBomb && !isPlanning) {
+          this.plantBomb(cmd);
+        } else if (nearbyHostage && !isPlanning) {
           nearbyHostage.hostageFollowingId =
             nearbyHostage.hostageFollowingId === cmd.id ? null : cmd.id;
           nearbyHostage.crouching = nearbyHostage.hostageFollowingId === null;
@@ -2755,6 +2935,39 @@ export class TacticalSimulation {
         this.doors,
         this.units
       );
+
+      // Destructible Glass & Breakable Cover: shooting glass shatters it in 1-2 hits & lets bullets pass straight through!
+      if (!hit.unitId && hit.colliderId) {
+        const hitCol = this.activeColliders.find(
+          (c) => c.id === hit.colliderId && c.destructible && !c.breached
+        );
+        if (hitCol) {
+          const hitDmg = hitCol.kind === 'glass' ? Math.max(25, spec.bodyDamage) : spec.bodyDamage;
+          const shattered = this.damageDestructibleCollider(hitCol, hitDmg);
+          if (shattered && hitCol.kind === 'glass') {
+            const stepThrough = 0.18;
+            const remainingDist = Math.max(1, 75 - hit.distance - stepThrough);
+            const behindGlass: Vec3 = {
+              x: hit.point.x + dir.x * stepThrough,
+              y: hit.point.y + dir.y * stepThrough,
+              z: hit.point.z + dir.z * stepThrough,
+            };
+            const thruHit = raycastHitscan(
+              behindGlass,
+              dir,
+              remainingDist,
+              shooter.id,
+              this.activeColliders,
+              this.doors,
+              this.units
+            );
+            hit = {
+              ...thruHit,
+              distance: hit.distance + stepThrough + thruHit.distance,
+            };
+          }
+        }
+      }
 
       // Breacher Shotgun blasts open closed orange doors & soft drywall walls at close range!
       if (spec.breachesDoorsAndSoftWalls && hit.distance < 4.5) {
@@ -3146,6 +3359,71 @@ export class TacticalSimulation {
       }
     }
 
+    // Bomb Defusal countdown & win/loss checks
+    if (this.scenario.objectiveType === 'bomb_defusal' && this.bombState) {
+      if (this.bombState.planted && !this.bombState.defused && !this.bombState.exploded) {
+        this.bombState.timer = Math.max(0, this.bombState.timer - dt);
+        const beepInterval = this.bombState.timer < 8 ? 0.35 : this.bombState.timer < 18 ? 0.7 : 1.25;
+        this.bombBeepAccum += dt;
+        if (this.bombBeepAccum >= beepInterval) {
+          this.bombBeepAccum = 0;
+          this.pushAudio('alarm_pulse', this.bombState.sitePos, 0.7);
+        }
+        if (this.bombState.timer <= 0) {
+          this.bombState.exploded = true;
+          this.pushAudio('wall_breach', this.bombState.sitePos, 1.0);
+          this.finishRound('outlaw', 'BOMB DETONATED — VAULT BREACHED');
+          return;
+        }
+      }
+      const ratsAlive = this.units.filter((u) => u.faction === 'outlaw' && u.alive).length;
+      const enfAlive = this.units.filter((u) => u.faction === 'order' && u.alive).length;
+      if (ratsAlive === 0 && !this.bombState.planted) {
+        this.finishRound('order', 'ALL RATS ELIMINATED BEFORE PLANT — ENFORCERS WIN');
+        return;
+      }
+      if (enfAlive === 0) {
+        this.finishRound('outlaw', 'ALL ENFORCERS ELIMINATED — RATS WIN');
+        return;
+      }
+    }
+
+    // King of the Vault zone control tug-of-war (first to 100 wins!)
+    if (this.scenario.objectiveType === 'king_of_vault' && this.kothState) {
+      const zc = this.kothState.zoneCenter;
+      const rSq = this.kothState.radius * this.kothState.radius;
+      let orderIn = 0;
+      let outlawIn = 0;
+      for (const u of this.units) {
+        if (!u.alive || u.role === 'normie' || u.role === 'vip' || u.role === 'hostage') continue;
+        const dx = u.position.x - zc.x;
+        const dz = u.position.z - zc.z;
+        if (dx * dx + dz * dz <= rSq) {
+          if (u.faction === 'order') orderIn++;
+          else if (u.faction === 'outlaw') outlawIn++;
+        }
+      }
+      if (orderIn > 0 && outlawIn > 0) {
+        this.kothState.holder = 'contested';
+      } else if (orderIn > 0) {
+        this.kothState.holder = 'order';
+        this.kothState.orderScore = Math.min(100, this.kothState.orderScore + 6.0 * dt);
+        if (this.kothState.orderScore >= 100) {
+          this.finishRound('order', 'ENFORCERS CAPTURED THE VAULT (100%)');
+          return;
+        }
+      } else if (outlawIn > 0) {
+        this.kothState.holder = 'outlaw';
+        this.kothState.outlawScore = Math.min(100, this.kothState.outlawScore + 6.0 * dt);
+        if (this.kothState.outlawScore >= 100) {
+          this.finishRound('outlaw', 'RATS CAPTURED THE VAULT (100%)');
+          return;
+        }
+      } else {
+        this.kothState.holder = null;
+      }
+    }
+
     // Hostage Rescue win/loss checks
     if (this.scenario.objectiveType === 'hostage_rescue') {
       const hostages = this.units.filter((u) => u.role === 'hostage');
@@ -3529,6 +3807,39 @@ export class TacticalSimulation {
 
   private computePlayerRoleIdentity(): { headline: string; objective: string } {
     const isOrder = this.playerFaction === 'order';
+    if (this.scenario.objectiveType === 'convoy_ambush') {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — ESCORT THE ARMORED CONVOY',
+            objective: 'Protect the Vault Payload Convoy all the way to the Bridge Finale.',
+          }
+        : {
+            headline: 'RATS — AMBUSH THE ARMORED CONVOY',
+            objective: 'Disable the armored Enforcer Convoy on the 4-Act highway before it escapes!',
+          };
+    }
+    if (this.scenario.objectiveType === 'bomb_defusal') {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — PREVENT OR DEFUSE BOMB',
+            objective: 'Eliminate the Rats before plant or defuse the live Vault charge [E].',
+          }
+        : {
+            headline: 'RATS — PLANT BOMB AT VAULT SITE',
+            objective: 'Infiltrate the Vault, plant the 35s charge [E] & defend until detonation.',
+          };
+    }
+    if (this.scenario.objectiveType === 'king_of_vault') {
+      return isOrder
+        ? {
+            headline: 'ENFORCERS — CAPTURE THE VAULT',
+            objective: 'Hold the central Vault Zone uncontested to reach 100% control.',
+          }
+        : {
+            headline: 'RATS — CAPTURE THE VAULT',
+            objective: 'Contest and hold the central Vault Zone uncontested to reach 100% control.',
+          };
+    }
     if (this.chase.active) {
       return isOrder
         ? {
@@ -3634,6 +3945,13 @@ export class TacticalSimulation {
     const activeTimeScale =
       this.entrySlowMoTimer > 0 && this.humanPlayerIds.length <= 1 ? 0.48 : 1.0;
 
+    const colliderDamage: Record<string, { hp: number; maxHp: number }> = {};
+    for (const c of this.activeColliders) {
+      if (c.destructible && !c.breached && c.hp !== undefined && c.maxHp !== undefined && c.hp < c.maxHp) {
+        colliderDamage[c.id] = { hp: c.hp, maxHp: c.maxHp };
+      }
+    }
+
     return {
       tick: this.tick,
       timeSeconds: this.timeSeconds,
@@ -3690,6 +4008,10 @@ export class TacticalSimulation {
       entrySlowMoTimer: this.entrySlowMoTimer,
       timeScale: activeTimeScale,
       breachedWallIds: this.activeColliders.filter((c) => c.breached).map((c) => c.id),
+      shatterEvents: this.shatterEvents.map((s) => ({ ...s, position: { ...s.position }, size: { ...s.size } })),
+      colliderDamage,
+      bombState: this.bombState ? { ...this.bombState, sitePos: { ...this.bombState.sitePos } } : null,
+      kothState: this.kothState ? { ...this.kothState, zoneCenter: { ...this.kothState.zoneCenter } } : null,
       aimedSoftWallId: this.aimedSoftWallId,
       blackoutTimer: this.blackoutTimer,
       spectatorCooldown: this.spectatorCooldown,

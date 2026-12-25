@@ -1439,6 +1439,96 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     });
   }
 
+  // Richer CQB Map Interiors: Galvanized Steel Overhead HVAC Ducts, Recessed Floor Accent Zones,
+  // Wall-Mounted Glowing Security Monitor Panels & Crisp Exterior Curb Sidewalks
+  const hvacSteelMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.36, metalness: 0.72 })
+  );
+  const curbConcreteMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x3b4454, roughness: 0.86, metalness: 0.08 })
+  );
+  const floorInlayMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x1e293b,
+      roughness: 0.65,
+      metalness: 0.14,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+    })
+  );
+  const monitorScreenMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0284c7,
+      emissiveIntensity: 1.35,
+      roughness: 0.14,
+      metalness: 0.4,
+    })
+  );
+
+  // Overhead steel HVAC ductwork running cleanly along interior building flanks
+  for (const hx of [bf.minX + 1.3, bf.maxX - 1.3]) {
+    addScaledBox(ceilingGroup, 0.56, 0.32, bfD - 1.8, hx, 3.26, bfCz, hvacSteelMat, {
+      edges: null,
+      cast: false,
+      receive: false,
+    });
+  }
+
+  // Recessed floor accent zones in Vault (around objective) & South Lobby
+  const vaultPad = new THREE.Mesh(unitPlaneGeo, floorInlayMat);
+  vaultPad.rotation.x = -Math.PI / 2;
+  vaultPad.scale.set(5.4, 4.4, 1);
+  vaultPad.position.set(map.objectiveSpawn.x, 0.012, map.objectiveSpawn.z);
+  root.add(vaultPad);
+
+  const lobbyPad = new THREE.Mesh(unitPlaneGeo, floorInlayMat);
+  lobbyPad.rotation.x = -Math.PI / 2;
+  lobbyPad.scale.set(Math.min(8.5, bfW * 0.42), 3.6, 1);
+  lobbyPad.position.set(bfCx, 0.012, bf.maxZ - 3.2);
+  root.add(lobbyPad);
+
+  // Wall-mounted glowing security monitor panels along interior perimeter walls
+  for (const [mx, mz, alongX] of [
+    [bf.minX + 0.28, bfCz - 2.2, false],
+    [bf.maxX - 0.28, bfCz + 2.2, false],
+  ] as Array<[number, number, boolean]>) {
+    const mw = alongX ? 1.15 : 0.08;
+    const md = alongX ? 0.08 : 1.15;
+    addScaledBox(root, mw, 0.68, md, mx, 1.72, mz, capMat, { edges: null, cast: false });
+    addScaledBox(
+      root,
+      alongX ? 1.02 : 0.1,
+      0.54,
+      alongX ? 0.1 : 1.02,
+      mx,
+      1.72,
+      mz,
+      monitorScreenMat,
+      { edges: null, cast: false, receive: false }
+    );
+  }
+
+  // Crisp exterior concrete curb sidewalks framing the building footprint
+  const curbW = 1.15;
+  addScaledBox(root, bfW + curbW * 2, 0.04, curbW, bfCx, 0.02, bf.maxZ + curbW * 0.5, curbConcreteMat, {
+    edges: null,
+    cast: false,
+  });
+  addScaledBox(root, bfW + curbW * 2, 0.04, curbW, bfCx, 0.02, bf.minZ - curbW * 0.5, curbConcreteMat, {
+    edges: null,
+    cast: false,
+  });
+  addScaledBox(root, curbW, 0.04, bfD, bf.minX - curbW * 0.5, 0.02, bfCz, curbConcreteMat, {
+    edges: null,
+    cast: false,
+  });
+  addScaledBox(root, curbW, 0.04, bfD, bf.maxX + curbW * 0.5, 0.02, bfCz, curbConcreteMat, {
+    edges: null,
+    cast: false,
+  });
+
   // Angled Dusty Atrium Skylight Volumetric Sunbeams + Interior Light Bar Pools (hidden on 'low')
   const sunTiltX = Math.max(-0.34, Math.min(0.34, -atmosphere.keyOffset[2] / Math.max(12, atmosphere.keyOffset[1]) * 0.35));
   const sunTiltZ = Math.max(-0.34, Math.min(0.34, atmosphere.keyOffset[0] / Math.max(12, atmosphere.keyOffset[1]) * 0.35));
@@ -1542,6 +1632,28 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
   let staticVanMesh: THREE.Mesh | null = null;
   const softWallMeshes = new Map<string, THREE.Mesh>();
+  const glassMeshes = new Map<string, THREE.Group>();
+  const destructibleCoverMeshes = new Map<
+    string,
+    { group: THREE.Group; mat: THREE.MeshStandardMaterial; baseColor: number }
+  >();
+  const glassPanelMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      color: 0xbae6fd,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 0.16,
+      roughness: 0.08,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.38,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.06,
+      depthWrite: false,
+    })
+  );
+  const glassMullionMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.38, metalness: 0.65 })
+  );
 
   const addExteriorAccentsIfBoundary = (
     w: number,
@@ -1714,6 +1826,53 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       swMesh.userData.softGroup = swGroup;
       root.add(swGroup);
       softWallMeshes.set(c.id, swMesh);
+      continue;
+    }
+
+    // Destructible tinted reflective architectural glass partitions (`kind === 'glass'`)
+    if ((c.kind as string) === 'glass') {
+      const glassGroup = new THREE.Group();
+      glassGroup.position.set(cx, cy, cz);
+      const alongX = w >= d;
+      const paneW = alongX ? w : Math.min(0.1, w);
+      const paneD = alongX ? Math.min(0.1, d) : d;
+      addScaledBox(glassGroup, paneW, h - 0.16, paneD, 0, 0, 0, glassPanelMat, {
+        edges: null,
+        cast: false,
+        receive: false,
+      });
+      // Dark steel window mullions (top rail, bottom sill, left/right stiles, center divider)
+      const mThick = Math.max(0.12, alongX ? d : w);
+      addScaledBox(glassGroup, w + 0.04, 0.1, mThick, 0, h / 2 - 0.05, 0, glassMullionMat, {
+        edges: null,
+      });
+      addScaledBox(glassGroup, w + 0.04, 0.12, mThick, 0, -h / 2 + 0.06, 0, glassMullionMat, {
+        edges: null,
+      });
+      const span = alongX ? w : d;
+      for (const end of [-0.5, 0, 0.5]) {
+        if (end === 0 && span < 2.2) continue;
+        const mx = alongX ? end * w : 0;
+        const mz = alongX ? 0 : end * d;
+        addScaledBox(glassGroup, 0.08, h, 0.08, mx, 0, mz, glassMullionMat, { edges: null });
+      }
+      root.add(glassGroup);
+      glassMeshes.set(c.id, glassGroup);
+      continue;
+    }
+
+    // Destructible cover blocks get a per-cover material for live battle-damage darkening & hiding
+    if (c.kind === 'cover' && (c as typeof c & { destructible?: boolean }).destructible) {
+      const dcMat = trackMat(coverMat.clone());
+      const dcGroup = new THREE.Group();
+      dcGroup.position.set(cx, cy, cz);
+      addScaledBox(dcGroup, w, h, d, 0, 0, 0, dcMat);
+      addScaledBox(dcGroup, w + 0.06, 0.075, d + 0.06, 0, h / 2 + 0.037, 0, capMat, {
+        edges: null,
+      });
+      root.add(dcGroup);
+      if (c.minY <= 0.05) addContactAO(w, d, cx, cz, 0.52);
+      destructibleCoverMeshes.set(c.id, { group: dcGroup, mat: dcMat, baseColor: 0x3b4453 });
       continue;
     }
 
@@ -2909,7 +3068,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     ezPulseRing.scale.set(ezScale, ezScale, 1);
     hwyPulseRing.scale.set(ezScale, ezScale, 1);
 
-    // Soft Breachable Walls: hide once blown open, highlight orange when aimed in FPS
+    // Soft Breachable Walls, Destructible Glass & Breakable Cover sync
     const breachedSet = new Set(snapshot.breachedWallIds);
     for (const [id, mesh] of softWallMeshes.entries()) {
       const intact = !breachedSet.has(id);
@@ -2921,6 +3080,21 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         const aimed = snapshot.aimedSoftWallId === id;
         mat.emissive.setHex(aimed ? 0xea580c : 0x000000);
         mat.emissiveIntensity = aimed ? 0.55 : 0;
+      }
+    }
+    for (const [id, grp] of glassMeshes.entries()) {
+      grp.visible = !breachedSet.has(id);
+    }
+    const colliderDmgMap = snapshot.colliderDamage;
+    for (const [id, dc] of destructibleCoverMeshes.entries()) {
+      const intact = !breachedSet.has(id);
+      dc.group.visible = intact;
+      const dmg = colliderDmgMap?.[id];
+      if (intact && dmg && dmg.maxHp > 0) {
+        const ratio = Math.max(0.15, Math.min(1, dmg.hp / dmg.maxHp));
+        dc.mat.color.setHex(dc.baseColor).multiplyScalar(0.45 + 0.55 * ratio);
+        dc.mat.emissive.setHex(ratio < 0.65 ? 0x451a03 : 0x000000);
+        dc.mat.emissiveIntensity = ratio < 0.65 ? (1 - ratio) * 0.55 : 0;
       }
     }
 

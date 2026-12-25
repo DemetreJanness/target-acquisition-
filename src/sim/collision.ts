@@ -465,6 +465,7 @@ export function hasLineOfSight(
   const maxD = dist - 0.15;
 
   for (let i = 0; i < colliders.length; i++) {
+    if (colliders[i].kind === 'glass') continue;
     const t = raycastAABB(from, dir, colliders[i], maxD);
     if (t !== null) return false;
   }

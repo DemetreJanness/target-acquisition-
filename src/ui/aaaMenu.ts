@@ -106,6 +106,7 @@ export class AAAMenu {
       snapshot.scenario.id,
       snapshot.playerFaction,
       snapshot.playerCash,
+      snapshot.activePerkLabel ?? '',
       onlineStatus.connected ? '1' : '0',
       onlineStatus.roomName ?? '',
       onlineStatus.playerCount ?? 0,
@@ -250,13 +251,13 @@ export class AAAMenu {
 
           <div class="aaa-menu-card">
             <div class="aaa-menu-card-head">
-              <span class="aaa-menu-kicker">25-MAP BLUEPRINT SELECTOR</span>
+              <span class="aaa-menu-kicker">${MAP_CATALOG.length}-MAP BLUEPRINT SELECTOR</span>
               <span style="font-size:10px;color:#38bdf8;font-weight:800;">${filteredMaps.length} / ${MAP_CATALOG.length} LOCATIONS</span>
             </div>
             <input
               type="text"
               class="aaa-menu-map-search"
-              placeholder="Filter 25 maps (e.g. Vault, Casino, Airport, Black Site)..."
+              placeholder="Filter ${MAP_CATALOG.length} maps (e.g. Vault, Skybridge, Chalet, Bunker)..."
               value="${this.escapeAttr(this.mapFilter)}"
             />
             <div class="aaa-menu-map-list">
@@ -315,8 +316,11 @@ export class AAAMenu {
               ${(
                 [
                   ['heist_extract', 'HEIST'],
-                  ['hostage_rescue', 'HOSTAGE RESCUE'],
+                  ['bomb_defusal', 'BOMB DEFUSAL'],
+                  ['king_of_vault', 'KING OF VAULT'],
+                  ['hostage_rescue', 'HOSTAGE'],
                   ['hot_pursuit', 'HOT PURSUIT'],
+                  ['convoy_ambush', 'CONVOY AMBUSH'],
                   ['tactical_raid', 'RAID'],
                   ['vip_escort', 'VIP'],
                 ] as const
@@ -342,6 +346,28 @@ export class AAAMenu {
               <span class="aaa-menu-stat-key">ROLE</span>
               <span style="color:${activeFaction === 'order' ? '#60a5fa' : '#f87171'};font-weight:900;">
                 ${activeFaction === 'order' ? 'ENFORCER' : 'RAT'}
+              </span>
+            </div>
+            <div class="aaa-menu-stat-row" title="${this.escapeAttr(snap?.activePerkDesc ?? '')}">
+              <span class="aaa-menu-stat-key">ACTIVE PERK</span>
+              <span class="aaa-perk-chip ${
+                snap?.bountyActive
+                  ? 'bounty'
+                  : (snap?.activePerkLabel ?? '').includes('COMMAND')
+                    ? 'command'
+                    : (snap?.activePerkLabel ?? '').includes('INFAMY')
+                      ? 'infamy'
+                      : ''
+              }">
+                ${
+                  snap?.bountyActive
+                    ? '⚠ '
+                    : (snap?.activePerkLabel ?? '').includes('COMMAND')
+                      ? '★ '
+                      : (snap?.activePerkLabel ?? '').includes('INFAMY')
+                        ? '☠ '
+                        : ''
+                }${snap?.activePerkLabel ?? 'CLEAN RECORD'}
               </span>
             </div>
           </div>

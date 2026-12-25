@@ -10,9 +10,11 @@ import { computeSeparationVector, NavGrid } from './pathfinding';
 import type {
   AABB,
   AISkillTier,
+  BombState,
   DoorState,
   ExtractionZone,
   Faction,
+  KothState,
   ObjectiveState,
   UnitState,
   Vec2,
@@ -72,6 +74,11 @@ export interface AIContext {
   onThrowSmoke?: (unit: UnitState, targetPos?: Vec2) => boolean | void;
   /** Optional callback for surfacing AI tactical radio callouts in HUD/comms */
   onRadioCallout?: (callout: RadioCalloutEvent) => void;
+  /** Optional new-mode states & callbacks (bomb_defusal, king_of_vault) */
+  bombState?: BombState | null;
+  kothState?: KothState | null;
+  onPlantBomb?: (unit: UnitState) => boolean | void;
+  onDefuseBomb?: (unit: UnitState) => boolean | void;
 }
 
 const AI_VISION_RANGE = 24;
@@ -867,6 +874,124 @@ export function updateUnitAI(unit: UnitState, ctx: AIContext): void {
     unit.aiState !== 'ENGAGE'
   ) {
     unit.aiState = 'CARRY_OBJECTIVE';
+  }
+
+  // Bomb Defusal Tactics: Rats plant & defend the bomb; Enforcers rotate aggressively to defuse once planted!
+  if (
+    ctx.objective.type === 'bomb_defusal' &&
+    ctx.bombState &&
+    !ctx.bombState.defused &&
+    !ctx.bombState.exploded &&
+    !hasManualHold &&
+    unit.waypoints.length === 0 &&
+    unit.aiState !== 'ENGAGE' &&
+    unit.aiState !== 'BREACH_CLEAR'
+  ) {
+    const site: Vec2 = { x: ctx.bombState.sitePos.x, z: ctx.bombState.sitePos.z };
+    const distSite = Math.hypot(site.x - unit.position.x, site.z - unit.position.z);
+
+    if (unit.faction === 'outlaw') {
+      if (!ctx.bombState.planted) {
+        // Attacking Rats: plant when in range, or push tactically toward bomb site
+        if (distSite <= 2.35 && !visibleEnemy && ctx.onPlantBomb) {
+          const ok = ctx.onPlantBomb(unit);
+          if (ok !== false) {
+            emitRadioCallout(unit, 'Bomb planted!', ctx);
+          }
+        } else if (
+          (!isFriendlyToPlayer || unit.squadId !== 'sq_atk_0' || !commanderAlive) &&
+          (unit.aiState === 'IDLE' || unit.aiState === 'HOLD_ANGLE') &&
+          ctx.tick % 45 === (unit.id.charCodeAt(unit.id.length - 1) % 45)
+        ) {
+          unit.aiState = 'ALERT_INVESTIGATE';
+          unit.investigatePos = site;
+          unit.alertTimer = 12.0;
+          unit.path =
+            tacticalRole === 'FLANKER'
+              ? ctx.navGrid.findFlankPath(
+                  { x: unit.position.x, z: unit.position.z },
+                  site,
+                  ctx.doors,
+                  collectTeammateChokes(unit, site, ctx),
+                  4.0
+                )
+              : ctx.navGrid.findPath({ x: unit.position.x, z: unit.position.z }, site, ctx.doors, false);
+          unit.pathIndex = 0;
+        }
+      } else if (distSite > 7.5 && (unit.aiState === 'IDLE' || unit.aiState === 'HOLD_ANGLE')) {
+        // Post-plant defense: Rats take cover angles around the planted bomb
+        const guardSpot = findBestCoverPosition(unit, site, ctx) ?? site;
+        unit.aiState = 'ALERT_INVESTIGATE';
+        unit.investigatePos = guardSpot;
+        unit.alertTimer = 10.0;
+        unit.path = ctx.navGrid.findPath({ x: unit.position.x, z: unit.position.z }, guardSpot, ctx.doors, false);
+        unit.pathIndex = 0;
+      }
+    } else if (unit.faction === 'order' && ctx.bombState.planted) {
+      // Defending Enforcers: rotate aggressively to defuse the planted bomb!
+      if (distSite <= 2.35 && !visibleEnemy && ctx.onDefuseBomb) {
+        ctx.onDefuseBomb(unit);
+      } else if (ctx.tick % 45 === (unit.id.charCodeAt(unit.id.length - 1) % 45)) {
+        emitRadioCallout(unit, 'Bomb planted! Moving to defuse!', ctx);
+        unit.aiState = 'ALERT_INVESTIGATE';
+        unit.investigatePos = site;
+        unit.alertTimer = 14.0;
+        unit.path =
+          tacticalRole === 'FLANKER'
+            ? ctx.navGrid.findFlankPath(
+                { x: unit.position.x, z: unit.position.z },
+                site,
+                ctx.doors,
+                collectTeammateChokes(unit, site, ctx),
+                4.0
+              )
+            : ctx.navGrid.findPath({ x: unit.position.x, z: unit.position.z }, site, ctx.doors, false);
+        unit.pathIndex = 0;
+      }
+    }
+  }
+
+  // King of the Vault Tactics: both Enforcer & Rat squads push cover angles around the central Vault Zone!
+  if (
+    ctx.objective.type === 'king_of_vault' &&
+    ctx.kothState &&
+    !hasManualHold &&
+    unit.waypoints.length === 0 &&
+    unit.aiState !== 'ENGAGE' &&
+    unit.aiState !== 'BREACH_CLEAR' &&
+    (!isFriendlyToPlayer || unit.squadId !== 'sq_atk_0' || !commanderAlive) &&
+    ctx.tick % 50 === (unit.id.charCodeAt(unit.id.length - 1) % 50)
+  ) {
+    const zc = ctx.kothState.zoneCenter;
+    const rad = Math.max(2.5, ctx.kothState.radius);
+    const distZone = Math.hypot(zc.x - unit.position.x, zc.z - unit.position.z);
+    const needToPush = ctx.kothState.holder !== unit.faction || distZone > rad + 1.0;
+
+    if (needToPush && (unit.aiState === 'IDLE' || unit.aiState === 'HOLD_ANGLE')) {
+      const spreadAng = ((unit.id.charCodeAt(unit.id.length - 1) || 0) % 6) * (Math.PI / 3);
+      const rawZonePt: Vec2 = {
+        x: zc.x + Math.cos(spreadAng) * (rad * 0.58),
+        z: zc.z + Math.sin(spreadAng) * (rad * 0.58),
+      };
+      const zoneGoal = isCircleClear(rawZonePt.x, rawZonePt.z, 0.42, ctx.colliders, ctx.doors, true)
+        ? rawZonePt
+        : zc;
+      emitRadioCallout(unit, 'Securing the Vault!', ctx);
+      unit.aiState = 'ALERT_INVESTIGATE';
+      unit.investigatePos = zoneGoal;
+      unit.alertTimer = 11.0;
+      unit.path =
+        tacticalRole === 'FLANKER'
+          ? ctx.navGrid.findFlankPath(
+              { x: unit.position.x, z: unit.position.z },
+              zoneGoal,
+              ctx.doors,
+              collectTeammateChokes(unit, zoneGoal, ctx),
+              4.0
+            )
+          : ctx.navGrid.findPath({ x: unit.position.x, z: unit.position.z }, zoneGoal, ctx.doors, false);
+      unit.pathIndex = 0;
+    }
   }
 
   // Smarter hostage_rescue Defender Rotation: when any hostage is being escorted by an Enforcer,
@@ -1955,7 +2080,9 @@ function updateAutonomousAttackSquad(
     if (
       (ctx.objective.type === 'vault_bag' ||
         ctx.objective.type === 'vehicle_escape' ||
-        ctx.objective.type === 'hostage_rescue') &&
+        ctx.objective.type === 'hostage_rescue' ||
+        ctx.objective.type === 'bomb_defusal' ||
+        ctx.objective.type === 'king_of_vault') &&
       !ctx.objective.extracted
     ) {
       // Designated lead / FLANKER pushes to secure Vault Bag / Hostages while ANCHOR bounds behind in overwatch

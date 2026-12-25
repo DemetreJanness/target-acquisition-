@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { WEAPON_CAMOS, type WeaponCamoId } from '../sim/customization';
 import type { CameraMode, MatchSnapshot } from '../sim/types';
 import type { WeaponId } from '../sim/weapons';
 
@@ -36,12 +37,16 @@ export class CameraController {
   private readonly chaseDesiredPos = new THREE.Vector3();
   private readonly chaseDesiredLook = new THREE.Vector3();
 
-  // Detailed 8-weapon 3D FPS viewmodel rig attached to camera
+  // Detailed 8-weapon 3D FPS viewmodel rig attached to camera (supports live Weapon Camo Finishes!)
   private readonly weaponRig = new THREE.Group();
   private readonly weaponModels = new Map<WeaponId, THREE.Group>();
+  private readonly weaponMagMeshes = new Map<WeaponId, { mesh: THREE.Mesh; baseY: number }>();
+  private weaponBodyMat!: THREE.MeshStandardMaterial;
+  private weaponAccentMat!: THREE.MeshStandardMaterial;
   private activeWeaponId: WeaponId = 'carbine';
   private recoilKickZ = 0;
   private recoilRiseX = 0;
+  private sprintTuck = 0;
 
   // First-Person 3D Cockpit Rig attached to camera (visible in cockpit driving mode)
   private readonly cockpitRig = new THREE.Group();
@@ -76,15 +81,24 @@ export class CameraController {
     }
   }
 
+  public setWeaponCamo(camoId: WeaponCamoId): void {
+    const preset = WEAPON_CAMOS.find((c) => c.id === camoId) ?? WEAPON_CAMOS[0];
+    if (!preset) return;
+    this.weaponBodyMat?.color.setHex(preset.bodyNum);
+    this.weaponAccentMat?.color.setHex(preset.accentNum);
+  }
+
   private buildAllWeaponViewmodels(): void {
-    const bodyDark = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.55 });
-    const receiverMid = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.6 });
+    this.weaponBodyMat = new THREE.MeshStandardMaterial({ color: 0x1f2937, roughness: 0.44, metalness: 0.56 });
+    this.weaponAccentMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.36, metalness: 0.65 });
+    const bodyDark = this.weaponBodyMat;
+    const receiverMid = this.weaponAccentMat;
     const metalLight = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.28, metalness: 0.8 });
     const polymer = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.72, metalness: 0.15 });
-    const olive = new THREE.MeshStandardMaterial({ color: 0x3f4f3c, roughness: 0.65, metalness: 0.2 });
+    const holoFrameMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.45, metalness: 0.65 });
     const ammoBoxGreen = new THREE.MeshStandardMaterial({ color: 0x2d4a2b, roughness: 0.65, metalness: 0.25 });
-    const holoCyan = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
     const holoRed = new THREE.MeshBasicMaterial({ color: 0xf43f5e });
+    const holoCyan = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
     const tritiumGreen = new THREE.MeshBasicMaterial({ color: 0x22c55e });
     const goldSight = new THREE.MeshBasicMaterial({ color: 0xfacc15 });
 
@@ -98,11 +112,12 @@ export class CameraController {
       z: number,
       mat: THREE.Material,
       rotX = 0
-    ): void => {
+    ): THREE.Mesh => {
       const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
       m.position.set(x, y, z);
       if (rotX !== 0) m.rotation.x = rotX;
       parent.add(m);
+      return m;
     };
 
     const addCyl = (
@@ -114,11 +129,21 @@ export class CameraController {
       y: number,
       z: number,
       mat: THREE.Material
-    ): void => {
+    ): THREE.Mesh => {
       const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, len, 10), mat);
       m.rotation.x = Math.PI / 2;
       m.position.set(x, y, z);
       parent.add(m);
+      return m;
+    };
+
+    // Open-window holographic red-dot sight housing for crisp ADS sight picture
+    const addHoloSight = (parent: THREE.Group, x: number, y: number, z: number, dotMat: THREE.Material): void => {
+      addBox(parent, 0.042, 0.008, 0.068, x, y - 0.015, z, holoFrameMat); // base mount
+      addBox(parent, 0.006, 0.032, 0.056, x - 0.018, y + 0.002, z, holoFrameMat); // left hood wall
+      addBox(parent, 0.006, 0.032, 0.056, x + 0.018, y + 0.002, z, holoFrameMat); // right hood wall
+      addBox(parent, 0.042, 0.005, 0.056, x, y + 0.018, z, holoFrameMat); // top hood arch
+      addBox(parent, 0.006, 0.006, 0.006, x, y + 0.002, z + 0.012, dotMat); // glowing reticle dot
     };
 
     const bx = 0.21;
@@ -129,16 +154,18 @@ export class CameraController {
     const pistol = new THREE.Group();
     addBox(pistol, 0.042, 0.052, 0.24, bx, by + 0.02, bz, bodyDark);
     addBox(pistol, 0.036, 0.028, 0.22, bx, by - 0.015, bz + 0.01, polymer);
-    addBox(pistol, 0.034, 0.095, 0.055, bx, by - 0.065, bz + 0.08, polymer, 0.22);
+    const pistolMag = addBox(pistol, 0.03, 0.095, 0.05, bx, by - 0.068, bz + 0.08, receiverMid, 0.22);
+    this.weaponMagMeshes.set('pistol', { mesh: pistolMag, baseY: by - 0.068 });
     addCyl(pistol, 0.014, 0.014, 0.12, bx, by + 0.024, bz - 0.16, receiverMid);
     addBox(pistol, 0.008, 0.008, 0.008, bx, by + 0.05, bz - 0.1, tritiumGreen);
     this.weaponModels.set('pistol', pistol);
 
     // 2. D-50 Hand Cannon (deagle)
     const deagle = new THREE.Group();
-    addBox(deagle, 0.052, 0.064, 0.30, bx, by + 0.025, bz - 0.02, metalLight);
+    addBox(deagle, 0.052, 0.064, 0.30, bx, by + 0.025, bz - 0.02, receiverMid);
     addBox(deagle, 0.046, 0.032, 0.26, bx, by - 0.018, bz, bodyDark);
-    addBox(deagle, 0.04, 0.105, 0.062, bx, by - 0.072, bz + 0.085, polymer, 0.2);
+    const deagleMag = addBox(deagle, 0.036, 0.105, 0.056, bx, by - 0.072, bz + 0.085, polymer, 0.2);
+    this.weaponMagMeshes.set('deagle', { mesh: deagleMag, baseY: by - 0.072 });
     addBox(deagle, 0.012, 0.012, 0.012, bx, by + 0.062, bz - 0.15, goldSight);
     this.weaponModels.set('deagle', deagle);
 
@@ -146,18 +173,18 @@ export class CameraController {
     const smg = new THREE.Group();
     addBox(smg, 0.054, 0.072, 0.32, bx, by + 0.005, bz, bodyDark);
     addCyl(smg, 0.024, 0.024, 0.22, bx, by + 0.012, bz - 0.25, polymer); // integrated suppressor
-    addBox(smg, 0.026, 0.13, 0.04, bx, by - 0.09, bz - 0.06, receiverMid, -0.18);
-    addBox(smg, 0.034, 0.034, 0.06, bx, by + 0.055, bz + 0.02, receiverMid);
-    addBox(smg, 0.007, 0.007, 0.007, bx, by + 0.056, bz + 0.048, holoCyan);
+    const smgMag = addBox(smg, 0.026, 0.13, 0.04, bx, by - 0.09, bz - 0.06, receiverMid, -0.18);
+    this.weaponMagMeshes.set('smg', { mesh: smgMag, baseY: by - 0.09 });
+    addHoloSight(smg, bx, by + 0.058, bz + 0.02, holoRed);
     this.weaponModels.set('smg', smg);
 
     // 4. P90-TR (p90)
     const p90 = new THREE.Group();
-    addBox(p90, 0.064, 0.092, 0.36, bx, by - 0.005, bz + 0.01, polymer);
-    addBox(p90, 0.048, 0.026, 0.26, bx, by + 0.052, bz - 0.01, receiverMid); // top bullpup mag
+    addBox(p90, 0.064, 0.092, 0.36, bx, by - 0.005, bz + 0.01, bodyDark);
+    const p90Mag = addBox(p90, 0.048, 0.026, 0.26, bx, by + 0.052, bz - 0.01, receiverMid); // top bullpup mag
+    this.weaponMagMeshes.set('p90', { mesh: p90Mag, baseY: by + 0.052 });
     addCyl(p90, 0.016, 0.016, 0.12, bx, by + 0.01, bz - 0.22, metalLight);
-    addBox(p90, 0.034, 0.032, 0.055, bx, by + 0.08, bz - 0.04, bodyDark);
-    addBox(p90, 0.008, 0.008, 0.008, bx, by + 0.08, bz - 0.012, holoRed);
+    addHoloSight(p90, bx, by + 0.082, bz - 0.04, holoRed);
     this.weaponModels.set('p90', p90);
 
     // 5. M1014 (shotgun)
@@ -165,8 +192,9 @@ export class CameraController {
     addBox(shotgun, 0.062, 0.076, 0.34, bx, by, bz + 0.02, bodyDark);
     addCyl(shotgun, 0.018, 0.018, 0.36, bx, by + 0.02, bz - 0.28, receiverMid);
     addCyl(shotgun, 0.016, 0.016, 0.32, bx, by - 0.014, bz - 0.26, polymer); // tube mag
-    addBox(shotgun, 0.066, 0.05, 0.18, bx, by - 0.014, bz - 0.24, polymer); // ribbed handguard
-    addBox(shotgun, 0.01, 0.01, 0.01, bx, by + 0.046, bz - 0.44, holoRed);
+    const shotHandguard = addBox(shotgun, 0.066, 0.05, 0.18, bx, by - 0.014, bz - 0.24, polymer);
+    this.weaponMagMeshes.set('shotgun', { mesh: shotHandguard, baseY: by - 0.014 });
+    addHoloSight(shotgun, bx, by + 0.055, bz + 0.02, holoRed);
     this.weaponModels.set('shotgun', shotgun);
 
     // 6. M4A1 (carbine)
@@ -174,10 +202,9 @@ export class CameraController {
     addBox(carbine, 0.062, 0.082, 0.34, bx, by, bz + 0.01, bodyDark);
     addBox(carbine, 0.052, 0.056, 0.24, bx, by + 0.006, bz - 0.25, receiverMid); // railed handguard
     addCyl(carbine, 0.013, 0.013, 0.18, bx, by + 0.012, bz - 0.42, metalLight);
-    addBox(carbine, 0.03, 0.13, 0.052, bx, by - 0.095, bz - 0.05, polymer, -0.12);
-    // Holographic sight housing + glowing cyan reticle
-    addBox(carbine, 0.044, 0.042, 0.075, bx, by + 0.062, bz + 0.02, receiverMid);
-    addBox(carbine, 0.008, 0.008, 0.008, bx, by + 0.062, bz + 0.055, holoCyan);
+    const carbineMag = addBox(carbine, 0.03, 0.13, 0.052, bx, by - 0.095, bz - 0.05, polymer, -0.12);
+    this.weaponMagMeshes.set('carbine', { mesh: carbineMag, baseY: by - 0.095 });
+    addHoloSight(carbine, bx, by + 0.062, bz + 0.02, holoRed);
     this.weaponModels.set('carbine', carbine);
 
     // 7. M249 SAW (lmg)
@@ -185,15 +212,17 @@ export class CameraController {
     addBox(lmg, 0.088, 0.098, 0.40, bx + 0.01, by - 0.01, bz + 0.02, bodyDark);
     addBox(lmg, 0.072, 0.068, 0.26, bx + 0.01, by + 0.004, bz - 0.28, receiverMid); // ventilated shroud
     addCyl(lmg, 0.018, 0.018, 0.22, bx + 0.01, by + 0.01, bz - 0.46, metalLight);
-    addBox(lmg, 0.11, 0.11, 0.13, bx + 0.01, by - 0.105, bz - 0.04, ammoBoxGreen); // belt ammo drum
-    addBox(lmg, 0.042, 0.038, 0.07, bx + 0.01, by + 0.064, bz + 0.03, receiverMid);
-    addBox(lmg, 0.008, 0.008, 0.008, bx + 0.01, by + 0.064, bz + 0.065, holoRed);
+    const lmgMag = addBox(lmg, 0.11, 0.11, 0.13, bx + 0.01, by - 0.105, bz - 0.04, ammoBoxGreen); // belt ammo drum
+    this.weaponMagMeshes.set('lmg', { mesh: lmgMag, baseY: by - 0.105 });
+    addHoloSight(lmg, bx + 0.01, by + 0.066, bz + 0.03, holoRed);
     this.weaponModels.set('lmg', lmg);
 
     // 8. AWP Marksman (sniper)
     const sniper = new THREE.Group();
-    addBox(sniper, 0.058, 0.078, 0.42, bx, by - 0.005, bz + 0.02, olive); // chassis
-    addCyl(sniper, 0.015, 0.017, 0.44, bx, by + 0.02, bz - 0.36, bodyDark); // long fluted barrel
+    addBox(sniper, 0.058, 0.078, 0.42, bx, by - 0.005, bz + 0.02, bodyDark); // camo chassis
+    const sniperMag = addBox(sniper, 0.032, 0.09, 0.07, bx, by - 0.075, bz - 0.04, receiverMid);
+    this.weaponMagMeshes.set('sniper', { mesh: sniperMag, baseY: by - 0.075 });
+    addCyl(sniper, 0.015, 0.017, 0.44, bx, by + 0.02, bz - 0.36, receiverMid); // long fluted barrel
     addBox(sniper, 0.032, 0.026, 0.055, bx, by + 0.02, bz - 0.59, metalLight); // muzzle brake
     addCyl(sniper, 0.024, 0.022, 0.24, bx, by + 0.078, bz - 0.04, polymer); // scope tube
     addBox(sniper, 0.008, 0.008, 0.008, bx, by + 0.078, bz + 0.082, holoCyan);
@@ -222,63 +251,63 @@ export class CameraController {
     const wheelSpokeMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.35, metalness: 0.75 });
     const topMarkerMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
 
-    // Sculpted dashboard hood + instrument cowling
-    const dashBase = new THREE.Mesh(new THREE.BoxGeometry(1.42, 0.26, 0.46), dashMat);
-    dashBase.position.set(0, -0.44, -0.68);
+    // Ultra-clean unobstructed 3D Cockpit dashboard + wide A-pillars
+    const dashBase = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.22, 0.44), dashMat);
+    dashBase.position.set(0, -0.49, -0.68);
     this.cockpitRig.add(dashBase);
 
-    const dashCowling = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.11, 0.26), trimMat);
-    dashCowling.position.set(-0.02, -0.30, -0.66);
+    const dashCowling = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.095, 0.24), trimMat);
+    dashCowling.position.set(-0.02, -0.355, -0.66);
     this.cockpitRig.add(dashCowling);
 
-    // Subtle slim A-pillar windshield frame (keeps forward highway view wide open!)
-    const leftPillar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.95, 0.07), pillarMat);
-    leftPillar.position.set(-0.74, 0.04, -0.64);
+    // Wide, slim A-pillar windshield frame keeping the forward highway 100% open & readable
+    const leftPillar = new THREE.Mesh(new THREE.BoxGeometry(0.042, 1.04, 0.055), pillarMat);
+    leftPillar.position.set(-0.84, 0.08, -0.64);
     leftPillar.rotation.z = -0.22;
     this.cockpitRig.add(leftPillar);
 
-    const rightPillar = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.95, 0.07), pillarMat);
-    rightPillar.position.set(0.74, 0.04, -0.64);
+    const rightPillar = new THREE.Mesh(new THREE.BoxGeometry(0.042, 1.04, 0.055), pillarMat);
+    rightPillar.position.set(0.84, 0.08, -0.64);
     rightPillar.rotation.z = 0.22;
     this.cockpitRig.add(rightPillar);
 
-    const roofHeader = new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.06, 0.09), pillarMat);
-    roofHeader.position.set(0, 0.48, -0.62);
+    const roofHeader = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.045, 0.075), pillarMat);
+    roofHeader.position.set(0, 0.56, -0.62);
     this.cockpitRig.add(roofHeader);
 
     // Digital instrument cluster: RPM/Speed LED bar + Cyan NOS LED bar
     const clusterBg = new THREE.Mesh(
-      new THREE.BoxGeometry(0.36, 0.065, 0.015),
+      new THREE.BoxGeometry(0.36, 0.06, 0.015),
       new THREE.MeshBasicMaterial({ color: 0x020617 })
     );
-    clusterBg.position.set(-0.02, -0.295, -0.53);
+    clusterBg.position.set(-0.02, -0.35, -0.535);
     this.cockpitRig.add(clusterBg);
 
     this.rpmBarMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
-    this.rpmBarMesh = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.016, 0.018), this.rpmBarMat);
-    this.rpmBarMesh.position.set(-0.02, -0.282, -0.525);
+    this.rpmBarMesh = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.015, 0.018), this.rpmBarMat);
+    this.rpmBarMesh.position.set(-0.02, -0.338, -0.53);
     this.cockpitRig.add(this.rpmBarMesh);
 
     this.nosBarMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(0.30, 0.014, 0.018),
+      new THREE.BoxGeometry(0.30, 0.013, 0.018),
       new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
     );
-    this.nosBarMesh.position.set(-0.02, -0.308, -0.525);
+    this.nosBarMesh.position.set(-0.02, -0.362, -0.53);
     this.cockpitRig.add(this.nosBarMesh);
 
     // Police Interceptor hood/dash lightbar reflection strips (visible only when driving Interceptor!)
     this.policeStrobeLeft = new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.7 });
     this.policeStrobeRight = new THREE.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.7 });
     const strobeL = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.012, 0.08), this.policeStrobeLeft);
-    strobeL.position.set(-0.28, -0.308, -0.82);
+    strobeL.position.set(-0.28, -0.365, -0.82);
     const strobeR = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.012, 0.08), this.policeStrobeRight);
-    strobeR.position.set(0.28, -0.308, -0.82);
+    strobeR.position.set(0.28, -0.365, -0.82);
     this.policeStrobeGroup.add(strobeL, strobeR);
     this.policeStrobeGroup.visible = false;
     this.cockpitRig.add(this.policeStrobeGroup);
 
     // 3D Steering Wheel (rotates smoothly with chase.steerAngle!)
-    this.steeringWheelGroup.position.set(-0.02, -0.36, -0.48);
+    this.steeringWheelGroup.position.set(-0.02, -0.40, -0.48);
     this.steeringWheelGroup.rotation.x = 0.24;
 
     const rim = new THREE.Mesh(new THREE.TorusGeometry(0.165, 0.017, 10, 24), wheelRimMat);
@@ -698,7 +727,7 @@ export class CameraController {
     this.currentRoll += (targetRoll - this.currentRoll) * Math.min(1, dt * 14);
     this.camera.rotation.z = this.currentRoll;
 
-    // Crisp recoil kickback, muzzle rise, reload tilt & smooth ADS center-sight alignment (75% bob dampen)
+    // Crisp recoil kickback, muzzle rise, sprint-tuck diagonal tilt, reload mag drop-and-insert + bolt-rack & ADS alignment
     const bobScale = 1 - 0.75 * adsBlend;
     const firingNow = cmd.fireCooldown > 0.06;
     const targetKick = firingNow ? 0.054 * (1 - 0.35 * adsBlend) : 0;
@@ -706,14 +735,57 @@ export class CameraController {
     this.recoilKickZ += (targetKick - this.recoilKickZ) * Math.min(1, dt * 28);
     this.recoilRiseX += (targetRise - this.recoilRiseX) * Math.min(1, dt * 24);
     const speed = Math.hypot(cmd.velocity.x, cmd.velocity.z);
-    const bob = speed > 0.2 ? Math.sin(snapshot.timeSeconds * 11) * 0.008 * bobScale : 0;
+
+    // Sprint-tuck diagonal tilt
+    const wantsSprintTuck = cmd.sprinting && !cmd.reloading && adsBlend < 0.12 && speed > 1.5;
+    this.sprintTuck += ((wantsSprintTuck ? 1 : 0) - this.sprintTuck) * Math.min(1, dt * 11);
+
+    // 3-Stage Reload Animation: mag drop-out (0..0.38) -> mag insert (0.38..0.72) -> bolt-rack (0.72..1.0)
+    let reloadOffY = 0;
+    let reloadOffZ = 0;
+    let reloadRotX = 0;
+    let reloadRotZ = 0;
+    const magEntry = this.weaponMagMeshes.get(cmd.weaponId);
+    if (cmd.reloading && cmd.reloadDuration > 0.05) {
+      const p = 1 - Math.max(0, Math.min(1, cmd.reloadTimer / cmd.reloadDuration));
+      let magDrop = 0;
+      if (p < 0.38) {
+        const t = p / 0.38;
+        magDrop = t * 0.15;
+        reloadOffY = -0.04 * t;
+        reloadRotX = -0.22 * t;
+        reloadRotZ = -0.28 * t;
+      } else if (p < 0.72) {
+        const t = (p - 0.38) / 0.34;
+        magDrop = (1 - t) * 0.15;
+        reloadOffY = -0.04 + Math.sin(t * Math.PI) * 0.025;
+        reloadRotX = -0.22 * (1 - t * 0.5);
+        reloadRotZ = -0.28 * (1 - t * 0.4);
+      } else {
+        const t = (p - 0.72) / 0.28;
+        const rackPulse = Math.sin(t * Math.PI);
+        reloadOffZ = rackPulse * 0.045;
+        reloadRotX = -0.11 * (1 - t) + rackPulse * 0.12;
+        reloadRotZ = -0.16 * (1 - t) + rackPulse * 0.1;
+      }
+      if (magEntry) {
+        magEntry.mesh.position.y = magEntry.baseY - magDrop;
+      }
+    } else if (magEntry) {
+      magEntry.mesh.position.y = magEntry.baseY;
+    }
+
+    const bob = speed > 0.2 ? Math.sin(snapshot.timeSeconds * (wantsSprintTuck ? 14 : 11)) * (wantsSprintTuck ? 0.013 : 0.008) * bobScale : 0;
+    const swayX = wantsSprintTuck ? Math.cos(snapshot.timeSeconds * 7) * 0.012 : 0;
     this.weaponRig.position.set(
-      -0.21 * adsBlend,
-      bob + 0.055 * adsBlend - (cmd.reloading ? 0.11 : 0),
-      this.recoilKickZ - 0.03 * adsBlend
+      -0.21 * adsBlend - 0.065 * this.sprintTuck + swayX,
+      bob + 0.055 * adsBlend - 0.048 * this.sprintTuck + reloadOffY,
+      this.recoilKickZ - 0.03 * adsBlend + reloadOffZ
     );
-    this.weaponRig.rotation.x = cmd.reloading
-      ? -0.48
-      : cmd.recoilPitch * 0.65 * bobScale + this.recoilRiseX;
+    this.weaponRig.rotation.set(
+      cmd.reloading ? reloadRotX : cmd.recoilPitch * 0.65 * bobScale + this.recoilRiseX - 0.18 * this.sprintTuck,
+      0.42 * this.sprintTuck,
+      cmd.reloading ? reloadRotZ : 0.22 * this.sprintTuck
+    );
   }
 }

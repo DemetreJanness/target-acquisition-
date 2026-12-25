@@ -5,8 +5,10 @@ import {
   DEFAULT_LOADOUT,
   getDeterministicAICustomization,
   hexToNumber,
+  WEAPON_CAMOS,
   type DualFactionLoadout,
   type PlayerCustomization,
+  type WeaponCamoId,
 } from '../sim/customization';
 import type { CameraMode, Faction, MatchSnapshot, UnitState } from '../sim/types';
 import type { WeaponId } from '../sim/weapons';
@@ -28,8 +30,12 @@ interface UnitVisual {
   rightLegPivot: THREE.Group;
   rightKneePivot: THREE.Group;
   leftArmPivot: THREE.Group;
+  leftElbowPivot: THREE.Group;
   rightArmPivot: THREE.Group;
+  rightElbowPivot: THREE.Group;
   weaponGroup: THREE.Group;
+  recoilKick: number;
+  lastFireCooldown: number;
   hitMesh: THREE.Mesh;
   selectionRing: THREE.Mesh;
   sightCone: THREE.Mesh;
@@ -46,6 +52,7 @@ interface UnitVisual {
   stripeIntensity: number;
   customSig: string;
   weaponId: WeaponId | 'none';
+  weaponCamo: WeaponCamoId;
 }
 
 const FACTION_LINE_COLORS: Record<Faction, number> = {
@@ -267,6 +274,7 @@ export class UnitRenderer {
       const custom = this.resolveCustomization(u);
       const sig = customizationSignature(custom);
       const desiredWeapon: WeaponId | 'none' = this.isCivilianRole(u.role) ? 'none' : u.weaponId;
+      const desiredCamo: WeaponCamoId = custom.weaponCamo ?? 'matte';
 
       let vis = this.visuals.get(u.id);
       if (!vis) {
@@ -278,8 +286,8 @@ export class UnitRenderer {
         if (vis.customSig !== sig) {
           this.applyCustomizationToVisual(vis, custom, sig, u.role);
         }
-        if (vis.weaponId !== desiredWeapon) {
-          this.rebuildWeaponMesh(vis, desiredWeapon);
+        if (vis.weaponId !== desiredWeapon || vis.weaponCamo !== desiredCamo) {
+          this.rebuildWeaponMesh(vis, desiredWeapon, desiredCamo);
         }
       }
 
@@ -304,6 +312,8 @@ export class UnitRenderer {
         vis.rightKneePivot.rotation.set(0.22, 0, 0);
         vis.leftArmPivot.rotation.set(0.2, 0, 0.65);
         vis.rightArmPivot.rotation.set(0.3, 0, -0.55);
+        vis.leftElbowPivot.rotation.set(0.25, 0, 0);
+        vis.rightElbowPivot.rotation.set(0.25, 0, 0);
         vis.vaultBagMesh.visible = false;
         vis.selectionRing.visible = false;
         vis.sightCone.visible = false;
@@ -339,7 +349,7 @@ export class UnitRenderer {
 
       if (isCrouched) {
         vis.rigGroup.position.set(0, -0.34 + bob * 0.5, 0);
-        vis.torsoGroup.rotation.set(0.20, 0, -leanVal * 0.24);
+        vis.torsoGroup.rotation.set(0.22, 0, -leanVal * 0.24);
         const swing = Math.sin(phase) * 0.35 * moveBlend;
         vis.leftLegPivot.rotation.set(-0.78 + swing, 0, 0);
         vis.rightLegPivot.rotation.set(-0.78 - swing, 0, 0);
@@ -347,21 +357,36 @@ export class UnitRenderer {
         vis.rightKneePivot.rotation.set(1.28, 0, 0);
       } else {
         vis.rigGroup.position.set(0, bob, 0);
-        vis.torsoGroup.rotation.set(0.06 * moveBlend, 0, -leanVal * 0.24);
-        const legSwing = Math.sin(phase) * (u.sprinting ? 0.78 : 0.58) * moveBlend;
+        // Subtle tactical sprint forward lean when sprinting at speed
+        const forwardLean = (u.sprinting ? 0.2 : 0.06) * moveBlend;
+        vis.torsoGroup.rotation.set(forwardLean, 0, -leanVal * 0.24);
+        const legSwing = Math.sin(phase) * (u.sprinting ? 0.82 : 0.58) * moveBlend;
         vis.leftLegPivot.rotation.set(legSwing, 0, 0);
         vis.rightLegPivot.rotation.set(-legSwing, 0, 0);
-        vis.leftKneePivot.rotation.set(Math.max(0, -Math.sin(phase)) * 0.65 * moveBlend, 0, 0);
-        vis.rightKneePivot.rotation.set(Math.max(0, Math.sin(phase)) * 0.65 * moveBlend, 0, 0);
+        vis.leftKneePivot.rotation.set(Math.max(0, -Math.sin(phase)) * 0.68 * moveBlend, 0, 0);
+        vis.rightKneePivot.rotation.set(Math.max(0, Math.sin(phase)) * 0.68 * moveBlend, 0, 0);
       }
 
-      // Arms & weapon stance vs Normie / Hostage civilian poses
+      // 3rd-person weapon recoil kick detection & smooth recovery
+      if (u.fireCooldown > vis.lastFireCooldown + 0.025) {
+        vis.recoilKick = 1.0;
+      }
+      vis.lastFireCooldown = u.fireCooldown;
+      vis.recoilKick *= 0.78;
+      if (vis.recoilKick < 0.01) vis.recoilKick = 0;
+
+      // Arms, articulated elbow bend & weapon stance vs Normie / Hostage civilian poses
       if (desiredWeapon !== 'none') {
         const aimPitch = Math.max(-0.45, Math.min(0.45, u.pitch));
         const sway = Math.sin(phase) * 0.06 * moveBlend;
-        // Tactical two-handed CQB ready stance aimed along -Z
-        vis.rightArmPivot.rotation.set(1.22 + aimPitch + sway, 0.12, -0.06);
-        vis.leftArmPivot.rotation.set(1.16 + aimPitch - sway, -0.46, 0.14);
+        const recoilPitch = vis.recoilKick * 0.14;
+        // Tactical two-handed CQB ready stance aimed along -Z with crisp elbow articulation
+        vis.rightArmPivot.rotation.set(1.06 + aimPitch + sway + recoilPitch, 0.12, -0.06);
+        vis.rightElbowPivot.rotation.set(0.24 + recoilPitch * 0.4, 0, 0);
+        vis.leftArmPivot.rotation.set(0.98 + aimPitch - sway + recoilPitch * 0.8, -0.44, 0.14);
+        vis.leftElbowPivot.rotation.set(0.32, 0, 0);
+        vis.weaponGroup.position.set(-0.04, -0.26, -0.06 + vis.recoilKick * 0.055);
+        vis.weaponGroup.rotation.x = -Math.PI / 2 + vis.recoilKick * 0.16;
       } else {
         const isPanicked =
           u.aiState === 'NORMIE_PANIC' ||
@@ -369,18 +394,24 @@ export class UnitRenderer {
           u.aiState === 'NORMIE_COWER';
         if (u.aiState === 'NORMIE_COWER' || (u.role === 'hostage' && moveBlend < 0.15)) {
           // Hands raised over head defensively
-          vis.leftArmPivot.rotation.set(2.55, -0.35, 0.35);
-          vis.rightArmPivot.rotation.set(2.55, 0.35, -0.35);
+          vis.leftArmPivot.rotation.set(2.35, -0.35, 0.35);
+          vis.rightArmPivot.rotation.set(2.35, 0.35, -0.35);
+          vis.leftElbowPivot.rotation.set(0.35, 0, 0);
+          vis.rightElbowPivot.rotation.set(0.35, 0, 0);
         } else if (isPanicked) {
           // Panicked raised arms pumping while fleeing
           const wave = Math.sin(time * 14 + phaseOffset) * 0.32;
-          vis.leftArmPivot.rotation.set(2.35 + wave, -0.15, 0.25);
-          vis.rightArmPivot.rotation.set(2.35 - wave, 0.15, -0.25);
+          vis.leftArmPivot.rotation.set(2.15 + wave, -0.15, 0.25);
+          vis.rightArmPivot.rotation.set(2.15 - wave, 0.15, -0.25);
+          vis.leftElbowPivot.rotation.set(0.35, 0, 0);
+          vis.rightElbowPivot.rotation.set(0.35, 0, 0);
         } else {
           // Calm civilian walk arm swing
           const armSwing = Math.sin(phase) * 0.42 * moveBlend;
           vis.leftArmPivot.rotation.set(-armSwing, 0, 0.08);
           vis.rightArmPivot.rotation.set(armSwing, 0, -0.08);
+          vis.leftElbowPivot.rotation.set(0.18 + Math.max(0, armSwing) * 0.35, 0, 0);
+          vis.rightElbowPivot.rotation.set(0.18 + Math.max(0, -armSwing) * 0.35, 0, 0);
         }
       }
 
@@ -516,6 +547,20 @@ export class UnitRenderer {
       boot.receiveShadow = true;
       knee.add(boot);
 
+      // Molded tactical knee pad + treaded boot sole cuff on combat operators
+      if (!isCiv) {
+        const kneePad = new THREE.Mesh(this.unitBoxGeo, this.pouchMat);
+        kneePad.scale.set(0.155, 0.12, 0.055);
+        kneePad.position.set(0, -0.02, -0.085);
+        kneePad.castShadow = true;
+        knee.add(kneePad);
+
+        const tread = new THREE.Mesh(this.unitBoxGeo, this.gunDarkMat);
+        tread.scale.set(0.16, 0.035, 0.255);
+        tread.position.set(0, -0.415, -0.035);
+        knee.add(tread);
+      }
+
       return { hip, knee };
     };
 
@@ -565,13 +610,19 @@ export class UnitRenderer {
     addDetailBox(torsoGroup, 0.11, 0.032, 0.16, -0.17, 0.56, 0, teamStripeMat);
     addDetailBox(torsoGroup, 0.11, 0.032, 0.16, 0.17, 0.56, 0, teamStripeMat);
 
-    // Tactical duty belt + 3 front magazine pouches + hip utility/radio pouch on combatants
+    // Tactical duty belt + layered MOLLE plate carrier + chest rig buckles + 3 mag pouches on combatants
     if (!isCiv) {
       addDetailBox(torsoGroup, 0.41, 0.065, 0.255, 0, 0.06, 0, this.pouchMat);
       addDetailBox(torsoGroup, 0.075, 0.055, 0.035, 0, 0.06, -0.13, this.beltBuckleMat);
+      // Layered front & rear ballistic MOLLE trauma plates + quick-release shoulder buckles
+      addDetailBox(torsoGroup, 0.36, 0.31, 0.045, 0, 0.34, -0.145, this.pouchMat);
+      addDetailBox(torsoGroup, 0.36, 0.31, 0.045, 0, 0.34, 0.145, this.pouchMat);
+      for (const bx of [-0.14, 0.14]) {
+        addDetailBox(torsoGroup, 0.055, 0.055, 0.055, bx, 0.51, -0.14, this.beltBuckleMat);
+      }
       // 3-cell chest magazine rig pouches
       for (const px of [-0.115, 0, 0.115]) {
-        addDetailBox(torsoGroup, 0.088, 0.13, 0.068, px, 0.22, -0.172, this.pouchMat);
+        addDetailBox(torsoGroup, 0.088, 0.13, 0.068, px, 0.22, -0.178, this.pouchMat);
       }
       // Side hip IFAK & radio utility pouches
       addDetailBox(torsoGroup, 0.07, 0.11, 0.10, -0.22, 0.11, 0.02, this.pouchMat);
@@ -618,8 +669,8 @@ export class UnitRenderer {
     const headGearGroup = new THREE.Group();
     headGroup.add(headGearGroup);
 
-    // 4. Articulated Left & Right Arms + Faction Armbands + Weapon Mount
-    const buildArm = (xOffset: number): THREE.Group => {
+    // 4. Articulated Left & Right Arms (with Shoulder Pauldrons, Elbow Pivots & Faction Armbands) + Weapon Mount
+    const buildArm = (xOffset: number): { shoulder: THREE.Group; elbow: THREE.Group } => {
       const shoulderPivot = new THREE.Group();
       shoulderPivot.position.set(xOffset, 0.48, 0);
       torsoGroup.add(shoulderPivot);
@@ -629,6 +680,15 @@ export class UnitRenderer {
       shoulderPad.castShadow = true;
       shoulderPad.receiveShadow = true;
       shoulderPivot.add(shoulderPad);
+
+      // Angled outer shoulder pauldron armor shell on combatants
+      if (!isCiv) {
+        const pauldron = new THREE.Mesh(this.unitBoxGeo, this.pouchMat);
+        pauldron.scale.set(0.055, 0.14, 0.165);
+        pauldron.position.set(xOffset > 0 ? 0.085 : -0.085, -0.03, 0);
+        pauldron.castShadow = true;
+        shoulderPivot.add(pauldron);
+      }
 
       const upperArm = new THREE.Mesh(this.upperArmGeo, bodyMat);
       upperArm.position.set(0, -0.17, 0);
@@ -642,29 +702,32 @@ export class UnitRenderer {
       armband.castShadow = true;
       shoulderPivot.add(armband);
 
+      const elbowPivot = new THREE.Group();
+      elbowPivot.position.set(0, -0.31, 0);
+      shoulderPivot.add(elbowPivot);
+
       const forearm = new THREE.Mesh(this.forearmGeo, bodyMat);
-      forearm.position.set(0, -0.43, -0.03);
-      forearm.rotation.x = 0.22;
+      forearm.position.set(0, -0.13, -0.02);
       forearm.castShadow = true;
       forearm.receiveShadow = true;
-      shoulderPivot.add(forearm);
+      elbowPivot.add(forearm);
 
       const hand = new THREE.Mesh(this.handGeo, isCiv ? skinMat : this.gloveMat);
-      hand.position.set(0, -0.57, -0.06);
+      hand.position.set(0, -0.27, -0.04);
       hand.castShadow = true;
       hand.receiveShadow = true;
-      shoulderPivot.add(hand);
+      elbowPivot.add(hand);
 
-      return shoulderPivot;
+      return { shoulder: shoulderPivot, elbow: elbowPivot };
     };
 
-    const leftArmPivot = buildArm(-0.30);
-    const rightArmPivot = buildArm(0.30);
+    const leftArm = buildArm(-0.30);
+    const rightArm = buildArm(0.30);
 
     const weaponGroup = new THREE.Group();
-    weaponGroup.position.set(-0.04, -0.56, -0.10);
+    weaponGroup.position.set(-0.04, -0.26, -0.06);
     weaponGroup.rotation.x = -Math.PI / 2;
-    rightArmPivot.add(weaponGroup);
+    rightArm.elbow.add(weaponGroup);
 
     // 5. Click collider, selection ring, and Top-Down sightline cone
     const hitMesh = new THREE.Mesh(this.hitCylGeo, this.hitInvisibleMat);
@@ -712,9 +775,13 @@ export class UnitRenderer {
       leftKneePivot: leftLeg.knee,
       rightLegPivot: rightLeg.hip,
       rightKneePivot: rightLeg.knee,
-      leftArmPivot,
-      rightArmPivot,
+      leftArmPivot: leftArm.shoulder,
+      leftElbowPivot: leftArm.elbow,
+      rightArmPivot: rightArm.shoulder,
+      rightElbowPivot: rightArm.elbow,
       weaponGroup,
+      recoilKick: 0,
+      lastFireCooldown: 0,
       hitMesh,
       selectionRing,
       sightCone,
@@ -731,21 +798,37 @@ export class UnitRenderer {
       stripeIntensity: stripeStyle.intensity,
       customSig: '',
       weaponId: 'none',
+      weaponCamo: custom.weaponCamo ?? 'matte',
     };
 
     this.applyCustomizationToVisual(vis, custom, sig, u.role);
-    this.rebuildWeaponMesh(vis, weaponId);
+    this.rebuildWeaponMesh(vis, weaponId, custom.weaponCamo ?? 'matte');
     return vis;
   }
 
-  private rebuildWeaponMesh(vis: UnitVisual, weaponId: WeaponId | 'none'): void {
+  private rebuildWeaponMesh(
+    vis: UnitVisual,
+    weaponId: WeaponId | 'none',
+    camoId: WeaponCamoId = 'matte'
+  ): void {
     vis.weaponGroup.clear();
     vis.weaponId = weaponId;
+    vis.weaponCamo = camoId;
     if (weaponId === 'none') {
       vis.weaponGroup.visible = false;
       return;
     }
     vis.weaponGroup.visible = true;
+
+    const camo = WEAPON_CAMOS.find((wc) => wc.id === camoId) ?? WEAPON_CAMOS[0];
+    const camoBodyMat =
+      camo.id === 'matte'
+        ? this.gunMetalMat
+        : this.getCachedCustomMat(camo.bodyNum, 0.34, 0.52);
+    const camoAccentMat =
+      camo.id === 'matte'
+        ? this.gunAccentMat
+        : this.getCachedCustomMat(camo.accentNum, 0.28, 0.65);
 
     const addPart = (
       w: number,
@@ -764,51 +847,51 @@ export class UnitRenderer {
       vis.weaponGroup.add(m);
     };
 
-    // Weapon points along -Z in weaponGroup local space
+    // Weapon points along -Z in weaponGroup local space (painted with operator's Weapon Camo Finish!)
     switch (weaponId) {
       case 'pistol':
-        addPart(0.055, 0.075, 0.26, 0, 0.03, -0.08, this.gunMetalMat);
+        addPart(0.055, 0.075, 0.26, 0, 0.03, -0.08, camoBodyMat);
         addPart(0.045, 0.11, 0.07, 0, -0.04, 0.02, this.gunDarkMat);
         break;
       case 'deagle':
-        addPart(0.068, 0.092, 0.34, 0, 0.04, -0.11, this.gunAccentMat); // heavy chrome/steel slide
-        addPart(0.052, 0.125, 0.08, 0, -0.045, 0.02, this.gunDarkMat); // wide grip
+        addPart(0.068, 0.092, 0.34, 0, 0.04, -0.11, camoAccentMat);
+        addPart(0.052, 0.125, 0.08, 0, -0.045, 0.02, this.gunDarkMat);
         break;
       case 'smg':
-        addPart(0.065, 0.10, 0.38, 0, 0.03, -0.10, this.gunMetalMat);
-        addPart(0.045, 0.045, 0.18, 0, 0.03, -0.36, this.gunDarkMat); // suppressor
-        addPart(0.04, 0.16, 0.06, 0, -0.08, -0.14, this.gunDarkMat); // curved mag
-        addPart(0.05, 0.08, 0.14, 0, 0.02, 0.14, this.gunAccentMat); // stock
+        addPart(0.065, 0.10, 0.38, 0, 0.03, -0.10, camoBodyMat);
+        addPart(0.045, 0.045, 0.18, 0, 0.03, -0.36, this.gunDarkMat);
+        addPart(0.04, 0.16, 0.06, 0, -0.08, -0.14, this.gunDarkMat);
+        addPart(0.05, 0.08, 0.14, 0, 0.02, 0.14, camoAccentMat);
         break;
       case 'p90':
-        addPart(0.072, 0.115, 0.42, 0, 0.03, -0.06, this.gunDarkMat); // compact bullpup body
-        addPart(0.052, 0.038, 0.28, 0, 0.10, -0.08, this.gunAccentMat); // top horizontal 50-rd mag
-        addPart(0.042, 0.042, 0.12, 0, 0.03, -0.31, this.gunMetalMat); // stub barrel
+        addPart(0.072, 0.115, 0.42, 0, 0.03, -0.06, camoBodyMat);
+        addPart(0.052, 0.038, 0.28, 0, 0.10, -0.08, camoAccentMat);
+        addPart(0.042, 0.042, 0.12, 0, 0.03, -0.31, this.gunDarkMat);
         break;
       case 'shotgun':
-        addPart(0.075, 0.09, 0.56, 0, 0.03, -0.16, this.gunDarkMat);
-        addPart(0.06, 0.06, 0.24, 0, -0.02, -0.24, this.gunAccentMat); // pump forend
-        addPart(0.065, 0.11, 0.22, 0, 0.0, 0.16, this.gunMetalMat); // stock
+        addPart(0.075, 0.09, 0.56, 0, 0.03, -0.16, camoBodyMat);
+        addPart(0.06, 0.06, 0.24, 0, -0.02, -0.24, camoAccentMat);
+        addPart(0.065, 0.11, 0.22, 0, 0.0, 0.16, this.gunDarkMat);
         break;
       case 'lmg':
-        addPart(0.09, 0.12, 0.62, 0, 0.03, -0.18, this.gunDarkMat); // heavy receiver
-        addPart(0.11, 0.15, 0.14, 0, -0.09, -0.16, this.gunAccentMat); // 100-rd ammo box
-        addPart(0.048, 0.048, 0.30, 0, 0.05, -0.60, this.gunMetalMat); // heavy fluted barrel
-        addPart(0.072, 0.11, 0.24, 0, 0.0, 0.20, this.gunMetalMat); // heavy stock
+        addPart(0.09, 0.12, 0.62, 0, 0.03, -0.18, camoBodyMat);
+        addPart(0.11, 0.15, 0.14, 0, -0.09, -0.16, camoAccentMat);
+        addPart(0.048, 0.048, 0.30, 0, 0.05, -0.60, this.gunDarkMat);
+        addPart(0.072, 0.11, 0.24, 0, 0.0, 0.20, camoBodyMat);
         break;
       case 'sniper':
-        addPart(0.07, 0.09, 0.72, 0, 0.03, -0.24, this.gunAccentMat);
-        addPart(0.04, 0.04, 0.34, 0, 0.04, -0.68, this.gunDarkMat); // long barrel
-        addPart(0.055, 0.065, 0.28, 0, 0.11, -0.14, this.gunDarkMat); // sniper scope
-        addPart(0.065, 0.11, 0.26, 0, 0.0, 0.18, this.gunMetalMat); // stock
+        addPart(0.07, 0.09, 0.72, 0, 0.03, -0.24, camoBodyMat);
+        addPart(0.04, 0.04, 0.34, 0, 0.04, -0.68, this.gunDarkMat);
+        addPart(0.055, 0.065, 0.28, 0, 0.11, -0.14, camoAccentMat);
+        addPart(0.065, 0.11, 0.26, 0, 0.0, 0.18, camoBodyMat);
         break;
       case 'carbine':
       default:
-        addPart(0.068, 0.10, 0.52, 0, 0.03, -0.14, this.gunMetalMat);
-        addPart(0.04, 0.04, 0.22, 0, 0.04, -0.46, this.gunDarkMat); // barrel
-        addPart(0.045, 0.16, 0.07, 0, -0.09, -0.16, this.gunDarkMat); // mag
-        addPart(0.055, 0.09, 0.20, 0, 0.01, 0.17, this.gunDarkMat); // stock
-        addPart(0.04, 0.045, 0.10, 0, 0.095, -0.10, this.gunAccentMat); // holo sight
+        addPart(0.068, 0.10, 0.52, 0, 0.03, -0.14, camoBodyMat);
+        addPart(0.04, 0.04, 0.22, 0, 0.04, -0.46, this.gunDarkMat);
+        addPart(0.045, 0.16, 0.07, 0, -0.09, -0.16, this.gunDarkMat);
+        addPart(0.055, 0.09, 0.20, 0, 0.01, 0.17, this.gunDarkMat);
+        addPart(0.04, 0.045, 0.10, 0, 0.095, -0.10, camoAccentMat);
         break;
     }
   }
@@ -958,8 +1041,11 @@ export class UnitRenderer {
       case 'swat_helmet':
         addBoxTo(vis.headGearGroup, 0.38, 0.19, 0.40, 0, 0.14, 0.01, charcoal, 0, 0, 0, 1, 'satin');
         addBoxTo(vis.headGearGroup, 0.40, 0.05, 0.43, 0, 0.07, -0.01, primary, 0, 0, 0, 1, 'satin');
-        // Glossy specular brow rim sheen on SWAT helmet
+        // Glossy specular brow rim sheen + comms ear-pro cups + chinstrap
         addBoxTo(vis.headGearGroup, 0.34, 0.035, 0.05, 0, 0.10, -0.205, 0x0f172a, 0, 0, 0, 1, 'visor');
+        addBoxTo(vis.headGearGroup, 0.06, 0.12, 0.13, -0.19, 0.02, 0.01, dark, 0, 0, 0, 1, 'satin');
+        addBoxTo(vis.headGearGroup, 0.06, 0.12, 0.13, 0.19, 0.02, 0.01, dark, 0, 0, 0, 1, 'satin');
+        addBoxTo(vis.headGearGroup, 0.33, 0.03, 0.08, 0, -0.13, -0.06, dark);
         break;
       case 'patrol_cap':
         addBoxTo(vis.headGearGroup, 0.34, 0.13, 0.35, 0, 0.14, 0.01, primary);

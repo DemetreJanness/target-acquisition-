@@ -2143,3 +2143,119 @@
   border-color: #64748b;
   color: #cbd5e1;
 }
+
+/* ==================== BOMB DEFUSAL & KING OF THE VAULT HUD (#193) ==================== */
+.aaa-mode-widget {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 5px;
+  background: rgba(9, 14, 26, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  backdrop-filter: blur(12px);
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #f8fafc;
+}
+.aaa-mode-widget.bomb-live {
+  background: rgba(127, 29, 29, 0.86);
+  border-color: #f87171;
+  color: #fef08a;
+  box-shadow: 0 0 18px rgba(239, 68, 68, 0.55);
+  animation: pulseAlarm 0.55s infinite alternate;
+}
+.aaa-koth-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 280px;
+}
+.aaa-koth-track {
+  flex: 1;
+  height: 7px;
+  border-radius: 4px;
+  background: rgba(30, 41, 59, 0.9);
+  overflow: hidden;
+  display: flex;
+}
+.aaa-koth-order {
+  height: 100%;
+  background: linear-gradient(90deg, #1d4ed8, #3b82f6);
+  transition: width 0.15s ease;
+}
+.aaa-koth-outlaw {
+  height: 100%;
+  background: linear-gradient(90deg, #dc2626, #f87171);
+  margin-left: auto;
+  transition: width 0.15s ease;
+}
+.aaa-perk-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  color: #cbd5e1;
+}
+.aaa-perk-chip.command {
+  background: rgba(37, 99, 235, 0.3);
+  border-color: #60a5fa;
+  color: #bfdbfe;
+}
+.aaa-perk-chip.infamy {
+  background: rgba(220, 38, 38, 0.32);
+  border-color: #f87171;
+  color: #fecaca;
+}
+.aaa-perk-chip.bounty {
+  background: rgba(234, 179, 8, 0.28);
+  border-color: #facc15;
+  color: #fef08a;
+}
+
+/* ==================== RESPONSIVE CLEANUP (1280x720 & 1920x1080) ==================== */
+@media (max-height: 760px), (max-width: 1360px) {
+  .aaa-minimap-frame {
+    width: 124px;
+    height: 124px;
+  }
+  .aaa-minimap-canvas {
+    width: 124px;
+    height: 124px;
+  }
+  .aaa-squad-roster {
+    bottom: 142px;
+    max-width: 230px;
+  }
+  .aaa-vitals-card,
+  .aaa-weapon-card {
+    padding: 9px 11px;
+    min-width: 215px;
+  }
+  .aaa-hp-big {
+    font-size: 24px;
+  }
+  .aaa-ammo-cur {
+    font-size: 26px;
+  }
+  .aaa-planning-bar {
+    top: 74px;
+    padding: 7px 12px;
+    min-width: 380px;
+  }
+  .aaa-role-banner {
+    top: 108px;
+    padding: 9px 18px;
+  }
+  .aaa-menu-nav {
+    padding: 8px 14px;
+  }
+}

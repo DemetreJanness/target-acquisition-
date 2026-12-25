@@ -157,33 +157,49 @@ export function createInitialChaseState(
   map: MapData,
   active: boolean,
   attackerFaction: Faction,
-  playerFaction: Faction = attackerFaction
+  playerFaction: Faction = attackerFaction,
+  convoyMode = false
 ): ChaseState {
   const defenderFaction: Faction = attackerFaction === 'order' ? 'outlaw' : 'order';
   const vanPos = map.extractionZone.vanCenter;
-  const isEnforcerDriver = playerFaction === 'order';
-  const playerChaseRole: 'getaway' | 'interceptor' = isEnforcerDriver ? 'interceptor' : 'getaway';
-  const playerVehicleId = isEnforcerDriver ? 'veh_int_1' : 'veh_getaway';
+  // In convoy_ambush: Enforcers ('order') haul the 420 HP Armored Vault Convoy while Rats ('outlaw') ambush & wreck it!
+  const isPursuerDriver = convoyMode ? playerFaction === 'outlaw' : playerFaction === 'order';
+  const playerChaseRole: 'getaway' | 'interceptor' = isPursuerDriver ? 'interceptor' : 'getaway';
+  const playerVehicleId = isPursuerDriver ? 'veh_int_1' : 'veh_getaway';
 
   const vehicles: VehicleState[] = [];
   if (active) {
-    vehicles.push(createGetawayVan(vanPos.x, vanPos.z, 0, attackerFaction));
+    const payload = createGetawayVan(
+      vanPos.x,
+      vanPos.z,
+      0,
+      convoyMode ? 'order' : attackerFaction
+    );
+    if (convoyMode) {
+      payload.label = 'ARMORED VAULT CONVOY';
+      payload.health = 420;
+      payload.maxHealth = 420;
+      payload.width = 2.65;
+      payload.length = 5.4;
+    }
+    vehicles.push(payload);
     for (let i = 0; i < map.interceptorSpawns.length; i++) {
       const sp = map.interceptorSpawns[i];
-      const spawnX = isEnforcerDriver && i === 0 ? Math.min(18, vanPos.x - 4.5) : sp.x;
-      const spawnZ = isEnforcerDriver && i === 0 ? vanPos.z - 8.0 : sp.z;
+      const spawnX = isPursuerDriver && i === 0 ? Math.min(18, vanPos.x - 4.5) : sp.x;
+      const spawnZ = isPursuerDriver && i === 0 ? vanPos.z - 8.0 : sp.z;
+      const pursuerFaction: Faction = convoyMode ? 'outlaw' : defenderFaction;
       const cop = createInterceptor(
         `veh_int_${i + 1}`,
-        `ENFORCER-${i + 1}`,
+        convoyMode ? `AMBUSH-${i + 1}` : `ENFORCER-${i + 1}`,
         spawnX,
         spawnZ,
         sp.yaw,
-        defenderFaction
+        pursuerFaction
       );
-      if (isEnforcerDriver && i === 0) {
+      if (isPursuerDriver && i === 0) {
         cop.health = 260;
         cop.maxHealth = 260;
-        cop.nitro = 80;
+        cop.nitro = 85;
       }
       vehicles.push(cop);
     }
@@ -203,15 +219,19 @@ export function createInitialChaseState(
     spikeStrips: createSpikeStrips(),
     distanceToEscape: Math.hypot(ezCx - vanPos.x, ezCz - vanPos.z),
     progressPercent: 0,
-    heatLevel: 1,
+    heatLevel: convoyMode ? 3 : 1,
     takedowns: 0,
     nearMisses: 0,
     empLockProgress: 0,
     empShockTimer: 0,
     eventToast: active
-      ? isEnforcerDriver
-        ? 'PURSUIT INTERCEPT! [WASD] CHASE • [SHIFT] NOS • [F] EMP PULSE • STOP THE GETAWAY CAR!'
-        : 'HOT PURSUIT! [WASD] DRIVE • [SHIFT] NOS • [SPACE] DRIFT • [F] SMOKE SCREEN'
+      ? convoyMode
+        ? isPursuerDriver
+          ? 'CONVOY AMBUSH! RAM, EMP [F] & DISABLE THE 420 HP ARMORED VAULT CONVOY!'
+          : 'PROTECT THE ARMORED CONVOY! REACH THE BRIDGE FINALE • [F] SMOKE SCREEN!'
+        : isPursuerDriver
+          ? 'PURSUIT INTERCEPT! [WASD] CHASE • [SHIFT] NOS • [F] EMP PULSE • STOP THE GETAWAY CAR!'
+          : 'HOT PURSUIT! [WASD] DRIVE • [SHIFT] NOS • [SPACE] DRIFT • [F] SMOKE SCREEN'
       : null,
     eventToastTimer: active ? 4.5 : 0,
     sequenceBeat: 'BREAKOUT',
@@ -238,7 +258,7 @@ export function createInitialChaseState(
     playerChaseRole,
     slipstreamCharge: 0,
     countermeasureCooldown: 0,
-    countermeasureLabel: isEnforcerDriver ? 'EMP PULSE' : 'SMOKE SCREEN',
+    countermeasureLabel: isPursuerDriver ? 'EMP PULSE' : 'SMOKE SCREEN',
     rearSmokes: [],
     steerAngle: 0,
     driftExitBoostTimer: 0,
@@ -249,23 +269,28 @@ export function activateGetawayChase(
   chase: ChaseState,
   map: MapData,
   attackerFaction: Faction,
-  playerFaction: Faction = attackerFaction
+  playerFaction: Faction = attackerFaction,
+  convoyMode = false
 ): void {
   const defenderFaction: Faction = attackerFaction === 'order' ? 'outlaw' : 'order';
   const vanPos = map.extractionZone.vanCenter;
-  const isEnforcerDriver = playerFaction === 'order';
+  const isPursuerDriver = convoyMode ? playerFaction === 'outlaw' : playerFaction === 'order';
   chase.active = true;
   chase.seat = 'driver';
   chase.bustedProgress = 0;
   chase.progressPercent = 0;
-  chase.heatLevel = 2;
+  chase.heatLevel = convoyMode ? 3 : 2;
   chase.takedowns = 0;
   chase.nearMisses = 0;
   chase.empLockProgress = 0;
   chase.empShockTimer = 0;
-  chase.eventToast = isEnforcerDriver
-    ? 'INTERCEPTOR PURSUIT LIVE! RAM OR PIN THE GETAWAY CAR • [F] EMP PULSE!'
-    : 'ACT 1: CITY BREAKOUT! [SHIFT] NOS • [SPACE] DRIFT • [F] SMOKE SCREEN!';
+  chase.eventToast = convoyMode
+    ? isPursuerDriver
+      ? 'CONVOY AMBUSH LIVE! DISABLE THE 420 HP ARMORED CONVOY BEFORE BRIDGE FINALE!'
+      : 'ARMORED CONVOY ESCORT LIVE! REACH THE ESCAPE PORTAL • [F] SMOKE SCREEN!'
+    : isPursuerDriver
+      ? 'INTERCEPTOR PURSUIT LIVE! RAM OR PIN THE GETAWAY CAR • [F] EMP PULSE!'
+      : 'ACT 1: CITY BREAKOUT! [SHIFT] NOS • [SPACE] DRIFT • [F] SMOKE SCREEN!';
   chase.eventToastTimer = 4.5;
   chase.sequenceBeat = 'BREAKOUT';
   chase.spotlightPos = { x: vanPos.x, z: vanPos.z - 14 };
@@ -288,31 +313,45 @@ export function activateGetawayChase(
   chase.roadblockWarning = false;
   chase.chopperWarning = false;
   chase.airtimeTotal = 0;
-  chase.playerChaseRole = isEnforcerDriver ? 'interceptor' : 'getaway';
-  chase.playerVehicleId = isEnforcerDriver ? 'veh_int_1' : 'veh_getaway';
+  chase.playerChaseRole = isPursuerDriver ? 'interceptor' : 'getaway';
+  chase.playerVehicleId = isPursuerDriver ? 'veh_int_1' : 'veh_getaway';
   chase.slipstreamCharge = 0;
   chase.countermeasureCooldown = 0;
-  chase.countermeasureLabel = isEnforcerDriver ? 'EMP PULSE' : 'SMOKE SCREEN';
+  chase.countermeasureLabel = isPursuerDriver ? 'EMP PULSE' : 'SMOKE SCREEN';
   chase.rearSmokes = [];
   chase.steerAngle = 0;
   chase.driftExitBoostTimer = 0;
+  const payload = createGetawayVan(
+    vanPos.x,
+    vanPos.z,
+    0,
+    convoyMode ? 'order' : attackerFaction
+  );
+  if (convoyMode) {
+    payload.label = 'ARMORED VAULT CONVOY';
+    payload.health = 420;
+    payload.maxHealth = 420;
+    payload.width = 2.65;
+    payload.length = 5.4;
+  }
   chase.vehicles = [
-    createGetawayVan(vanPos.x, vanPos.z, 0, attackerFaction),
+    payload,
     ...map.interceptorSpawns.map((sp, i) => {
-      const spawnX = isEnforcerDriver && i === 0 ? Math.min(18, vanPos.x - 4.5) : sp.x;
-      const spawnZ = isEnforcerDriver && i === 0 ? vanPos.z - 8.0 : sp.z;
+      const spawnX = isPursuerDriver && i === 0 ? Math.min(18, vanPos.x - 4.5) : sp.x;
+      const spawnZ = isPursuerDriver && i === 0 ? vanPos.z - 8.0 : sp.z;
+      const pursuerFaction: Faction = convoyMode ? 'outlaw' : defenderFaction;
       const cop = createInterceptor(
         `veh_int_${i + 1}`,
-        `ENFORCER-${i + 1}`,
+        convoyMode ? `AMBUSH-${i + 1}` : `ENFORCER-${i + 1}`,
         spawnX,
         spawnZ,
         sp.yaw,
-        defenderFaction
+        pursuerFaction
       );
-      if (isEnforcerDriver && i === 0) {
+      if (isPursuerDriver && i === 0) {
         cop.health = 260;
         cop.maxHealth = 260;
-        cop.nitro = 80;
+        cop.nitro = 85;
       }
       return cop;
     }),

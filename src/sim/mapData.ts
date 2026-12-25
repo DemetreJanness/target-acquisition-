@@ -32,6 +32,35 @@ function halfWall(id: string, x1: number, z1: number, x2: number, z2: number, he
     kind: 'cover',
     blocksSight: false, // standing can shoot over, crouch hides behind
     blocksMovement: true,
+    destructible: true,
+    hp: 150,
+    maxHp: 150,
+  };
+}
+
+function glassPanel(
+  id: string,
+  x1: number,
+  z1: number,
+  x2: number,
+  z2: number,
+  minY = 0,
+  maxY = 2.75
+): AABB {
+  return {
+    id,
+    minX: Math.min(x1, x2),
+    maxX: Math.max(x1, x2),
+    minY,
+    maxY,
+    minZ: Math.min(z1, z2),
+    maxZ: Math.max(z1, z2),
+    kind: 'glass',
+    blocksSight: false, // transparent to player & AI LOS until shattered!
+    blocksMovement: true,
+    destructible: true,
+    hp: 25,
+    maxHp: 25,
   };
 }
 
@@ -228,7 +257,7 @@ export const CQB_MAP: MapData = {
     wall('int_z1_w1', -15.0, 1.0 - WT / 2, -10.8, 1.0 + WT / 2),
     wall('int_z1_w2a', -9.2, 1.0 - WT / 2, -6.5, 1.0 + WT / 2),
     softWall('soft_lobby_west', -6.5, 1.0 - WT / 2, -4.3, 1.0 + WT / 2),
-    wall('int_z1_w2b', -4.3, 1.0 - WT / 2, -1.5, 1.0 + WT / 2),
+    glassPanel('glass_lobby_storefront', -4.3, 1.0 - 0.08, -1.5, 1.0 + 0.08, 0, 2.8),
     wall('int_z1_w3a', 1.5, 1.0 - WT / 2, 5.4, 1.0 + WT / 2),
     softWall('soft_sec_north', 5.4, 1.0 - WT / 2, 7.6, 1.0 + WT / 2),
     wall('int_z1_w3b', 7.6, 1.0 - WT / 2, 9.2, 1.0 + WT / 2),
@@ -240,6 +269,7 @@ export const CQB_MAP: MapData = {
     wall('int_sec_n', 5.0 - WT / 2, 1.0, 5.0 + WT / 2, 2.2),
     wall('int_sec_mid', 5.0 - WT / 2, 3.8, 5.0 + WT / 2, 5.2),
     halfWall('int_sec_window', 5.0 - WT / 2, 5.2, 5.0 + WT / 2, 8.6, 1.1),
+    glassPanel('glass_sec_office', 5.0 - 0.08, 5.2, 5.0 + 0.08, 8.6, 1.1, 2.8),
     wall('int_sec_s', 5.0 - WT / 2, 8.6, 5.0 + WT / 2, 11.0),
 
     // Vault & North Rooms South Wall (Z = -3.0):

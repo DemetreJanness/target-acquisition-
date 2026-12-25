@@ -36,6 +36,11 @@ export const MAP_CATALOG: MapCatalogEntry[] = [
   { seed: 351, code: 'M23', name: 'RADIO TOWER', archetype: 'dockside_warehouse', subtitle: 'Broadcast Floor & Relay Bunker' },
   { seed: 368, code: 'M24', name: 'BLACK SITE', archetype: 'vault_bank', subtitle: 'Kill-House Airlocks & Armory' },
   { seed: 389, code: 'M25', name: 'COLD STORAGE', archetype: 'dockside_warehouse', subtitle: 'Freezer Bays & Meatpacker Office' },
+  { seed: 412, code: 'M26', name: 'SKYBRIDGE TERMINAL', archetype: 'penthouse_suite', subtitle: 'Elevated Glass Skywalk & Vault' },
+  { seed: 438, code: 'M27', name: 'FEDERAL MINT', archetype: 'vault_bank', subtitle: 'Treasury Press & Bullion Cage' },
+  { seed: 465, code: 'M28', name: 'ALPINE CHALET', archetype: 'roadside_motel', subtitle: 'Timber Lodge & Wine Cellar Safe' },
+  { seed: 491, code: 'M29', name: 'UNDERGROUND BUNKER', archetype: 'vault_bank', subtitle: 'Blast Doors & Command Vault' },
+  { seed: 527, code: 'M30', name: 'CARGO FREIGHTER B', archetype: 'dockside_warehouse', subtitle: 'Heavy Deck Hold & Bridge Lock' },
 ];
 
 const WALL_H = 3.2;
@@ -77,6 +82,9 @@ function halfCover(id: string, x1: number, z1: number, x2: number, z2: number, h
     kind: 'cover',
     blocksSight: false,
     blocksMovement: true,
+    destructible: true,
+    hp: 150,
+    maxHp: 150,
   };
 }
 
@@ -1191,7 +1199,58 @@ const CATALOG_BLUEPRINTS: Record<number, { builder: BuilderKind; variantIdx: num
   351: { builder: 'subway_concourse', variantIdx: 0, mirror: true },
   368: { builder: 'black_site', variantIdx: 0, mirror: false },
   389: { builder: 'dockside_warehouse', variantIdx: 2, mirror: false },
+  412: { builder: 'penthouse_suite', variantIdx: 2, mirror: true },
+  438: { builder: 'vault_bank', variantIdx: 2, mirror: false },
+  465: { builder: 'roadside_motel', variantIdx: 2, mirror: true },
+  491: { builder: 'black_site', variantIdx: 1, mirror: true },
+  527: { builder: 'subway_concourse', variantIdx: 1, mirror: false },
 };
+
+/**
+ * Converts up to 2 interior non-exterior structural dividers into sleek destructible glass partitions
+ * (zero A* disruption — preserves exact footprint while adding transparent sightlines & shatterable glass!).
+ */
+function injectInteriorGlassPartitions(map: MapData): MapData {
+  const fp = map.buildingFootprint;
+  let glassCount = 0;
+  const colliders = map.colliders.map((c) => {
+    if (glassCount >= 2) return c;
+    if (c.kind !== 'wall') return c;
+    // Skip exterior shell walls (lying flat along the building footprint boundary)
+    const isExteriorShell =
+      (Math.abs(c.minX - fp.minX) < 0.6 && Math.abs(c.maxX - fp.minX) < 0.6) ||
+      (Math.abs(c.minX - fp.maxX) < 0.6 && Math.abs(c.maxX - fp.maxX) < 0.6) ||
+      (Math.abs(c.minZ - fp.minZ) < 0.6 && Math.abs(c.maxZ - fp.minZ) < 0.6) ||
+      (Math.abs(c.minZ - fp.maxZ) < 0.6 && Math.abs(c.maxZ - fp.maxZ) < 0.6);
+    if (isExteriorShell) return c;
+    const w = c.maxX - c.minX;
+    const d = c.maxZ - c.minZ;
+    const span = Math.max(w, d);
+    const thick = Math.min(w, d);
+    if (span >= 1.4 && span <= 9.0 && thick <= 0.6) {
+      glassCount++;
+      const cx = (c.minX + c.maxX) * 0.5;
+      const cz = (c.minZ + c.maxZ) * 0.5;
+      return {
+        ...c,
+        id: `glass_part_${glassCount}_${c.id}`,
+        minX: w >= d ? c.minX : cx - 0.08,
+        maxX: w >= d ? c.maxX : cx + 0.08,
+        minZ: d > w ? c.minZ : cz - 0.08,
+        maxZ: d > w ? c.maxZ : cz + 0.08,
+        maxY: 2.8,
+        kind: 'glass' as const,
+        blocksSight: false,
+        blocksMovement: true,
+        destructible: true,
+        hp: 25,
+        maxHp: 25,
+      };
+    }
+    return c;
+  });
+  return { ...map, colliders };
+}
 
 /**
  * M6+ Procedural 25-Location Multi-Map Assembler.
@@ -1259,5 +1318,6 @@ export function assembleModularMap(seed: number): MapData {
   }
 
   const mirrorWings = bp ? bp.mirror : seed > 600 && rand() > 0.45;
-  return mirrorWings ? applyWingMirror(base) : base;
+  const finalMap = mirrorWings ? applyWingMirror(base) : base;
+  return injectInteriorGlassPartitions(finalMap);
 }

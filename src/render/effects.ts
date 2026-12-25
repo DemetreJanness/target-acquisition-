@@ -208,6 +208,7 @@ export class EffectsRenderer {
   private readonly scene: THREE.Scene;
   private readonly group = new THREE.Group();
   private readonly seenProjectileIds = new Set<string>();
+  private readonly seenShatterIds = new Set<string>();
   private readonly tracers: ActiveTracer[] = [];
   private readonly muzzleBursts: ActiveMuzzleBurst[] = [];
   private readonly sparks: ActiveSpark[] = [];
@@ -253,6 +254,7 @@ export class EffectsRenderer {
   private readonly flashSphereGeo = new THREE.SphereGeometry(1.0, 14, 10);
   private readonly smokeBlobGeo = new THREE.IcosahedronGeometry(0.55, 1);
   private readonly shockRingGeo = new THREE.RingGeometry(0.65, 1.0, 28);
+  private readonly glassShardGeo = new THREE.ConeGeometry(0.085, 0.24, 3);
   private readonly bulletDecalGeo = new THREE.PlaneGeometry(0.18, 0.18);
   private readonly casingGeo: THREE.CylinderGeometry;
   private readonly muzzlePlaneGeo = new THREE.PlaneGeometry(1, 1);
@@ -261,7 +263,7 @@ export class EffectsRenderer {
   private readonly bulletHoleTex: THREE.CanvasTexture;
   private readonly bulletDecalMat: THREE.MeshBasicMaterial;
 
-  // Shared shell casing materials
+  // Shared shell casing & glass shard materials
   private readonly brassCasingMat = new THREE.MeshStandardMaterial({
     color: 0xfbbf24,
     roughness: 0.26,
@@ -271,6 +273,16 @@ export class EffectsRenderer {
     color: 0xdc2626,
     roughness: 0.42,
     metalness: 0.25,
+  });
+  private readonly glassShardMat = new THREE.MeshPhysicalMaterial({
+    color: 0xe0f2fe,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 0.45,
+    roughness: 0.06,
+    metalness: 0.2,
+    transparent: true,
+    opacity: 0.84,
+    clearcoat: 1.0,
   });
 
   private readonly tmpStart = new THREE.Vector3();
@@ -478,6 +490,28 @@ export class EffectsRenderer {
 
     // Sync planted C4 breaching charges & dramatic fiery blast shockwave VFX (`snapshot.c4Events`)
     this.updateC4Charges(snapshot.c4Events ?? [], now);
+
+    // Spawn 3D sparkling glass shard bursts & cover splinter debris for `shatterEvents`
+    const shatterEvents = (
+      snapshot as MatchSnapshot & {
+        shatterEvents?: Array<{ id: string; kind: string; position: { x: number; y: number; z: number } }>;
+      }
+    ).shatterEvents;
+    if (shatterEvents && shatterEvents.length > 0) {
+      for (const ev of shatterEvents) {
+        if (this.seenShatterIds.has(ev.id)) continue;
+        this.seenShatterIds.add(ev.id);
+        if (ev.kind === 'glass') {
+          this.spawnGlassShatterBurst(ev.position.x, ev.position.y, ev.position.z, now);
+        } else {
+          this.spawnCoverDebrisBurst(ev.position.x, ev.position.y, ev.position.z, now);
+        }
+      }
+      if (this.seenShatterIds.size > 120) {
+        this.seenShatterIds.clear();
+        for (const ev of shatterEvents) this.seenShatterIds.add(ev.id);
+      }
+    }
 
     // Apply radial blast clearing to nearby smoke clouds on fresh C4 / Flashbang detonations!
     for (const c4 of snapshot.c4Events ?? []) {
@@ -1398,6 +1432,77 @@ export class EffectsRenderer {
     }
   }
 
+  private spawnGlassShatterBurst(x: number, y: number, z: number, now: number): void {
+    // Crisp specular white-cyan shatter flash + 16 spinning sparkling 3D glass shards
+    this.spawnSparkChip(x, y, z, 0, 0.2, 0, 0, 0xe0f2fe, 2.2, 0.06, now);
+    for (let i = 0; i < 16; i++) {
+      if (this.casings.length >= 96) {
+        const oldest = this.casings.shift();
+        if (oldest) this.group.remove(oldest.mesh);
+      }
+      const mesh = new THREE.Mesh(this.glassShardGeo, this.glassShardMat);
+      mesh.position.set(
+        x + (Math.random() - 0.5) * 0.9,
+        Math.max(0.35, y + (Math.random() - 0.5) * 0.8),
+        z + (Math.random() - 0.5) * 0.9
+      );
+      mesh.scale.setScalar(0.65 + Math.random() * 0.9);
+      const ang = (i / 16) * Math.PI * 2 + Math.random() * 0.4;
+      const spd = 2.0 + Math.random() * 3.8;
+      this.group.add(mesh);
+      this.casings.push({
+        mesh,
+        vx: Math.cos(ang) * spd,
+        vy: 1.4 + Math.random() * 2.8,
+        vz: Math.sin(ang) * spd,
+        rvx: (Math.random() - 0.5) * 28,
+        rvy: (Math.random() - 0.5) * 28,
+        rvz: (Math.random() - 0.5) * 28,
+        bounces: 0,
+        createdAt: now,
+        duration: 0.75 + Math.random() * 0.45,
+      });
+    }
+  }
+
+  private spawnCoverDebrisBurst(x: number, y: number, z: number, now: number): void {
+    // Chunky concrete/wood splinters + 4 billowing destruction dust puffs
+    for (let i = 0; i < 12; i++) {
+      const ang = (i / 12) * Math.PI * 2 + Math.random() * 0.4;
+      const spd = 2.2 + Math.random() * 3.6;
+      this.spawnSparkChip(
+        x + (Math.random() - 0.5) * 0.6,
+        Math.max(0.3, y),
+        z + (Math.random() - 0.5) * 0.6,
+        Math.cos(ang) * spd,
+        1.8 + Math.random() * 2.8,
+        Math.sin(ang) * spd,
+        11.5,
+        i % 2 === 0 ? 0x64748b : 0x94a3b8,
+        1.4 + Math.random() * 0.8,
+        0.3 + Math.random() * 0.2,
+        now
+      );
+    }
+    for (let i = 0; i < 4; i++) {
+      const ang = (i / 4) * Math.PI * 2 + Math.random() * 0.5;
+      this.spawnDustPuff(
+        x + Math.cos(ang) * 0.35,
+        Math.max(0.35, y),
+        z + Math.sin(ang) * 0.35,
+        Math.cos(ang) * 1.4,
+        0.75 + Math.random() * 0.7,
+        Math.sin(ang) * 1.4,
+        0x94a3b8,
+        0.55,
+        2.2,
+        0.58,
+        0.7,
+        now
+      );
+    }
+  }
+
   private spawnBulletDecal(p: ProjectileEvent, weaponId: WeaponId): void {
     const MAX_DECALS = 64;
     let mesh = this.bulletDecals[this.bulletDecalCursor];
@@ -1680,6 +1785,7 @@ export class EffectsRenderer {
     this.flashSphereGeo.dispose();
     this.smokeBlobGeo.dispose();
     this.shockRingGeo.dispose();
+    this.glassShardGeo.dispose();
     this.bulletDecalGeo.dispose();
     this.casingGeo.dispose();
     this.muzzlePlaneGeo.dispose();
@@ -1689,5 +1795,6 @@ export class EffectsRenderer {
     this.bulletDecalMat.dispose();
     this.brassCasingMat.dispose();
     this.shotgunShellMat.dispose();
+    this.glassShardMat.dispose();
   }
 }

@@ -73,6 +73,12 @@ function bootstrap(): void {
   const unitRenderer = new UnitRenderer(scene);
   let activeLoadout: DualFactionLoadout = DEFAULT_LOADOUT;
   unitRenderer.setPlayerLoadout(activeLoadout);
+  const syncActiveWeaponCamo = (faction: string = sim.getSnapshot().playerFaction): void => {
+    const key = faction === 'order' ? 'order' : 'outlaw';
+    const camo = activeLoadout[key]?.weaponCamo ?? 'matte';
+    cameraCtrl.setWeaponCamo(camo);
+  };
+  syncActiveWeaponCamo();
   const effects = new EffectsRenderer(scene);
   const audio = new TacticalAudio();
   const netClient = new NetClient();
@@ -615,6 +621,7 @@ function bootstrap(): void {
     (nextLoadout) => {
       activeLoadout = nextLoadout;
       unitRenderer.setPlayerLoadout(nextLoadout);
+      syncActiveWeaponCamo();
     },
     () => {
       creatorPanel.setVisible(false);
@@ -968,6 +975,7 @@ function bootstrap(): void {
     hud.updateRadialWheel(snapshot, input.getRadialState());
     const cmdUnit = snapshot.units.find((u) => u.id === snapshot.commanderId);
     if (cmdUnit) {
+      syncActiveWeaponCamo(snapshot.playerFaction);
       voiceChat.setLocalFaction(snapshot.playerFaction);
       voiceChat.updateSpatialPositions(cmdUnit.position, cmdUnit.yaw, snapshot.units);
     }

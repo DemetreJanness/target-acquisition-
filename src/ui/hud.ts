@@ -946,7 +946,46 @@ export class TacticalHUD {
       objCls = 'hot';
     }
 
-    const sig = `${timeStr}|${orderAlive}/${orderUnits.length}|${outlawAlive}/${outlawUnits.length}|${alarm}|${objText}|${objCls}|${netState.isSpectator}`;
+    const bs = snapshot.bombState;
+    const ks = snapshot.kothState;
+    let modeWidgetHtml = '';
+    let modeSig = '';
+    if (snapshot.scenario.id === 'bomb_defusal' && bs) {
+      const bSecs = Math.max(0, Math.ceil(bs.timer));
+      const bStr = `00:${String(bSecs).padStart(2, '0')}`;
+      modeSig = `bomb:${bs.planted}:${bStr}:${bs.defused}:${bs.exploded}`;
+      if (bs.planted && !bs.defused && !bs.exploded) {
+        modeWidgetHtml = `<div class="aaa-mode-widget bomb-live">💣 BOMB PLANTED — ${bStr}</div>`;
+      } else {
+        modeWidgetHtml = `<div class="aaa-mode-widget">BOMB DEFUSAL — ${bs.defused ? 'DEFUSED' : 'PLANT AT VAULT SITE [E]'}</div>`;
+      }
+    } else if (snapshot.scenario.id === 'king_of_vault' && ks) {
+      const oPct = Math.round(ks.orderScore);
+      const rPct = Math.round(ks.outlawScore);
+      const hLbl =
+        ks.holder === 'contested'
+          ? 'CONTESTED'
+          : ks.holder === 'order'
+            ? 'ENFORCERS HOLD'
+            : ks.holder === 'outlaw'
+              ? 'RATS HOLD'
+              : 'NEUTRAL';
+      modeSig = `koth:${oPct}:${rPct}:${hLbl}`;
+      modeWidgetHtml = `
+        <div class="aaa-mode-widget">
+          <div class="aaa-koth-bar">
+            <span style="color:#60a5fa;">${oPct}%</span>
+            <div class="aaa-koth-track">
+              <div class="aaa-koth-order" style="width:${Math.min(100, oPct)}%"></div>
+              <div class="aaa-koth-outlaw" style="width:${Math.min(100, rPct)}%"></div>
+            </div>
+            <span style="color:#f87171;">${rPct}%</span>
+          </div>
+          <span style="font-size:9.5px;color:#facc15;">${hLbl}</span>
+        </div>`;
+    }
+
+    const sig = `${timeStr}|${orderAlive}/${orderUnits.length}|${outlawAlive}/${outlawUnits.length}|${alarm}|${objText}|${objCls}|${netState.isSpectator}|${modeSig}`;
     if (sig === this.lastScoreboardSig) return;
     this.lastScoreboardSig = sig;
 
@@ -969,7 +1008,7 @@ export class TacticalHUD {
           <div class="aaa-sb-pips">${outlawPips}</div>
         </div>
       </div>
-      <div class="aaa-sb-obj-pill ${objCls}">${objIcon} <span>${this.escapeHtml(objText)}</span></div>
+      ${modeWidgetHtml || `<div class="aaa-sb-obj-pill ${objCls}">${objIcon} <span>${this.escapeHtml(objText)}</span></div>`}
     `;
   }
 
@@ -1292,6 +1331,34 @@ export class TacticalHUD {
     const refX = cmd?.position.x ?? 0;
     const refZ = cmd?.position.z ?? 0;
 
+    if (snapshot.scenario.id === 'bomb_defusal' && snapshot.bombState) {
+      const bs = snapshot.bombState;
+      return {
+        label: bs.planted
+          ? snapshot.playerFaction === 'order'
+            ? 'DEFUSE BOMB'
+            : 'DEFEND BOMB'
+          : 'BOMB SITE',
+        x: bs.sitePos.x,
+        y: 1.6,
+        z: bs.sitePos.z,
+        color: bs.planted ? 'red' : 'gold',
+        pulse: bs.planted,
+      };
+    }
+
+    if (snapshot.scenario.id === 'king_of_vault' && snapshot.kothState) {
+      const ks = snapshot.kothState;
+      return {
+        label: 'VAULT ZONE',
+        x: ks.zoneCenter.x,
+        y: 1.8,
+        z: ks.zoneCenter.z,
+        color: ks.holder === 'contested' ? 'gold' : 'cyan',
+        pulse: ks.holder === 'contested',
+      };
+    }
+
     if (snapshot.scenario.id === 'hostage_rescue') {
       if (snapshot.hostageStats.following > 0) {
         return { label: 'EXTRACTION', x: ezX, y: 1.9, z: ezZ, color: 'green', pulse: true };
@@ -1560,7 +1627,7 @@ export class TacticalHUD {
         </div>
         <div class="tele-row">
           <span class="tele-key">MAP</span>
-          <select id="hud-map-select" class="sb-select" title="Jump to any of the 25 CQB locations" style="padding:1px 4px;font-size:10px;max-width:205px;height:20px;">
+          <select id="hud-map-select" class="sb-select" title="Jump to any of the ${MAP_CATALOG.length} CQB locations" style="padding:1px 4px;font-size:10px;max-width:205px;height:20px;">
             ${
               !hasCatalogSeed
                 ? `<option value="${snapshot.mapSeed}" selected>CUSTOM #${snapshot.mapSeed} — ${snapshot.mapName}</option>`
@@ -2288,16 +2355,36 @@ export class TacticalHUD {
 
   private renderBuyMenu(snapshot: MatchSnapshot): void {
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
-    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.ownedWeapons.join(',')}`;
+    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.ownedWeapons.join(',')}|${snapshot.activePerkLabel ?? ''}`;
     if (sig === this.lastBuyMenuSig) return;
     this.lastBuyMenuSig = sig;
+    const perkLabel = snapshot.activePerkLabel ?? 'CLEAN RECORD';
+    const perkDesc = snapshot.activePerkDesc ?? '';
+    const perkCls = snapshot.bountyActive
+      ? 'bounty'
+      : perkLabel.includes('COMMAND')
+        ? 'command'
+        : perkLabel.includes('INFAMY')
+          ? 'infamy'
+          : '';
+    const perkIcon = snapshot.bountyActive
+      ? '⚠ '
+      : perkLabel.includes('COMMAND')
+        ? '★ '
+        : perkLabel.includes('INFAMY')
+          ? '☠ '
+          : '';
 
     this.buyMenuEl.innerHTML = `
       <div class="tourney-panel" style="width:820px;">
         <div class="tourney-header">
           <div>
             <div class="tourney-kicker">TACTICAL ARMORY &amp; LOADOUT ECONOMY (8 WEAPONS)</div>
-            <h2>BUY MENU — CASH: <span style="color:#4ade80;">$${snapshot.playerCash}</span></h2>
+            <h2 style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span>BUY MENU — CASH: <span style="color:#4ade80;">$${snapshot.playerCash}</span></span>
+              <span class="aaa-perk-chip ${perkCls}" title="${this.escapeHtml(perkDesc)}">${perkIcon}${this.escapeHtml(perkLabel)}</span>
+            </h2>
+            ${perkDesc ? `<div style="font-size:10px;color:#94a3b8;margin-top:2px;">${this.escapeHtml(perkDesc)}</div>` : ''}
           </div>
           <button class="re-btn" data-buy-close>CLOSE [U]</button>
         </div>
@@ -2567,11 +2654,14 @@ export class TacticalHUD {
             : `
         <div class="scenario-quick-row">
           <span class="tele-key">QUICK LAUNCH SCENARIO:</span>
-          <button class="mini-btn ${t.activeScenarioId === 'heist_extract' ? 'active' : ''}" data-launch="heist_extract">HEIST EXTRACT</button>
-          <button class="mini-btn ${t.activeScenarioId === 'hostage_rescue' ? 'active' : ''}" data-launch="hostage_rescue">HOSTAGE RESCUE</button>
-          <button class="mini-btn ${t.activeScenarioId === 'vip_escort' ? 'active' : ''}" data-launch="vip_escort">VIP ESCORT</button>
-          <button class="mini-btn ${t.activeScenarioId === 'tactical_raid' ? 'active' : ''}" data-launch="tactical_raid">TACTICAL RAID</button>
+          <button class="mini-btn ${t.activeScenarioId === 'heist_extract' ? 'active' : ''}" data-launch="heist_extract">HEIST</button>
+          <button class="mini-btn ${t.activeScenarioId === 'bomb_defusal' ? 'active' : ''}" data-launch="bomb_defusal">BOMB DEFUSAL</button>
+          <button class="mini-btn ${t.activeScenarioId === 'king_of_vault' ? 'active' : ''}" data-launch="king_of_vault">KING OF VAULT</button>
+          <button class="mini-btn ${t.activeScenarioId === 'hostage_rescue' ? 'active' : ''}" data-launch="hostage_rescue">HOSTAGE</button>
           <button class="mini-btn ${t.activeScenarioId === 'hot_pursuit' ? 'active' : ''}" data-launch="hot_pursuit">HOT PURSUIT</button>
+          <button class="mini-btn ${t.activeScenarioId === 'convoy_ambush' ? 'active' : ''}" data-launch="convoy_ambush">CONVOY</button>
+          <button class="mini-btn ${t.activeScenarioId === 'tactical_raid' ? 'active' : ''}" data-launch="tactical_raid">RAID</button>
+          <button class="mini-btn ${t.activeScenarioId === 'vip_escort' ? 'active' : ''}" data-launch="vip_escort">VIP</button>
           <button class="re-btn primary" style="margin-left:auto;" data-tact="apply-play">APPLY ROSTER & PLAY ROUND</button>
         </div>`
         }
@@ -2726,8 +2816,11 @@ export class TacticalHUD {
             <select class="sb-select" id="sb-mode-filter">
               <option value="all" ${this.browserFilterMode === 'all' ? 'selected' : ''}>ALL MODES</option>
               <option value="heist_extract" ${this.browserFilterMode === 'heist_extract' ? 'selected' : ''}>HEIST &amp; EXTRACT</option>
+              <option value="bomb_defusal" ${this.browserFilterMode === 'bomb_defusal' ? 'selected' : ''}>BOMB DEFUSAL</option>
+              <option value="king_of_vault" ${this.browserFilterMode === 'king_of_vault' ? 'selected' : ''}>KING OF THE VAULT</option>
               <option value="hostage_rescue" ${this.browserFilterMode === 'hostage_rescue' ? 'selected' : ''}>HOSTAGE RESCUE</option>
               <option value="hot_pursuit" ${this.browserFilterMode === 'hot_pursuit' ? 'selected' : ''}>HOT PURSUIT</option>
+              <option value="convoy_ambush" ${this.browserFilterMode === 'convoy_ambush' ? 'selected' : ''}>CONVOY AMBUSH</option>
               <option value="tactical_raid" ${this.browserFilterMode === 'tactical_raid' ? 'selected' : ''}>TACTICAL RAID</option>
               <option value="vip_escort" ${this.browserFilterMode === 'vip_escort' ? 'selected' : ''}>VIP ESCORT</option>
             </select>
@@ -2804,8 +2897,11 @@ export class TacticalHUD {
                 <label>SCENARIO / MODE</label>
                 <select class="sb-select" id="host-scenario">
                   <option value="heist_extract">HEIST &amp; EXTRACT (CQB → Hot Pursuit Chain)</option>
+                  <option value="bomb_defusal">BOMB DEFUSAL (35s Vault Site Plant / Defuse)</option>
+                  <option value="king_of_vault">KING OF THE VAULT (Zone Control 0–100)</option>
                   <option value="hostage_rescue">HOSTAGE RESCUE (Escort 3 Hostages)</option>
-                  <option value="hot_pursuit">HOT PURSUIT (Vehicle Chase • up to 6v6)</option>
+                  <option value="hot_pursuit">HOT PURSUIT (Highway Chase • up to 6v6)</option>
+                  <option value="convoy_ambush">CONVOY AMBUSH (420 HP Armored Convoy)</option>
                   <option value="tactical_raid">TACTICAL RAID (CQB Elimination)</option>
                   <option value="vip_escort">VIP ESCORT (Protect HVT)</option>
                 </select>
@@ -2821,7 +2917,7 @@ export class TacticalHUD {
                 </select>
               </div>
               <div class="sb-field">
-                <label>MODULAR MAP SEED (25 LOCATIONS)</label>
+                <label>MODULAR MAP SEED (${MAP_CATALOG.length} LOCATIONS)</label>
                 <select class="sb-select" id="host-seed">
                   ${MAP_CATALOG.map(
                     (m) => `<option value="${m.seed}">${m.code} #${m.seed} — ${m.name} (${m.subtitle})</option>`

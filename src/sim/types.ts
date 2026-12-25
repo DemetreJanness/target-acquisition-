@@ -15,14 +15,20 @@ export type ScenarioId =
   | 'vip_escort'
   | 'tactical_raid'
   | 'hot_pursuit'
-  | 'hostage_rescue';
+  | 'hostage_rescue'
+  | 'bomb_defusal'
+  | 'king_of_vault'
+  | 'convoy_ambush';
 
 export type ObjectiveType =
   | 'vault_bag'
   | 'vip_extract'
   | 'eliminate_hostiles'
   | 'vehicle_escape'
-  | 'hostage_rescue';
+  | 'hostage_rescue'
+  | 'bomb_defusal'
+  | 'king_of_vault'
+  | 'convoy_ambush';
 
 export type AIState =
   | 'IDLE'
@@ -69,10 +75,13 @@ export interface AABB {
   maxY: number;
   minZ: number;
   maxZ: number;
-  kind: 'wall' | 'cover' | 'pillar' | 'van' | 'perimeter' | 'road_block' | 'soft_wall';
+  kind: 'wall' | 'cover' | 'pillar' | 'van' | 'perimeter' | 'road_block' | 'soft_wall' | 'glass';
   blocksSight: boolean;
   blocksMovement: boolean;
   breached?: boolean;
+  destructible?: boolean;
+  hp?: number;
+  maxHp?: number;
 }
 
 export type VehicleKind = 'getaway_van' | 'interceptor' | 'civilian_traffic';
@@ -429,6 +438,33 @@ export interface HostageStats {
   following: number;
 }
 
+export interface ShatterEvent {
+  id: string;
+  colliderId: string;
+  kind: 'glass' | 'cover';
+  position: Vec3;
+  size: Vec3;
+  timestamp: number;
+}
+
+export interface BombState {
+  planted: boolean;
+  timer: number;
+  maxTimer: number;
+  defused: boolean;
+  exploded: boolean;
+  sitePos: Vec3;
+  planterId?: string | null;
+}
+
+export interface KothState {
+  orderScore: number; // 0..100
+  outlawScore: number; // 0..100
+  holder: Faction | 'contested' | null;
+  zoneCenter: Vec2;
+  radius: number;
+}
+
 export interface CaptainOrder {
   id: string;
   issuerId: string;
@@ -740,6 +776,10 @@ export interface MatchSnapshot {
   entrySlowMoTimer?: number;
   timeScale?: number;
   breachedWallIds: string[];
+  shatterEvents: ShatterEvent[];
+  colliderDamage: Record<string, { hp: number; maxHp: number }>;
+  bombState?: BombState | null;
+  kothState?: KothState | null;
   aimedSoftWallId: string | null;
   blackoutTimer: number;
   spectatorCooldown: number;

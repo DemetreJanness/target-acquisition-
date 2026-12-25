@@ -76,6 +76,51 @@ export const SCENARIOS: Record<ScenarioId, ScenarioConfig> = {
     chainsIntoHotPursuit: false,
     attackerFactionDefault: 'order',
   },
+  bomb_defusal: {
+    id: 'bomb_defusal',
+    name: 'BOMB DEFUSAL',
+    subtitle: 'Plant 35s Charge [E] • Defuse or Detonate',
+    description:
+      'Rats infiltrate the Vault site to plant a 35-second explosive charge ([E]). Enforcers must eliminate the crew before plant or defuse the live charge in time.',
+    minSquadsPerFaction: 1,
+    maxSquadsPerFaction: 3,
+    defaultSquadsPerFaction: 1,
+    squadSize: 3,
+    roundTimeSeconds: 180,
+    objectiveType: 'bomb_defusal',
+    chainsIntoHotPursuit: false,
+    attackerFactionDefault: 'outlaw',
+  },
+  king_of_vault: {
+    id: 'king_of_vault',
+    name: 'KING OF THE VAULT',
+    subtitle: 'Zone Tug-of-War • Hold Vault to 100%',
+    description:
+      'Both squads clash over the central Vault Control Zone. Hold the zone uncontested to build control to 100% and claim total victory.',
+    minSquadsPerFaction: 1,
+    maxSquadsPerFaction: 3,
+    defaultSquadsPerFaction: 1,
+    squadSize: 3,
+    roundTimeSeconds: 240,
+    objectiveType: 'king_of_vault',
+    chainsIntoHotPursuit: false,
+    attackerFactionDefault: 'order',
+  },
+  convoy_ambush: {
+    id: 'convoy_ambush',
+    name: 'CONVOY AMBUSH',
+    subtitle: '4-Act Highway Ambush • Armored Payload Convoy',
+    description:
+      'An armored Enforcer Convoy hauls the Vault Payload across the 4-Act highway. Rats ambush and disable the armored convoy; Enforcers escort it to the Bridge Finale.',
+    minSquadsPerFaction: 1,
+    maxSquadsPerFaction: 6,
+    defaultSquadsPerFaction: 2,
+    squadSize: 2,
+    roundTimeSeconds: 300,
+    objectiveType: 'convoy_ambush',
+    chainsIntoHotPursuit: true,
+    attackerFactionDefault: 'outlaw',
+  },
 };
 
 export const SCENARIO_LIST: ScenarioConfig[] = Object.values(SCENARIOS);
