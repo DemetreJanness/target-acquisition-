@@ -48,9 +48,12 @@ export class AAAMenu {
   private readonly overlayEl: HTMLDivElement;
   private open = true;
   private hasDeployedOnce = false;
+  private activeHomeTab: 'play' | 'custom' = 'play';
   private mapFilter = '';
   private copyFeedbackTimer = 0;
   private copiedInvite = false;
+  private quickMatchConnecting = false;
+  private quickMatchTimer = 0;
 
   private lastSnapshot: MatchSnapshot | null = null;
   private lastOnline: AAAMenuOnlineStatus = { connected: false, serverCount: 0 };
@@ -97,10 +100,20 @@ export class AAAMenu {
     this.lastOnline = onlineStatus;
     this.lastAccount = accountInfo;
 
+    if (onlineStatus.connected && this.quickMatchConnecting) {
+      this.quickMatchConnecting = false;
+      if (this.quickMatchTimer) {
+        window.clearTimeout(this.quickMatchTimer);
+        this.quickMatchTimer = 0;
+      }
+    }
+
     if (!this.open) return;
 
     const sig = [
       this.hasDeployedOnce ? '1' : '0',
+      this.activeHomeTab,
+      this.quickMatchConnecting ? '1' : '0',
       snapshot.mapSeed,
       snapshot.mapName,
       snapshot.scenario.id,
@@ -164,18 +177,18 @@ export class AAAMenu {
         <div class="aaa-menu-brand">
           <div class="aaa-menu-emblem">⌖</div>
           <div>
-            <div class="aaa-menu-brand-title">TARGET <span>//</span> ACQUISITION</div>
+            <div class="aaa-menu-brand-title">TARGET <span>//</span> ACQUISITION <span class="aaa-version-badge">v1.0</span></div>
             <div class="aaa-menu-brand-sub">DUAL-MODE CQB TACTICAL &amp; HOT PURSUIT</div>
           </div>
         </div>
 
         <nav class="aaa-menu-tabs">
-          <button class="aaa-menu-tab active" data-aaa="deploy" data-tooltip="Drop straight into the active match">${getIconSvg('play', 13)} PLAY</button>
+          <button class="aaa-menu-tab ${this.activeHomeTab === 'play' ? 'active' : ''}" data-aaa-tab="play" data-tooltip="Quick Play landing screen">${getIconSvg('play', 13)} PLAY</button>
+          <button class="aaa-menu-tab ${this.activeHomeTab === 'custom' ? 'active' : ''}" data-aaa-tab="custom" data-tooltip="Choose from 30 maps &amp; 8 game modes">${getIconSvg('radar', 13)} CUSTOM MATCH</button>
           <button class="aaa-menu-tab" data-aaa="servers" data-tooltip="Browse live multiplayer rooms or host your own">${getIconSvg('servers', 13)} SERVERS</button>
-          <button class="aaa-menu-tab" data-aaa="creator" data-tooltip="Customize Enforcer &amp; Rat faces, gear &amp; weapon camos">${getIconSvg('operator', 13)} OPERATORS</button>
+          <button class="aaa-menu-tab" data-aaa="creator" data-tooltip="Customize Enforcer &amp; Rat faces, gear &amp; weapon camos">${getIconSvg('operator', 13)} OPERATOR</button>
           <button class="aaa-menu-tab" data-aaa="ranks" data-tooltip="View Ranked Leaderboard &amp; 536 Achievements">${getIconSvg('trophy', 13)} RANKS</button>
-          <button class="aaa-menu-tab" data-aaa="settings" data-tooltip="Rebind controls, aim sensitivity, FOV, audio &amp; graphics">${getIconSvg('settings', 13)} CONTROLS &amp; SETTINGS</button>
-          <button class="aaa-menu-tab" data-aaa="guide" data-tooltip="Tactical Field Guide &amp; Interactive Bootcamp">${getIconSvg('guide', 13)} GUIDE</button>
+          <button class="aaa-menu-tab" data-aaa="settings" data-tooltip="Rebind controls, aim sensitivity, FOV, audio &amp; graphics">${getIconSvg('settings', 13)} CONTROLS</button>
           <button class="aaa-menu-tab install-accent" data-aaa="install-pwa" data-tooltip="Install standalone desktop app or share game link">
             ${getIconSvg('download', 13)} ${isInstalled ? 'INSTALLED' : 'INSTALL'}
           </button>
@@ -206,25 +219,21 @@ export class AAAMenu {
       <main class="aaa-menu-grid">
         <section class="aaa-menu-left">
           <div class="aaa-menu-cta-row">
-            <button class="aaa-menu-deploy-btn" data-aaa="deploy">
-              <span>${getIconSvg('play', 16)} ${this.hasDeployedOnce ? 'RESUME MATCH' : 'QUICK DEPLOY'}</span>
-              <small>${activeMap.code} • ${activeMap.name}</small>
+            <button class="aaa-menu-deploy-btn" data-aaa="deploy" style="flex:1.25;">
+              <span>${getIconSvg('play', 17)} ${this.hasDeployedOnce ? 'RESUME MATCH' : 'PLAY NOW'}</span>
+              <small>${activeMap.code} • ${activeMap.name} • ${snap?.scenario.name ?? 'HEIST EXTRACT'}</small>
             </button>
-            <button class="aaa-menu-deploy-btn" data-aaa="quickmatch" style="background:linear-gradient(135deg,#0284c7,#2563eb);border-color:#7dd3fc;">
-              <span>⚡ QUICK MATCH ONLINE</span>
-              <small>1-CLICK LIVE LOBBY</small>
-            </button>
-            <button class="aaa-menu-servers-btn" data-aaa="servers">
-              <span>${getIconSvg('servers', 15)} SERVERS [B]</span>
-              <small>BROWSE OR HOST</small>
+            <button class="aaa-menu-deploy-btn" data-aaa="quickmatch" ${this.quickMatchConnecting ? 'disabled' : ''} style="background:linear-gradient(135deg,#0284c7,#2563eb);border-color:#7dd3fc;">
+              <span>${this.quickMatchConnecting ? '⏳ CONNECTING...' : '⚡ PLAY ONLINE'}</span>
+              <small>${this.quickMatchConnecting ? 'JOINING LIVE SERVER' : '1-CLICK LIVE MATCH'}</small>
             </button>
           </div>
 
           <div class="aaa-menu-card">
             <div class="aaa-menu-card-head">
-              <span class="aaa-menu-kicker">FACTION ASSIGNMENT</span>
+              <span class="aaa-menu-kicker">CHOOSE YOUR SIDE</span>
               <span style="font-size:10px;color:${activeFaction === 'order' ? '#60a5fa' : '#f87171'};font-weight:800;">
-                ${activeFaction === 'order' ? 'ENFORCERS (ORDER)' : 'RATS (OUTLAW)'}
+                ${activeFaction === 'order' ? 'ENFORCERS (BLUE)' : 'RATS (RED)'}
               </span>
             </div>
             <div class="aaa-menu-faction-split">
@@ -233,7 +242,7 @@ export class AAAMenu {
                   <span style="color:#60a5fa;display:flex;">${getIconSvg('enforcerShield', 24)}</span>
                   <div>
                     <strong>ENFORCERS</strong>
-                    <span>Tactical • Rescue • Intercept</span>
+                    <span>Defend • Rescue • Intercept</span>
                   </div>
                 </div>
               </button>
@@ -242,10 +251,39 @@ export class AAAMenu {
                   <span style="color:#f87171;display:flex;">${getIconSvg('ratEmblem', 24)}</span>
                   <div>
                     <strong>RATS</strong>
-                    <span>Heist Crew • Vault • Pursuit</span>
+                    <span>Heist • Breach • Escape</span>
                   </div>
                 </div>
               </button>
+            </div>
+          </div>
+
+          ${
+            this.activeHomeTab === 'custom'
+              ? `
+          <div class="aaa-menu-card">
+            <div class="aaa-menu-card-head">
+              <span class="aaa-menu-kicker">8 GAME MODES</span>
+              <span style="font-size:10px;color:#facc15;font-weight:800;">${snap?.scenario.name ?? 'HEIST EXTRACT'}</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">
+              ${(
+                [
+                  ['heist_extract', 'HEIST'],
+                  ['bomb_defusal', 'BOMB DEFUSAL'],
+                  ['king_of_vault', 'KING OF VAULT'],
+                  ['hostage_rescue', 'HOSTAGE'],
+                  ['hot_pursuit', 'HOT PURSUIT'],
+                  ['convoy_ambush', 'CONVOY AMBUSH'],
+                  ['tactical_raid', 'RAID'],
+                  ['vip_escort', 'VIP'],
+                ] as const
+              )
+                .map(
+                  ([sid, lbl]) =>
+                    `<button class="mini-btn ${(snap?.scenario.id ?? 'heist_extract') === sid ? 'active' : ''}" data-aaa-scenario="${sid}">${lbl}</button>`
+                )
+                .join('')}
             </div>
           </div>
 
@@ -275,31 +313,29 @@ export class AAAMenu {
                 )
                 .join('')}
             </div>
-          </div>
-
+          </div>`
+              : `
           <div class="aaa-menu-card aaa-menu-installer">
             <div class="aaa-menu-card-head" style="margin-bottom:4px;">
-              <span class="aaa-menu-installer-title">${getIconSvg('download', 13)} INSTALL TARGET ACQUISITION</span>
-              <span style="font-size:9px;color:#86efac;font-weight:800;">FREE STANDALONE APP</span>
-            </div>
-            <div class="aaa-menu-installer-desc">
-              Launch in a dedicated full-window desktop app or share the live online link with friends.
+              <span class="aaa-menu-installer-title">${getIconSvg('download', 13)} INSTALL OR SHARE</span>
+              <button class="mini-btn" data-aaa-tab="custom">30 MAPS &amp; 8 MODES →</button>
             </div>
             <div class="aaa-menu-installer-btns">
               <button class="aaa-menu-inst-btn primary" data-aaa="install-pwa">
-                ${getIconSvg('download', 12)} ${isInstalled ? 'INSTALLED' : canPWA ? '1-CLICK WEB APP' : 'INSTALL WEB APP'}
+                ${getIconSvg('download', 12)} ${isInstalled ? 'INSTALLED' : canPWA ? '1-CLICK APP' : 'INSTALL APP'}
               </button>
               <a class="aaa-menu-inst-btn" href="/api/download-installer" download="Install-Target-Acquisition.cmd">
-                ${getIconSvg('windows', 12)} WINDOWS (.CMD)
+                ${getIconSvg('windows', 12)} WINDOWS
               </a>
               <a class="aaa-menu-inst-btn" href="/api/download-installer-mac" download="Install-Target-Acquisition.command">
-                ${getIconSvg('apple', 12)} MAC / LINUX
+                ${getIconSvg('apple', 12)} MAC/LINUX
               </a>
               <button class="aaa-menu-inst-btn" data-aaa="copy-invite">
-                ${getIconSvg('copy', 12)} ${this.copiedInvite ? 'COPIED!' : 'COPY INVITE'}
+                ${getIconSvg('copy', 12)} ${this.copiedInvite ? 'COPIED!' : 'INVITE'}
               </button>
             </div>
-          </div>
+          </div>`
+          }
         </section>
 
         <div class="aaa-menu-center-spacer"></div>
@@ -399,6 +435,18 @@ export class AAAMenu {
   }
 
   private bindEvents(): void {
+    this.overlayEl.querySelectorAll('[data-aaa-tab]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const tab = (el as HTMLElement).dataset.aaaTab;
+        if (tab === 'play' || tab === 'custom') {
+          this.activeHomeTab = tab;
+          this.lastRenderSig = '';
+          this.render();
+        }
+      });
+    });
+
     this.overlayEl.querySelectorAll('[data-aaa]').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -407,7 +455,18 @@ export class AAAMenu {
           this.setOpen(false);
           this.callbacks.onDeploy();
         } else if (act === 'quickmatch') {
-          this.callbacks.onQuickMatch?.();
+          if (!this.quickMatchConnecting) {
+            this.quickMatchConnecting = true;
+            this.lastRenderSig = '';
+            this.render();
+            if (this.quickMatchTimer) window.clearTimeout(this.quickMatchTimer);
+            this.quickMatchTimer = window.setTimeout(() => {
+              this.quickMatchConnecting = false;
+              this.lastRenderSig = '';
+              if (this.open) this.render();
+            }, 4500);
+            this.callbacks.onQuickMatch?.();
+          }
         } else if (act === 'servers') {
           this.setOpen(false);
           this.callbacks.onOpenServers();

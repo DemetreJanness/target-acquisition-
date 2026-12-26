@@ -8,6 +8,7 @@ import {
 import type {
   AABB,
   ChaseActName,
+  ChaseBoostPad,
   ChaseChopperState,
   ChaseRamp,
   ChaseRoadSegment,
@@ -22,24 +23,45 @@ import type {
   VehicleState,
 } from './types';
 
-// Need-for-Speed: Hot Pursuit arcade-sim tuning (m/s; 47 m/s ≈ 169 KM/H!)
-const VAN_MAX_SPEED = 33.5;
-const VAN_NOS_MAX_SPEED = 47.0;
-const VAN_ACCEL = 20.5;
-const VAN_NOS_ACCEL = 40.0;
-const VAN_BRAKE = 34.0;
-const VAN_REVERSE_MAX = 11.5;
+// True Arcade Highway Pursuit tuning (m/s; 62 m/s ≈ 223 KM/H!)
+const VAN_MAX_SPEED = 44.0;
+const VAN_NOS_MAX_SPEED = 62.0;
+const VAN_ACCEL = 24.0;
+const VAN_NOS_ACCEL = 46.0;
+const VAN_BRAKE = 38.0;
+const VAN_REVERSE_MAX = 12.0;
 const VAN_TURN_RATE = 2.05;
 
-const INTERCEPTOR_MAX_SPEED = 37.5;
-const INTERCEPTOR_ACCEL = 23.5;
+const INTERCEPTOR_MAX_SPEED = 47.0;
+const INTERCEPTOR_ACCEL = 26.5;
 const INTERCEPTOR_TURN_RATE = 2.95;
 
 const BUSTED_RANGE = 8.4;
 const BUSTED_MAX_SPEED = 4.2;
 const BREAKOUT_GRACE_DIST = 22.0;
 
-const TRAFFIC_LANES = [-16.5, -8.5, 8.5, 16.5];
+export const HIGHWAY_HALF_WIDTH = 24.0;
+
+/**
+ * Smooth sweeping 6-lane interstate centerline X(z) (±14m S-curves across the 850m run).
+ * Stays straight (0) at start (z >= -60) and Escape Portal finale (z <= -800).
+ */
+export function getHighwayCenterX(z: number): number {
+  if (z >= -60 || z <= -800) return 0;
+  const t = (-60 - z) / 740;
+  const env = Math.sin(Math.PI * t);
+  return Math.sin(t * Math.PI * 3.0) * 14.0 * env;
+}
+
+/**
+ * Highway forward tangent yaw (radians; 0 = North -Z) at coordinate z.
+ */
+export function getHighwayTangentYaw(z: number): number {
+  const dx = getHighwayCenterX(z - 2.0) - getHighwayCenterX(z + 2.0);
+  return Math.atan2(-dx, 4.0);
+}
+
+const TRAFFIC_LANES = [-18, -11, -4, 4, 11, 18];
 const TRAFFIC_CAR_HALF_W = 1.25;
 const TRAFFIC_SAFE_HALF_W = 1.9;
 
@@ -69,57 +91,38 @@ const GRAVITY = 24.0;
 const CINEMATIC_DURATION = 1.2;
 
 function createSpikeStrips(): SpikeStripZone[] {
+  const c1 = getHighwayCenterX(-215);
+  const c2 = getHighwayCenterX(-475);
   return [
-    { id: 'spike_1', minX: -12.0, maxX: -2.0, minZ: -205.0, maxZ: -202.5, triggered: false },
-    { id: 'spike_2', minX: 3.0, maxX: 13.0, minZ: -358.0, maxZ: -355.5, triggered: false },
-    { id: 'spike_3', minX: -11.0, maxX: -1.0, minZ: -555.0, maxZ: -552.5, triggered: false },
-    { id: 'spike_4', minX: 2.0, maxX: 12.0, minZ: -700.0, maxZ: -697.5, triggered: false },
+    { id: 'spike_1', minX: c1 - 15.0, maxX: c1 - 6.0, minZ: -216.5, maxZ: -213.5, triggered: false },
+    { id: 'spike_2', minX: c2 + 6.0, maxX: c2 + 15.0, minZ: -476.5, maxZ: -473.5, triggered: false },
   ];
 }
 
 function createRoadblocks(): ChaseRoadblock[] {
+  // Only 2 clean, wide-gap (11m) Heat 3/4 Police Roadblocks anchored to the curved highway centerline!
+  const c1 = getHighwayCenterX(-340);
+  const c2 = getHighwayCenterX(-600);
   return [
     {
       id: 'rb_hwy_1',
-      z: -280,
-      gapMinX: -4.2,
-      gapMaxX: 4.8,
-      leftCruiser: { x: -10.4, z: -280, yaw: 1.38 },
-      rightCruiser: { x: 11.4, z: -280, yaw: -1.38 },
-      spikeLane: { minX: 5.4, maxX: 15.0, minZ: -281.8, maxZ: -278.8, triggered: false },
+      z: -340,
+      gapMinX: c1 - 5.5,
+      gapMaxX: c1 + 5.5,
+      leftCruiser: { x: c1 - 12.2, z: -340, yaw: 1.38 },
+      rightCruiser: { x: c1 + 12.2, z: -340, yaw: -1.38 },
+      spikeLane: { minX: c1 + 6.2, maxX: c1 + 17.0, minZ: -341.8, maxZ: -338.8, triggered: false },
       heatRequired: 3,
       active: false,
     },
     {
-      id: 'rb_hwy_2',
-      z: -488,
-      gapMinX: 1.5,
-      gapMaxX: 10.5,
-      leftCruiser: { x: -5.2, z: -488, yaw: 1.42 },
-      rightCruiser: { x: 16.4, z: -488, yaw: -1.42 },
-      spikeLane: { minX: -14.5, maxX: -5.6, minZ: -489.8, maxZ: -486.8, triggered: false },
-      heatRequired: 3,
-      active: false,
-    },
-    {
-      id: 'rb_tunnel_3',
-      z: -556,
-      gapMinX: -10.5,
-      gapMaxX: -1.5,
-      leftCruiser: { x: -16.2, z: -556, yaw: 1.35 },
-      rightCruiser: { x: 5.4, z: -556, yaw: -1.35 },
-      spikeLane: { minX: 5.8, maxX: 15.5, minZ: -557.8, maxZ: -554.8, triggered: false },
-      heatRequired: 4,
-      active: false,
-    },
-    {
-      id: 'rb_bridge_4',
-      z: -708,
-      gapMinX: -4.5,
-      gapMaxX: 4.5,
-      leftCruiser: { x: -11.0, z: -708, yaw: 1.45 },
-      rightCruiser: { x: 11.0, z: -708, yaw: -1.45 },
-      spikeLane: { minX: -18.5, maxX: -11.4, minZ: -709.8, maxZ: -706.8, triggered: false },
+      id: 'rb_tunnel_2',
+      z: -600,
+      gapMinX: c2 - 5.5,
+      gapMaxX: c2 + 5.5,
+      leftCruiser: { x: c2 - 12.2, z: -600, yaw: 1.42 },
+      rightCruiser: { x: c2 + 12.2, z: -600, yaw: -1.42 },
+      spikeLane: { minX: c2 - 17.0, maxX: c2 - 6.2, minZ: -601.8, maxZ: -598.8, triggered: false },
       heatRequired: 4,
       active: false,
     },
@@ -128,19 +131,29 @@ function createRoadblocks(): ChaseRoadblock[] {
 
 function createRamps(): ChaseRamp[] {
   return [
-    { id: 'ramp_city_1', x: -7.5, z: -152, width: 5.2, length: 11.0, height: 1.85, launchSpeedY: 10.5 },
-    { id: 'ramp_hwy_2', x: 8.0, z: -362, width: 5.4, length: 11.5, height: 2.0, launchSpeedY: 11.5 },
-    { id: 'ramp_tunnel_3', x: -7.5, z: -610, width: 5.4, length: 11.5, height: 2.0, launchSpeedY: 11.8 },
-    { id: 'ramp_bridge_4', x: 0.0, z: -804, width: 6.2, length: 12.5, height: 2.35, launchSpeedY: 13.0 },
+    { id: 'ramp_city_1', x: getHighwayCenterX(-152) - 8.0, z: -152, width: 5.8, length: 11.5, height: 1.9, launchSpeedY: 11.0 },
+    { id: 'ramp_hwy_2', x: getHighwayCenterX(-395) + 8.5, z: -395, width: 5.8, length: 11.5, height: 2.0, launchSpeedY: 11.8 },
+    { id: 'ramp_tunnel_3', x: getHighwayCenterX(-645) - 8.0, z: -645, width: 5.8, length: 11.5, height: 2.0, launchSpeedY: 12.0 },
+    { id: 'ramp_bridge_4', x: getHighwayCenterX(-795), z: -795, width: 6.8, length: 12.5, height: 2.4, launchSpeedY: 13.2 },
+  ];
+}
+
+function createBoostPads(): ChaseBoostPad[] {
+  // 4 Glowing Cyan Nitro Boost Pads along outer curve lines (+8 m/s surge + 25% NOS!)
+  return [
+    { id: 'boost_1', x: getHighwayCenterX(-185) + 12.5, z: -185, width: 4.8, length: 12.0, cooldown: 0 },
+    { id: 'boost_2', x: getHighwayCenterX(-430) - 12.5, z: -430, width: 4.8, length: 12.0, cooldown: 0 },
+    { id: 'boost_3', x: getHighwayCenterX(-545) + 12.0, z: -545, width: 4.8, length: 12.0, cooldown: 0 },
+    { id: 'boost_4', x: getHighwayCenterX(-730) - 11.0, z: -730, width: 4.8, length: 12.0, cooldown: 0 },
   ];
 }
 
 function createRoadSegments(): ChaseRoadSegment[] {
   return [
-    { id: 'seg_city', act: 'CITY', startZ: -16, endZ: -220, roadHalfWidth: 22.0, themeColor: '#475569' },
-    { id: 'seg_highway', act: 'HIGHWAY', startZ: -220, endZ: -460, roadHalfWidth: 22.0, themeColor: '#334155' },
-    { id: 'seg_tunnel', act: 'TUNNEL', startZ: -460, endZ: -680, roadHalfWidth: 21.0, themeColor: '#1e293b' },
-    { id: 'seg_bridge', act: 'BRIDGE FINALE', startZ: -680, endZ: -858, roadHalfWidth: 22.0, themeColor: '#0f172a' },
+    { id: 'seg_city', act: 'CITY', startZ: -16, endZ: -220, roadHalfWidth: HIGHWAY_HALF_WIDTH, themeColor: '#475569' },
+    { id: 'seg_highway', act: 'HIGHWAY', startZ: -220, endZ: -460, roadHalfWidth: HIGHWAY_HALF_WIDTH, themeColor: '#334155' },
+    { id: 'seg_tunnel', act: 'TUNNEL', startZ: -460, endZ: -680, roadHalfWidth: HIGHWAY_HALF_WIDTH, themeColor: '#1e293b' },
+    { id: 'seg_bridge', act: 'BRIDGE FINALE', startZ: -680, endZ: -858, roadHalfWidth: HIGHWAY_HALF_WIDTH, themeColor: '#0f172a' },
   ];
 }
 
@@ -262,6 +275,7 @@ export function createInitialChaseState(
     rearSmokes: [],
     steerAngle: 0,
     driftExitBoostTimer: 0,
+    boostPads: createBoostPads(),
   };
 }
 
@@ -321,6 +335,7 @@ export function activateGetawayChase(
   chase.rearSmokes = [];
   chase.steerAngle = 0;
   chase.driftExitBoostTimer = 0;
+  chase.boostPads = createBoostPads();
   const payload = createGetawayVan(
     vanPos.x,
     vanPos.z,
@@ -371,7 +386,10 @@ function trafficLaneBlocked(
   colliders: AABB[],
   halfW = TRAFFIC_CAR_HALF_W
 ): boolean {
-  if (x - halfW < -22.2 || x + halfW > 22.2) return true;
+  const roadCx = getHighwayCenterX((zFront + zBack) * 0.5);
+  if (x - halfW < roadCx - (HIGHWAY_HALF_WIDTH - 1.5) || x + halfW > roadCx + (HIGHWAY_HALF_WIDTH - 1.5)) {
+    return true;
+  }
   for (const c of colliders) {
     if (c.id.startsWith('hwy_wall_')) continue;
     if (c.maxX < x - halfW || c.minX > x + halfW) continue;
@@ -388,14 +406,22 @@ function pickClearTrafficLane(
   lookAheadZ = 34,
   avoidX: number | null = null
 ): number {
+  const roadCx = getHighwayCenterX(z - lookAheadZ * 0.4);
+  const minLaneX = roadCx - (HIGHWAY_HALF_WIDTH - 3.5);
+  const maxLaneX = roadCx + (HIGHWAY_HALF_WIDTH - 3.5);
   const isAvoided = (cx: number): boolean => avoidX !== null && Math.abs(cx - avoidX) < 3.0;
-  if (!isAvoided(x) && !trafficLaneBlocked(x, z - lookAheadZ, z + 4.5, colliders, TRAFFIC_SAFE_HALF_W)) {
+  if (
+    x >= minLaneX &&
+    x <= maxLaneX &&
+    !isAvoided(x) &&
+    !trafficLaneBlocked(x, z - lookAheadZ, z + 4.5, colliders, TRAFFIC_SAFE_HALF_W)
+  ) {
     return x;
   }
 
-  // Scan full highway width in 1.5m steps sorted by proximity to current lane so cars always find roadblock gaps
+  // Scan full curved 6-lane highway width in 2.0m steps sorted by proximity to current lane
   const candidates: number[] = [];
-  for (let cx = -19.5; cx <= 19.5; cx += 1.5) {
+  for (let cx = minLaneX; cx <= maxLaneX; cx += 2.0) {
     candidates.push(cx);
   }
   candidates.sort((a, b) => Math.abs(a - x) - Math.abs(b - x));
@@ -407,13 +433,12 @@ function pickClearTrafficLane(
     }
   }
 
-  // Fallback with tighter margin and shorter lookahead if roadblocks are staggered closely
   for (const cx of candidates) {
     if (!trafficLaneBlocked(cx, z - 20, z + 3.5, colliders, TRAFFIC_CAR_HALF_W + 0.25)) {
       return cx;
     }
   }
-  return Math.max(-19.5, Math.min(19.5, x));
+  return Math.max(minLaneX, Math.min(maxLaneX, x));
 }
 
 function makeCivilianCar(index: number, x: number, z: number, speed: number): VehicleState {
@@ -452,13 +477,13 @@ function makeCivilianCar(index: number, x: number, z: number, speed: number): Ve
   };
 }
 
-/** 10 live Normie commuter sedans cruising along the 850m highway for high-speed weaving & near misses. */
-function createCivilianTraffic(map: MapData): VehicleState[] {
+/** 10 live Normie commuter sedans cruising along the 850m curved 6-lane interstate. */
+function createCivilianTraffic(_map: MapData): VehicleState[] {
   const cars: VehicleState[] = [];
   for (let i = 0; i < 10; i++) {
     const z = -65 - i * 74;
-    const lane = TRAFFIC_LANES[(i * 3 + 1) % TRAFFIC_LANES.length];
-    const x = pickClearTrafficLane(lane, z, map.roadColliders);
+    const laneOffset = TRAFFIC_LANES[(i * 3 + 1) % TRAFFIC_LANES.length];
+    const x = getHighwayCenterX(z) + laneOffset;
     cars.push(makeCivilianCar(i, x, z, 12 + (i % 4) * 2.2));
   }
   return cars;
@@ -650,9 +675,9 @@ function computeGearAndRpm(speedAbs: number): { gear: number; rpm: number } {
   return { gear: 6, rpm: 0.95 };
 }
 
-function buildSolidChaseColliders(chase: ChaseState, map: MapData): AABB[] {
+function buildSolidChaseColliders(chase: ChaseState, _map: MapData): AABB[] {
+  // Clean 6-lane curved interstate: compound building + only the 2 active Heat 3/4 Police Roadblocks (zero random wall clutter!)
   const solidColliders: AABB[] = [
-    ...map.roadColliders,
     {
       id: 'veh_compound_core',
       minX: -20.2,
@@ -1032,6 +1057,29 @@ export function stepGetawayChase(
     stepVehicleJumpRamps(van, chase, simDt);
   }
 
+  // 4 Glowing Highway Boost Pads (+8 m/s instant surge + 25% NOS!)
+  for (const pad of chase.boostPads ?? []) {
+    if (pad.cooldown > 0) pad.cooldown = Math.max(0, pad.cooldown - simDt);
+    if (
+      pad.cooldown <= 0 &&
+      Math.abs(playerVeh.position.x - pad.x) <= pad.width * 0.5 + 1.1 &&
+      Math.abs(playerVeh.position.z - pad.z) <= pad.length * 0.5 + 1.2 &&
+      (playerVeh.jumpY ?? 0) < 0.8
+    ) {
+      pad.cooldown = 3.0;
+      const fwd = forwardFromYawPitch(playerVeh.yaw, 0);
+      const nextSpd = Math.min(VAN_NOS_MAX_SPEED + 4.0, Math.abs(playerVeh.speed) + 8.0);
+      playerVeh.speed = nextSpd;
+      playerVeh.velocity.x = fwd.x * nextSpd;
+      playerVeh.velocity.z = fwd.z * nextSpd;
+      playerVeh.nitro = Math.min(100, playerVeh.nitro + 25);
+      playerVeh.driftExitBoostTimer = Math.max(playerVeh.driftExitBoostTimer ?? 0, 0.85);
+      chase.eventToast = 'NITRO BOOST PAD! +8 m/s SURGE • +25% NOS!';
+      chase.eventToastTimer = 1.8;
+      result.nosJustTriggered = true;
+    }
+  }
+
   // Sustained Drift Combo Accumulation
   if (playerVeh.drifting && (playerVeh.jumpY ?? 0) <= 0.1) {
     const driftPts = Math.round((130 + Math.abs(playerVeh.lateralSpeed) * 18) * (chase.comboMult ?? 1) * simDt);
@@ -1194,17 +1242,17 @@ export function stepGetawayChase(
   }
   if (colRes.takedownLabel) {
     chase.takedowns++;
-    van.nitro = Math.min(100, van.nitro + 40);
-    chase.cameraShake = 0.38;
-    const pts = addChaseCombo(chase, 600, 'TAKEDOWN STREAK', true, 5.0);
+    playerVeh.nitro = Math.min(100, playerVeh.nitro + 45);
+    chase.cameraShake = 0.36;
+    const pts = addChaseCombo(chase, 700, 'TAKEDOWN STREAK', true, 5.0);
     chase.cinematicTimer = CINEMATIC_DURATION;
     chase.cinematicKind = 'takedown';
     chase.cinematicTarget = colRes.takedownTarget ?? {
-      x: van.position.x,
+      x: playerVeh.position.x,
       y: 1.25,
-      z: van.position.z - 4,
+      z: playerVeh.position.z - 4,
     };
-    chase.eventToast = `TAKEDOWN! ${colRes.takedownLabel} DISABLED (+${pts} PTS • +40% NOS)`;
+    chase.eventToast = `TAKEDOWN! ${colRes.takedownLabel} WRECKED (+$500 • +45% NOS • +${pts} PTS)`;
     chase.eventToastTimer = 2.8;
     result.takedownTriggered = true;
   }
@@ -1448,9 +1496,10 @@ function stepHumanDrivenNFS(
     v.yaw -= Math.sign(latSpeed) * Math.min(Math.abs(latSpeed) * 0.11, 1.05) * dt;
   }
 
-  // Gentle auto-straightening lane assist down the highway (-Z, yaw -> 0) when A/D is released and not drifting
+  // Gentle auto-straightening lane assist along the curved interstate tangent when A/D is released and not drifting
   if (!handbraking && !v.drifting && Math.abs(steerInput) < 0.05 && fwdSpeed > 6.0) {
-    const headingErr = angleDiff(0, v.yaw);
+    const roadYaw = getHighwayTangentYaw(v.position.z);
+    const headingErr = angleDiff(roadYaw, v.yaw);
     if (Math.abs(headingErr) < 0.72) {
       v.yaw -= headingErr * (1 - Math.exp(-3.2 * dt));
     }
@@ -1789,12 +1838,15 @@ function stepCivilianTraffic(
     if (car.speed < cruise) car.speed = Math.min(cruise, car.speed + 7.5 * dt);
     else car.speed = Math.max(cruise, car.speed - 18.0 * dt);
 
-    // Advance with collider push-out so traffic NEVER clips into or wedges on roadblocks
-    advanceVehicleVelocityWithCollision(car, latVel, -car.speed, colliders, dt);
-    car.position.x = Math.max(-20.5, Math.min(20.5, car.position.x));
+    // Advance with curved highway lane follow + collider push-out so traffic NEVER wedges
+    const roadSlopeX =
+      (getHighwayCenterX(car.position.z - car.speed * dt) - getHighwayCenterX(car.position.z)) /
+      Math.max(0.001, dt);
+    const totalLatVel = latVel + roadSlopeX;
+    advanceVehicleVelocityWithCollision(car, totalLatVel, -car.speed, colliders, dt);
 
-    // Smooth visual lane-change yaw
-    const targetYaw = Math.max(-0.32, Math.min(0.32, Math.atan2(-latVel, Math.max(4.0, car.speed))));
+    // Smooth visual lane-change + curve-following yaw
+    const targetYaw = Math.max(-0.4, Math.min(0.4, Math.atan2(-totalLatVel, Math.max(4.0, car.speed))));
     car.yaw += (targetYaw - car.yaw) * Math.min(1, dt * 8);
 
     // High-speed NEAR MISS detection (van blasts past commuter within 4.2m without crashing!)
@@ -1806,13 +1858,13 @@ function stepCivilianTraffic(
       }
     }
 
-    // Wrap passed traffic cars ahead down the 850m highway
+    // Wrap passed traffic cars ahead down the 850m curved interstate
     if (car.position.z > van.position.z + 55 && van.position.z > -700) {
-      const lane = TRAFFIC_LANES[Math.floor(rand() * TRAFFIC_LANES.length)];
+      const laneOffset = TRAFFIC_LANES[Math.floor(rand() * TRAFFIC_LANES.length)];
       const nz = van.position.z - 150 - rand() * 55;
       car.position.z = nz;
-      car.position.x = pickClearTrafficLane(lane, nz, colliders, 38);
-      car.yaw = 0;
+      car.position.x = pickClearTrafficLane(getHighwayCenterX(nz) + laneOffset, nz, colliders, 38);
+      car.yaw = getHighwayTangentYaw(nz);
       car.speed = 12.5 + rand() * 5;
       car.alive = true;
       car.health = car.maxHealth;
@@ -1860,8 +1912,29 @@ function advanceVehicleVelocityWithCollision(
     }
   }
 
+  // Smooth curved Wall-Ride Guardrails along getHighwayCenterX(nz) ± HIGHWAY_HALF_WIDTH (retains 90% speed, zero dead-stops!)
+  if (nz < -22.0) {
+    const roadCx = getHighwayCenterX(nz);
+    const minRailX = roadCx - (HIGHWAY_HALF_WIDTH - r);
+    const maxRailX = roadCx + (HIGHWAY_HALF_WIDTH - r);
+    if (nx < minRailX) {
+      nx = minRailX;
+      hitWall = true;
+      pushNormX += 1;
+    } else if (nx > maxRailX) {
+      nx = maxRailX;
+      hitWall = true;
+      pushNormX -= 1;
+    }
+  }
+  if (nz < -862.0) {
+    nz = -862.0;
+    hitWall = true;
+    pushNormZ += 1;
+  }
+
   if (hitWall) {
-    // Smooth rail-glide deflection: strip only the velocity pushing INTO the barrier (zero violent pinballing!)
+    // Smooth rail-glide deflection: strip only the velocity pushing INTO the barrier, retaining 90%+ forward speed!
     const nLen = Math.hypot(pushNormX, pushNormZ);
     if (nLen > 1e-4) {
       const ux = pushNormX / nLen;
@@ -1872,10 +1945,10 @@ function advanceVehicleVelocityWithCollision(
         vz -= uz * intoWall;
       }
     }
-    v.speed *= 0.91;
+    v.speed *= 0.94;
     v.lateralSpeed *= 0.25;
-    v.velocity.x = vx * 0.92;
-    v.velocity.z = vz * 0.92;
+    v.velocity.x = vx * 0.94;
+    v.velocity.z = vz * 0.94;
   } else {
     v.velocity.x = (nx - v.position.x) / dt;
     v.velocity.z = (nz - v.position.z) / dt;

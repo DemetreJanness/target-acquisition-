@@ -29,6 +29,11 @@ export class TacticalAudio {
   private nosOsc: OscillatorNode | null = null;
   private nosGain: GainNode | null = null;
 
+  // Dynamic tension music pulse state
+  private musicPulseTimer = 0;
+  private musicStep = 0;
+  private lastMusicMood: 'menu' | 'stealth' | 'alarm' | 'chase' = 'menu';
+
   public muted = false;
 
   public unlock(): void {
@@ -509,6 +514,106 @@ export class TacticalAudio {
       this.playTick(1470, 0.06, 0.12, 0.03);
     } else {
       this.playTick(720, 0.045, 0.09, 0);
+    }
+  }
+
+  /**
+   * Crisp, subtle procedural UI hover cue.
+   */
+  public playUiHover(): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    this.playTick(1380, 0.022, 0.032 * this.masterVolume, 0);
+  }
+
+  /**
+   * Crisp tactile UI button click cue.
+   */
+  public playUiClick(): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    this.playTone(620, 940, 0.04, 'triangle', 0.075 * this.masterVolume, 0);
+    this.playTick(1860, 0.026, 0.045 * this.masterVolume, 0.008);
+  }
+
+  /**
+   * Rewarding two-tone shop / loadout purchase confirmation cue.
+   */
+  public playPurchaseConfirm(): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    this.playTone(587.33, 587.33, 0.085, 'triangle', 0.095 * this.masterVolume, 0);
+    this.playTone(880, 1174.66, 0.13, 'triangle', 0.105 * this.masterVolume, 0.055);
+    this.playTick(2350, 0.04, 0.05 * this.masterVolume, 0.06);
+  }
+
+  /**
+   * Subtle dynamic tension music pulse:
+   * - 'menu' / 'stealth': deep calm stealth drone pulse
+   * - 'alarm': tense 115 BPM rhythmic pulse
+   * - 'chase': driving 136 BPM pursuit bass pulse
+   * Gently scaled by masterVolume * 0.22 so it never overpowers gunshots or voice chat.
+   */
+  public updateMusicMood(mood: 'menu' | 'stealth' | 'alarm' | 'chase', dt: number): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    if (mood !== this.lastMusicMood) {
+      this.lastMusicMood = mood;
+      this.musicPulseTimer = 0.08;
+      this.musicStep = 0;
+    }
+
+    const clampedDt = Math.max(0, Math.min(0.1, dt));
+    this.musicPulseTimer -= clampedDt;
+    if (this.musicPulseTimer > 0) return;
+
+    const musicScale = this.masterVolume * 0.22;
+    if (musicScale <= 0.001) return;
+
+    if (mood === 'chase') {
+      // Driving 136 BPM pursuit bass pulse (eighth-note groove)
+      const stepSec = 60 / 136 / 2;
+      this.musicPulseTimer = stepSec;
+      const bassPattern = [55, 55, 65.41, 55, 73.42, 65.41, 55, 82.41];
+      const freq = bassPattern[this.musicStep % bassPattern.length];
+      const isDownbeat = this.musicStep % 2 === 0;
+      this.playTone(
+        freq,
+        freq * 0.94,
+        isDownbeat ? 0.18 : 0.11,
+        'sawtooth',
+        (isDownbeat ? 0.18 : 0.11) * musicScale,
+        0
+      );
+      if (isDownbeat) {
+        this.playTone(freq * 0.5, freq * 0.45, 0.16, 'sine', 0.22 * musicScale, 0);
+      } else {
+        this.playTick(2400, 0.025, 0.045 * musicScale, 0);
+      }
+      this.musicStep = (this.musicStep + 1) % 8;
+    } else if (mood === 'alarm') {
+      // Tense 115 BPM rhythmic pulse
+      const beatSec = 60 / 115;
+      this.musicPulseTimer = beatSec * 0.5;
+      const alarmPattern = [73.42, 73.42, 82.41, 69.3];
+      const freq = alarmPattern[Math.floor(this.musicStep / 2) % alarmPattern.length];
+      const isBeat = this.musicStep % 2 === 0;
+      this.playTone(
+        freq,
+        freq * 0.96,
+        isBeat ? 0.22 : 0.1,
+        'triangle',
+        (isBeat ? 0.18 : 0.09) * musicScale,
+        0
+      );
+      if (!isBeat) {
+        this.playTick(1120, 0.03, 0.04 * musicScale, 0);
+      }
+      this.musicStep = (this.musicStep + 1) % 8;
+    } else {
+      // 'menu' or 'stealth': deep calm stealth drone pulse
+      this.musicPulseTimer = mood === 'menu' ? 2.4 : 1.9;
+      const notes = mood === 'menu' ? [55, 65.41, 49, 61.74] : [55, 58.27, 55, 51.91];
+      const freq = notes[this.musicStep % notes.length];
+      this.playTone(freq, freq * 0.985, 1.35, 'sine', 0.16 * musicScale, 0);
+      this.playTone(freq * 2, freq * 1.98, 0.95, 'triangle', 0.055 * musicScale, 0.08);
+      this.musicStep = (this.musicStep + 1) % notes.length;
     }
   }
 

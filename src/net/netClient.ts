@@ -824,6 +824,12 @@ export class NetClient {
       return;
     }
 
+    if (msg.type === 'error') {
+      this.state.lastError = msg.message;
+      this.onStateChanged?.();
+      return;
+    }
+
     if (msg.type === 'snapshot') {
       this.state.serverTick = msg.tick;
       this.state.playerCount = msg.playerCount;

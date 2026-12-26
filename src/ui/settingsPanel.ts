@@ -964,6 +964,12 @@ export class SettingsPanel {
 
   private renderAudioVideoTab(): void {
     const volPct = Math.round(this.settings.masterVolume * 100);
+    const resPct = Math.round((this.settings.resolutionScale ?? 1.0) * 100);
+    const brightPct = Math.round((this.settings.brightness ?? 1.05) * 100);
+    const isFs = Boolean(typeof document !== 'undefined' && document.fullscreenElement);
+    const effW = Math.round((window.innerWidth || 1280) * (this.settings.resolutionScale ?? 1.0));
+    const effH = Math.round((window.innerHeight || 720) * (this.settings.resolutionScale ?? 1.0));
+
     const qualities: Array<{ id: GraphicsQuality; name: string; tag: string; bars: number }> = [
       { id: 'low', name: 'LOW', tag: 'Max FPS', bars: 1 },
       { id: 'medium', name: 'MEDIUM', tag: 'Balanced + Bloom', bars: 2 },
@@ -991,15 +997,87 @@ export class SettingsPanel {
       <div class="ta-set-stack">
         <div class="ta-set-card">
           <div class="ta-slider-top">
+            <span class="ta-slider-label">${ICON_AV}<span>Display Mode</span></span>
+            <span class="ta-value-pill">${effW} × ${effH}</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+            <button type="button" class="ta-quality-card${!isFs ? ' active' : ''}" id="ta-disp-windowed" style="padding:10px;">
+              <span class="ta-quality-name">WINDOWED</span>
+              <span class="ta-quality-tag">Standard Browser</span>
+            </button>
+            <button type="button" class="ta-quality-card${isFs ? ' active' : ''}" id="ta-disp-fullscreen" style="padding:10px;">
+              <span class="ta-quality-name">FULLSCREEN</span>
+              <span class="ta-quality-tag">Native Resolution</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="ta-set-card">
+          <div class="ta-slider-label">${ICON_AV}<span>Graphics Quality Preset</span></div>
+          <div class="ta-quality-grid">${qualityCardsHtml}</div>
+        </div>
+
+        <div class="ta-set-card">
+          <div class="ta-slider-top">
+            <span class="ta-slider-label">Resolution Scale</span>
+            <span class="ta-value-pill" id="ta-val-res">${resPct}% (${effW}×${effH})</span>
+          </div>
+          <input class="ta-range" id="ta-rng-res" type="range" min="50" max="150" step="5" value="${resPct}" />
+        </div>
+
+        <div class="ta-set-card">
+          <div class="ta-slider-top" style="margin-bottom:8px;">
+            <span class="ta-slider-label">Shadow Quality</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+            ${(['off', 'medium', 'high'] as const)
+              .map(
+                (s) =>
+                  `<button type="button" class="ta-quality-card${this.settings.shadowQuality === s ? ' active' : ''}" data-shadow="${s}" style="padding:8px;"><span class="ta-quality-name">${s.toUpperCase()}</span></button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="ta-set-card">
+          <div class="ta-slider-top" style="margin-bottom:8px;">
+            <span class="ta-slider-label">Anti-Aliasing</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;">
+            ${(['off', 'fxaa', 'smaa'] as const)
+              .map(
+                (a) =>
+                  `<button type="button" class="ta-quality-card${this.settings.antiAliasing === a ? ' active' : ''}" data-aa="${a}" style="padding:8px;"><span class="ta-quality-name">${a.toUpperCase()}</span></button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="ta-set-card" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="ta-toggle-row">
+            <span class="ta-slider-label">HDR Bloom Glow</span>
+            <button type="button" class="ta-switch${this.settings.bloomEnabled ? ' on' : ''}" id="ta-tgl-bloom" aria-pressed="${this.settings.bloomEnabled}"></button>
+          </div>
+          <div class="ta-toggle-row">
+            <span class="ta-slider-label">Volumetric God-Rays</span>
+            <button type="button" class="ta-switch${this.settings.volumetricsEnabled ? ' on' : ''}" id="ta-tgl-vol" aria-pressed="${this.settings.volumetricsEnabled}"></button>
+          </div>
+        </div>
+
+        <div class="ta-set-card">
+          <div class="ta-slider-top">
+            <span class="ta-slider-label">Brightness / Exposure</span>
+            <span class="ta-value-pill" id="ta-val-bright">${brightPct}%</span>
+          </div>
+          <input class="ta-range" id="ta-rng-bright" type="range" min="75" max="140" step="5" value="${brightPct}" />
+        </div>
+
+        <div class="ta-set-card">
+          <div class="ta-slider-top">
             <span class="ta-slider-label">${ICON_VOLUME}<span>Master Volume</span></span>
             <span class="ta-value-pill" id="ta-val-vol">${volPct}%</span>
           </div>
           <input class="ta-range" id="ta-rng-vol" type="range" min="0" max="100" step="1" value="${volPct}" />
-        </div>
-
-        <div class="ta-set-card">
-          <div class="ta-slider-label">${ICON_AV}<span>Graphics Quality</span></div>
-          <div class="ta-quality-grid">${qualityCardsHtml}</div>
         </div>
 
         <div class="ta-set-card">
@@ -1011,6 +1089,23 @@ export class SettingsPanel {
       </div>
     `;
 
+    const winBtn = this.bodyEl.querySelector('#ta-disp-windowed') as HTMLButtonElement;
+    const fsBtn = this.bodyEl.querySelector('#ta-disp-fullscreen') as HTMLButtonElement;
+    winBtn.addEventListener('click', () => {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+      this.commitSettings({ ...this.settings, displayMode: 'windowed' });
+      this.renderBody();
+    });
+    fsBtn.addEventListener('click', () => {
+      if (!document.fullscreenElement) {
+        void document.documentElement.requestFullscreen?.().catch(() => {});
+      }
+      this.commitSettings({ ...this.settings, displayMode: 'fullscreen' });
+      this.renderBody();
+    });
+
     const volRange = this.bodyEl.querySelector('#ta-rng-vol') as HTMLInputElement;
     const volVal = this.bodyEl.querySelector('#ta-val-vol') as HTMLElement;
     volRange.addEventListener('input', () => {
@@ -1019,13 +1114,69 @@ export class SettingsPanel {
       this.commitSettings({ ...this.settings, masterVolume: pct / 100 });
     });
 
-    const qualityCards = this.bodyEl.querySelectorAll<HTMLButtonElement>('.ta-quality-card');
+    const resRange = this.bodyEl.querySelector('#ta-rng-res') as HTMLInputElement;
+    const resVal = this.bodyEl.querySelector('#ta-val-res') as HTMLElement;
+    resRange.addEventListener('input', () => {
+      const pct = Math.round(Number(resRange.value));
+      const sc = pct / 100;
+      const rw = Math.round((window.innerWidth || 1280) * sc);
+      const rh = Math.round((window.innerHeight || 720) * sc);
+      resVal.textContent = `${pct}% (${rw}×${rh})`;
+      this.commitSettings({ ...this.settings, resolutionScale: sc });
+    });
+
+    const brightRange = this.bodyEl.querySelector('#ta-rng-bright') as HTMLInputElement;
+    const brightVal = this.bodyEl.querySelector('#ta-val-bright') as HTMLElement;
+    brightRange.addEventListener('input', () => {
+      const pct = Math.round(Number(brightRange.value));
+      brightVal.textContent = `${pct}%`;
+      this.commitSettings({ ...this.settings, brightness: pct / 100 });
+    });
+
+    const qualityCards = this.bodyEl.querySelectorAll<HTMLButtonElement>('.ta-quality-card[data-quality]');
     qualityCards.forEach((card) => {
       card.addEventListener('click', () => {
         const quality = card.dataset.quality as GraphicsQuality;
-        qualityCards.forEach((c) => c.classList.toggle('active', c === card));
-        this.commitSettings({ ...this.settings, graphicsQuality: quality });
+        this.commitSettings({
+          ...this.settings,
+          graphicsQuality: quality,
+          shadowQuality: quality === 'low' ? 'off' : quality,
+          bloomEnabled: quality !== 'low',
+          volumetricsEnabled: quality !== 'low',
+          antiAliasing: quality === 'low' ? 'off' : quality === 'high' ? 'smaa' : 'fxaa',
+        });
+        this.renderBody();
       });
+    });
+
+    this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-shadow]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const shadowQuality = btn.dataset.shadow as 'off' | 'medium' | 'high';
+        this.commitSettings({ ...this.settings, shadowQuality });
+        this.renderBody();
+      });
+    });
+
+    this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-aa]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const antiAliasing = btn.dataset.aa as 'off' | 'fxaa' | 'smaa';
+        this.commitSettings({ ...this.settings, antiAliasing });
+        this.renderBody();
+      });
+    });
+
+    const bloomBtn = this.bodyEl.querySelector('#ta-tgl-bloom') as HTMLButtonElement;
+    bloomBtn.addEventListener('click', () => {
+      const next = !this.settings.bloomEnabled;
+      bloomBtn.classList.toggle('on', next);
+      this.commitSettings({ ...this.settings, bloomEnabled: next });
+    });
+
+    const volFxBtn = this.bodyEl.querySelector('#ta-tgl-vol') as HTMLButtonElement;
+    volFxBtn.addEventListener('click', () => {
+      const next = !this.settings.volumetricsEnabled;
+      volFxBtn.classList.toggle('on', next);
+      this.commitSettings({ ...this.settings, volumetricsEnabled: next });
     });
 
     const minimapBtn = this.bodyEl.querySelector('#ta-tgl-minimap') as HTMLButtonElement;

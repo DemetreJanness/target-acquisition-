@@ -24,6 +24,7 @@ export interface WeaponSpec {
   baseSpread: number;
   moveSpreadMult: number;
   recoilPitch: number;
+  muzzleVelocity: number;
   moveSpeedMult?: number;
   breachesDoorsAndSoftWalls: boolean;
   penetratesSoftCover: boolean;
@@ -48,6 +49,7 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0026,
     moveSpreadMult: 0.45,
     recoilPitch: 0.01,
+    muzzleVelocity: 105,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: false,
     penetrationDamageMult: 0,
@@ -69,9 +71,10 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0022,
     moveSpreadMult: 0.72,
     recoilPitch: 0.036,
+    muzzleVelocity: 135,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: true,
-    penetrationDamageMult: 0.6,
+    penetrationDamageMult: 0.24,
     description: 'Heavy 7-rd hand cannon. High impact & penetrates soft walls.',
   },
   smg: {
@@ -90,6 +93,7 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0044,
     moveSpreadMult: 0.35,
     recoilPitch: 0.0075,
+    muzzleVelocity: 120,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: false,
     penetrationDamageMult: 0,
@@ -111,6 +115,7 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0038,
     moveSpreadMult: 0.25,
     recoilPitch: 0.0068,
+    muzzleVelocity: 120,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: false,
     penetrationDamageMult: 0,
@@ -132,9 +137,10 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.009,
     moveSpreadMult: 0.42,
     recoilPitch: 0.048,
+    muzzleVelocity: 95,
     breachesDoorsAndSoftWalls: true,
     penetratesSoftCover: true,
-    penetrationDamageMult: 0.55,
+    penetrationDamageMult: 0.24,
     description: '8-pellet room clearer. Breaches & wall-bangs doors & soft walls!',
   },
   carbine: {
@@ -153,9 +159,10 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0028,
     moveSpreadMult: 0.85,
     recoilPitch: 0.0135,
+    muzzleVelocity: 185,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: true,
-    penetrationDamageMult: 0.55,
+    penetrationDamageMult: 0.24,
     description: 'Crisp tactical 5.56 rifle. Wall-bangs soft walls & wooden doors.',
   },
   lmg: {
@@ -174,10 +181,11 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0055,
     moveSpreadMult: 1.35,
     recoilPitch: 0.0145,
+    muzzleVelocity: 185,
     moveSpeedMult: 0.86,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: true,
-    penetrationDamageMult: 0.72,
+    penetrationDamageMult: 0.36,
     description: '100-rd belt-fed LMG. Heavy penetration & lane suppression.',
   },
   sniper: {
@@ -196,9 +204,10 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     baseSpread: 0.0003,
     moveSpreadMult: 2.1,
     recoilPitch: 0.072,
+    muzzleVelocity: 270,
     breachesDoorsAndSoftWalls: false,
     penetratesSoftCover: true,
-    penetrationDamageMult: 0.58,
+    penetrationDamageMult: 0.36,
     description: '1-shot body deletion through Kevlar, soft walls & wooden doors.',
   },
 };

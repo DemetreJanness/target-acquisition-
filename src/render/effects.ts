@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { C4ChargeEvent, MatchSnapshot, ProjectileEvent, SmokeGrenadeEvent } from '../sim/types';
+import type { ActiveBullet, C4ChargeEvent, MatchSnapshot, ProjectileEvent, SmokeGrenadeEvent } from '../sim/types';
 import type { WeaponId } from '../sim/weapons';
 
 interface ActiveTracer {
@@ -285,6 +285,24 @@ export class EffectsRenderer {
     clearcoat: 1.0,
   });
 
+  // Pooled flying ballistic projectile tracers (fast gold/white vs penetrated dim orange-amber)
+  private readonly ballisticPool: THREE.Mesh[] = [];
+  private readonly seenPenetratedBullets = new Set<string>();
+  private readonly ballisticFastMat = new THREE.MeshBasicMaterial({
+    color: 0xfffbeb,
+    transparent: true,
+    opacity: 0.96,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  private readonly ballisticPenetratedMat = new THREE.MeshBasicMaterial({
+    color: 0xf97316,
+    transparent: true,
+    opacity: 0.72,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+
   private readonly tmpStart = new THREE.Vector3();
   private readonly tmpEnd = new THREE.Vector3();
   private readonly tmpMid = new THREE.Vector3();
@@ -492,6 +510,9 @@ export class EffectsRenderer {
       }
     }
 
+    // Sync pooled flying ballistic tracers (`snapshot.activeBullets`)
+    this.syncActiveBullets(snapshot.activeBullets ?? [], now);
+
     // Sync tactical smoke grenade canisters & dense 3D volumetric reactive clouds (`snapshot.smokes`)
     this.updateSmokeVolumes(snapshot.smokes ?? [], safeDt, now);
 
@@ -622,7 +643,7 @@ export class EffectsRenderer {
     const abLenSq = abx * abx + aby * aby + abz * abz;
     if (abLenSq < 1e-4) return;
 
-    const partRadius = 0.88;
+    const partRadius = 1.25;
     const partRadiusSq = partRadius * partRadius;
 
     for (const vis of this.smokeVisuals.values()) {
@@ -651,13 +672,13 @@ export class EffectsRenderer {
 
         if (dSq < partRadiusSq) {
           const dist = Math.sqrt(dSq) || 0.01;
-          const strength = Math.max(0.45, 1 - dist / partRadius);
-          pf.partDuration = 0.55;
-          pf.partTimer = Math.max(pf.partTimer, 0.55);
-          pf.partStrength = Math.max(pf.partStrength, strength * 0.85);
-          pf.pushX = (dx / dist) * 0.95;
-          pf.pushY = (dy / dist) * 0.65;
-          pf.pushZ = (dz / dist) * 0.95;
+          const strength = Math.max(0.55, 1 - dist / partRadius);
+          pf.partDuration = 1.1;
+          pf.partTimer = Math.max(pf.partTimer, 1.1);
+          pf.partStrength = Math.max(pf.partStrength, strength * 0.92);
+          pf.pushX = (dx / dist) * 1.25;
+          pf.pushY = (dy / dist) * 0.85;
+          pf.pushZ = (dz / dist) * 1.25;
         }
       }
     }
@@ -772,14 +793,14 @@ export class EffectsRenderer {
           }
         }
 
-        // Dense opaque-feeling volumetric 3D blobs + soft feathered edge sprites
+        // Semi-translucent, readable atmospheric smoke (0.42–0.58) so edge silhouettes read cleanly
         const alpha = expandT * fadeT;
-        vis.blobMats[0].opacity = 0.94 * alpha;
-        vis.blobMats[1].opacity = 0.9 * alpha;
-        vis.blobMats[2].opacity = 0.86 * alpha;
-        vis.puffMats[0].opacity = 0.72 * alpha;
-        vis.puffMats[1].opacity = 0.6 * alpha;
-        vis.puffMats[2].opacity = 0.52 * alpha;
+        vis.blobMats[0].opacity = 0.54 * alpha;
+        vis.blobMats[1].opacity = 0.48 * alpha;
+        vis.blobMats[2].opacity = 0.42 * alpha;
+        vis.puffMats[0].opacity = 0.58 * alpha;
+        vis.puffMats[1].opacity = 0.5 * alpha;
+        vis.puffMats[2].opacity = 0.42 * alpha;
       }
     }
 
@@ -812,13 +833,13 @@ export class EffectsRenderer {
     cloudGroup.visible = false;
     group.add(cloudGroup);
 
-    // Three ambient-lit tonal tiers for solid, thick, room-filling 3D volumetric blobs
+    // Three ambient-lit semi-translucent tonal tiers for atmospheric 3D volumetric blobs
     const tintUpper =
       sm.throwerFaction === 'order' ? 0xdbeafe : sm.throwerFaction === 'outlaw' ? 0xe5e7eb : 0xe2e8f0;
     const blobMats = [
-      new THREE.MeshLambertMaterial({ color: tintUpper, transparent: true, opacity: 0 }),
-      new THREE.MeshLambertMaterial({ color: 0xb4c2d3, transparent: true, opacity: 0 }),
-      new THREE.MeshLambertMaterial({ color: 0x8695a8, transparent: true, opacity: 0 }),
+      new THREE.MeshLambertMaterial({ color: tintUpper, transparent: true, opacity: 0, depthWrite: false }),
+      new THREE.MeshLambertMaterial({ color: 0xb4c2d3, transparent: true, opacity: 0, depthWrite: false }),
+      new THREE.MeshLambertMaterial({ color: 0x8695a8, transparent: true, opacity: 0, depthWrite: false }),
     ];
 
     const puffMats = [
@@ -854,42 +875,42 @@ export class EffectsRenderer {
     };
 
     const puffs: SmokePuffDef[] = [];
-    const blobCount = 20;
-    const spriteCount = 12;
+    const blobCount = 14;
+    const spriteCount = 14;
 
     for (let i = 0; i < blobCount; i++) {
       let ox = 0;
       let oy = 0.4;
       let oz = 0;
-      let scaleMult = 0.55;
+      let scaleMult = 0.5;
       let matIdx = 1;
 
-      if (i < 6) {
-        // Thick opaque central core blocking sightlines completely
-        const ang = (i / 6) * Math.PI * 2 + rand() * 0.4;
+      if (i < 4) {
+        // Soft central core
+        const ang = (i / 4) * Math.PI * 2 + rand() * 0.4;
         const dist = 0.1 + rand() * 0.22;
         ox = Math.cos(ang) * dist;
         oz = Math.sin(ang) * dist;
-        oy = 0.28 + rand() * 0.45;
-        scaleMult = 0.62 + rand() * 0.18;
+        oy = 0.28 + rand() * 0.42;
+        scaleMult = 0.56 + rand() * 0.16;
         matIdx = 0;
-      } else if (i < 15) {
-        // Dense lower/mid wall ring
-        const ang = ((i - 6) / 9) * Math.PI * 2 + (rand() - 0.5) * 0.25;
-        const dist = 0.44 + rand() * 0.24;
+      } else if (i < 10) {
+        // Mid billowing ring
+        const ang = ((i - 4) / 6) * Math.PI * 2 + (rand() - 0.5) * 0.25;
+        const dist = 0.44 + rand() * 0.22;
         ox = Math.cos(ang) * dist;
         oz = Math.sin(ang) * dist;
-        oy = 0.16 + rand() * 0.34;
-        scaleMult = 0.54 + rand() * 0.18;
+        oy = 0.18 + rand() * 0.32;
+        scaleMult = 0.5 + rand() * 0.16;
         matIdx = i % 2 === 0 ? 1 : 2;
       } else {
-        // Billowing upper volumetric crown
-        const ang = ((i - 15) / 5) * Math.PI * 2 + rand() * 0.5;
-        const dist = 0.2 + rand() * 0.28;
+        // Upper crown
+        const ang = ((i - 10) / 4) * Math.PI * 2 + rand() * 0.5;
+        const dist = 0.2 + rand() * 0.26;
         ox = Math.cos(ang) * dist;
         oz = Math.sin(ang) * dist;
-        oy = 0.68 + rand() * 0.28;
-        scaleMult = 0.52 + rand() * 0.16;
+        oy = 0.65 + rand() * 0.25;
+        scaleMult = 0.48 + rand() * 0.14;
         matIdx = 0;
       }
 
@@ -1728,6 +1749,100 @@ export class EffectsRenderer {
     }
   }
 
+  private syncActiveBullets(bullets: ActiveBullet[], now: number): void {
+    const maxPool = 96;
+    const count = Math.min(bullets.length, maxPool);
+
+    while (this.ballisticPool.length < count) {
+      const mesh = new THREE.Mesh(this.unitBoxGeo, this.ballisticFastMat);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      this.group.add(mesh);
+      this.ballisticPool.push(mesh);
+    }
+
+    for (let i = 0; i < count; i++) {
+      const b = bullets[i];
+      const mesh = this.ballisticPool[i];
+      this.tmpEnd.set(b.position.x, b.position.y, b.position.z);
+      this.tmpStart.set(b.prevPosition.x, b.prevPosition.y, b.prevPosition.z);
+
+      this.tmpDir.subVectors(this.tmpEnd, this.tmpStart);
+      let segLen = this.tmpDir.length();
+      if (segLen < 0.001) {
+        this.tmpDir.set(b.velocity.x, b.velocity.y, b.velocity.z);
+        if (this.tmpDir.lengthSq() < 0.0001) {
+          mesh.visible = false;
+          continue;
+        }
+        this.tmpDir.normalize();
+      } else {
+        this.tmpDir.divideScalar(segLen);
+      }
+
+      // Fast bullets draw a sleek bright gold-white streak; penetrated bullets visibly shorten & dim to orange-amber
+      const minStreak = b.penetrated
+        ? Math.max(0.35, Math.min(1.05, b.speed * 0.0085))
+        : Math.max(0.65, Math.min(2.3, b.speed * 0.0115));
+      const streakLen = Math.max(segLen, minStreak);
+
+      this.tmpMid.copy(this.tmpEnd).addScaledVector(this.tmpDir, -streakLen * 0.5);
+      mesh.position.copy(this.tmpMid);
+      mesh.lookAt(this.tmpEnd);
+      const thickness = b.penetrated ? 0.022 : 0.017;
+      mesh.scale.set(thickness, thickness, streakLen);
+      mesh.material = b.penetrated ? this.ballisticPenetratedMat : this.ballisticFastMat;
+      mesh.visible = true;
+
+      // Emit a subtle amber penetration spark burst the first frame a bullet punches through cover
+      if (b.penetrated && !this.seenPenetratedBullets.has(b.id)) {
+        this.seenPenetratedBullets.add(b.id);
+        this.spawnPenetrationSparks(b.prevPosition.x, b.prevPosition.y, b.prevPosition.z, now);
+      }
+    }
+
+    for (let i = count; i < this.ballisticPool.length; i++) {
+      this.ballisticPool[i].visible = false;
+    }
+
+    if (this.seenPenetratedBullets.size > 160) {
+      this.seenPenetratedBullets.clear();
+      for (let i = 0; i < count; i++) {
+        if (bullets[i].penetrated) this.seenPenetratedBullets.add(bullets[i].id);
+      }
+    }
+  }
+
+  private spawnPenetrationSparks(x: number, y: number, z: number, now: number): void {
+    const sparkCount = 4;
+    for (let i = 0; i < sparkCount; i++) {
+      if (this.sparks.length >= 120) break;
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? 0xfb923c : 0xfde047,
+        transparent: true,
+        opacity: 0.92,
+      });
+      const mesh = new THREE.Mesh(this.sparkGeo, mat);
+      mesh.position.set(x, y, z);
+      const scale = 0.55 + Math.random() * 0.45;
+      mesh.scale.setScalar(scale);
+      this.group.add(mesh);
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2.0 + Math.random() * 3.4;
+      this.sparks.push({
+        mesh,
+        mat,
+        vx: Math.cos(ang) * spd,
+        vy: 0.8 + Math.random() * 2.2,
+        vz: Math.sin(ang) * spd,
+        gravity: 9.8,
+        baseScale: scale,
+        createdAt: now,
+        duration: 0.16 + Math.random() * 0.12,
+      });
+    }
+  }
+
   public dispose(): void {
     for (const tr of this.tracers) {
       this.group.remove(tr.mesh);
@@ -1789,6 +1904,12 @@ export class EffectsRenderer {
     }
     this.c4Visuals.clear();
 
+    for (const m of this.ballisticPool) {
+      this.group.remove(m);
+    }
+    this.ballisticPool.length = 0;
+    this.seenPenetratedBullets.clear();
+
     this.scene.remove(this.group);
     this.scene.remove(this.muzzleLight);
     this.scene.remove(this.aiMuzzleLight);
@@ -1813,5 +1934,7 @@ export class EffectsRenderer {
     this.brassCasingMat.dispose();
     this.shotgunShellMat.dispose();
     this.glassShardMat.dispose();
+    this.ballisticFastMat.dispose();
+    this.ballisticPenetratedMat.dispose();
   }
 }

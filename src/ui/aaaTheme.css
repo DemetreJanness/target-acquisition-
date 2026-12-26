@@ -2427,6 +2427,50 @@
   align-items: center;
   gap: 8px;
 }
+.aaa-fpv-corner {
+  position: fixed;
+  width: 28px;
+  height: 28px;
+  border-color: rgba(56, 189, 248, 0.72);
+  border-style: solid;
+  border-width: 0;
+  pointer-events: none;
+}
+.aaa-fpv-corner.tl { top: 22px; left: 22px; border-top-width: 2.5px; border-left-width: 2.5px; }
+.aaa-fpv-corner.tr { top: 22px; right: 22px; border-top-width: 2.5px; border-right-width: 2.5px; }
+.aaa-fpv-corner.bl { bottom: 22px; left: 22px; border-bottom-width: 2.5px; border-left-width: 2.5px; }
+.aaa-fpv-corner.br { bottom: 22px; right: 22px; border-bottom-width: 2.5px; border-right-width: 2.5px; }
+.aaa-fpv-tele {
+  position: fixed;
+  top: 202px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 12px;
+  border-radius: 4px;
+  background: rgba(2, 6, 23, 0.78);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #bae6fd;
+}
+.aaa-fpv-bat-bar {
+  display: inline-block;
+  width: 54px;
+  height: 7px;
+  border-radius: 2px;
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  overflow: hidden;
+  vertical-align: middle;
+}
+.aaa-fpv-bat-fill {
+  height: 100%;
+  transition: width 0.2s ease;
+}
 
 /* ==================== CINEMATIC FINAL KILL CAM LETTERBOX (#206) ==================== */
 .aaa-killcam-overlay {
@@ -2537,4 +2581,147 @@
     opacity: 1;
     transform: scale(1);
   }
+}
+
+/* ==================== AAA MENU ENTRANCE, v1.0 BADGE & SMOOTH BARS (#290) ==================== */
+@keyframes aaaMenuEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.992);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.aaa-menu-overlay:not(.hidden) {
+  animation: aaaMenuEnter 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.aaa-version-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #7dd3fc;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  vertical-align: middle;
+}
+.aaa-vital-fill,
+.aaa-vital-bar-fill,
+.aaa-hp-fill,
+.aaa-armor-fill,
+.aaa-nos-fill,
+.aaa-slipstream-fill,
+.chase-nos-fill,
+.chase-slip-fill,
+.chase-hp-fill,
+.hp-fill,
+.armor-fill,
+.nos-fill {
+  transition: width 0.18s ease-out;
+}
+
+/* ==================== AAA VISUAL & TYPOGRAPHY POLISH (#292) ==================== */
+body,
+#hud-root {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}
+
+.aaa-menu-brand-title,
+.aaa-menu-deploy-btn,
+.aaa-menu-fac-btn strong,
+.aaa-menu-kicker,
+.aaa-menu-tab,
+.aaa-score-num,
+.aaa-score-timer,
+.aaa-vital-val,
+.aaa-ammo-cur,
+.aaa-ammo-res,
+.aaa-role-banner-title,
+.aaa-cd-num,
+.aaa-cd-label,
+.aaa-killcam-title,
+.aaa-killcam-kicker {
+  font-family: 'Rajdhani', system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+}
+
+/* Deep cinematic radial edge vignette on Main Menu */
+.aaa-menu-overlay {
+  background:
+    radial-gradient(ellipse at 50% 42%, rgba(8, 15, 30, 0.34) 0%, rgba(2, 6, 23, 0.82) 72%, rgba(2, 6, 23, 0.94) 100%) !important;
+}
+
+/* 45-degree chamfered tactical corners + glass top-edge specular highlight */
+.aaa-menu-deploy-btn,
+.aaa-menu-fac-btn,
+.aaa-vitals-card,
+.aaa-weapon-card,
+.aaa-modal-header {
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.aaa-menu-card,
+.aaa-menu-nav {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.15),
+    0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+/* Glowing hover light-sweep transition on hero buttons */
+.aaa-menu-deploy-btn {
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.16s ease, filter 0.16s ease, box-shadow 0.2s ease;
+}
+.aaa-menu-deploy-btn::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -130%;
+  width: 65%;
+  height: 100%;
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.26) 50%,
+    transparent 100%
+  );
+  transform: skewX(-18deg);
+  transition: left 0.48s cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: none;
+}
+.aaa-menu-deploy-btn:hover::after {
+  left: 145%;
+}
+.aaa-menu-deploy-btn:hover {
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 0 24px rgba(34, 197, 94, 0.35),
+    0 12px 32px rgba(0, 0, 0, 0.6);
+}
+
+/* Punchy faction glow accents */
+.aaa-menu-fac-btn.order:hover,
+.aaa-menu-fac-btn.order.active {
+  border-color: #3b82f6 !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 20px rgba(59, 130, 246, 0.4);
+}
+.aaa-menu-fac-btn.outlaw:hover,
+.aaa-menu-fac-btn.outlaw.active {
+  border-color: #ef4444 !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 0 20px rgba(239, 68, 68, 0.4);
 }

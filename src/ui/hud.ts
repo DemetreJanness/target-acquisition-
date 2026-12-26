@@ -51,7 +51,7 @@ export interface HudCallbacks {
   onRefreshLeaderboard: () => void;
   onGetInviteLink: (roomId?: string | null) => string;
   onBuyWeapon: (id: WeaponId) => void;
-  onBuyGear: (kind: 'armor' | 'flashbang' | 'smoke' | 'c4') => void;
+  onBuyGear: (kind: 'armor' | 'flashbang' | 'smoke' | 'c4' | 'drone') => void;
   onToggleAttachment: (kind: AttachmentKind) => void;
   onToggleRecon: () => void;
   onSelectUnits: (mode: 'all' | 'mate1' | 'mate2' | 'unit', unitId?: string) => void;
@@ -118,6 +118,7 @@ export class TacticalHUD {
   private lastCommsSig = '';
   private lastCtxControlsSig = '';
   private lastReconSig = '';
+  private reconStartMs = 0;
   private lastKillCamSig = '';
   private lastCountdownPhase: MatchSnapshot['phase'] = 'planning';
   private lastCountdownSec = -1;
@@ -1222,28 +1223,56 @@ export class TacticalHUD {
 
   private renderReconOverlay(snapshot: MatchSnapshot): void {
     const rs = snapshot.reconState;
-    if (!rs || !rs.active || snapshot.phase !== 'planning') {
+    if (!rs || !rs.active || snapshot.roundOver) {
       if (!this.reconOverlayEl.classList.contains('hidden')) {
         this.reconOverlayEl.classList.add('hidden');
         this.lastReconSig = '';
+        this.reconStartMs = 0;
       }
       return;
     }
     this.reconOverlayEl.classList.remove('hidden');
-    const sig = `${rs.mode}|${rs.activeCamIdx}|${rs.taggedUnitIds.length}`;
+    const now = performance.now();
+    if (this.reconStartMs === 0) this.reconStartMs = now;
+    const elapsedSec = (now - this.reconStartMs) / 1000;
+    const batPct = Math.max(8, Math.round(100 - (elapsedSec / 60) * 100));
+    const batColor = batPct > 50 ? '#22c55e' : batPct > 25 ? '#eab308' : '#ef4444';
+    const altStr = (rs.dronePos?.y ?? 0.35).toFixed(1);
+    const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
+    const dist = cmd
+      ? Math.hypot((rs.dronePos?.x ?? 0) - cmd.position.x, (rs.dronePos?.z ?? 0) - cmd.position.z)
+      : 0;
+    const sigPct = Math.max(68, Math.min(99, Math.round(99 - dist * 0.65)));
+
+    const sig = `${rs.mode}|${rs.activeCamIdx}|${rs.taggedUnitIds.length}|${batPct}|${altStr}|${sigPct}`;
     if (sig === this.lastReconSig) return;
     this.lastReconSig = sig;
 
     const text =
       rs.mode === 'cctv'
         ? `LIVE CCTV FEED #${rs.activeCamIdx + 1} • [Q]/[E] CYCLE CAM • [V] EXIT • TAGGED: ${rs.taggedUnitIds.length}`
-        : `RECON DRONE LIVE • WASD DRIVE • [V] EXIT • HOSTILES TAGGED: ${rs.taggedUnitIds.length}`;
-    this.reconOverlayEl.innerHTML = `<div class="aaa-recon-badge">${getIconSvg('radar', 13)} <span>${text}</span></div>`;
+        : `FPV RECON DRONE • WASD + LMB/RMB • [V] EXIT • TAGGED: ${rs.taggedUnitIds.length}`;
+    this.reconOverlayEl.innerHTML = `
+      <div class="aaa-fpv-corner tl"></div>
+      <div class="aaa-fpv-corner tr"></div>
+      <div class="aaa-fpv-corner bl"></div>
+      <div class="aaa-fpv-corner br"></div>
+      <div class="aaa-recon-badge">${getIconSvg('radar', 13)} <span>${text}</span></div>
+      <div class="aaa-fpv-tele">
+        <span>BAT <span class="aaa-fpv-bat-bar"><span class="aaa-fpv-bat-fill" style="width:${batPct}%;background:${batColor};"></span></span> ${batPct}%</span>
+        <span>ALT ${altStr}m</span>
+        <span>SIG ${sigPct}%</span>
+      </div>
+    `;
   }
 
   private renderContextualControls(snapshot: MatchSnapshot, mode: CameraMode): void {
-    // Hide contextual strip when Top-Down Planning Bottom Bar is visible (zero bottom-center overlap!)
-    if (snapshot.roundOver || (mode === 'topdown' && !snapshot.chase.active && !snapshot.reconState?.active)) {
+    // Keep live on-foot combat viewport ultra-clean: only show contextual strip during Planning, Recon, or Driving!
+    if (
+      snapshot.roundOver ||
+      (snapshot.phase === 'live' && !snapshot.chase.active && !snapshot.reconState?.active) ||
+      (mode === 'topdown' && !snapshot.chase.active && !snapshot.reconState?.active)
+    ) {
       this.ctxControlsEl.classList.add('hidden');
       return;
     }
@@ -1251,18 +1280,19 @@ export class TacticalHUD {
     const rs = snapshot.reconState;
     const kb = this.settings.keybinds;
     let items: Array<[string, string]>;
-    if (rs?.active && snapshot.phase === 'planning') {
+    if (rs?.active && !snapshot.roundOver) {
       items =
         rs.mode === 'cctv'
           ? [
               [`${formatKeyLabel(kb.regroup)}/${formatKeyLabel(kb.interact)}`, 'Cycle Cam'],
               [formatKeyLabel(kb.reconToggle), 'Exit CCTV'],
-              [formatKeyLabel(kb.readyUp), 'Ready Up'],
+              ...(snapshot.phase === 'planning' ? [[formatKeyLabel(kb.readyUp), 'Ready Up'] as [string, string]] : []),
             ]
           : [
-              ['WASD', 'Drive Drone'],
+              ['WASD', 'Fly Drone'],
+              ['LMB/RMB', 'Up/Down'],
               [formatKeyLabel(kb.reconToggle), 'Exit Drone'],
-              [formatKeyLabel(kb.readyUp), 'Ready Up'],
+              ...(snapshot.phase === 'planning' ? [[formatKeyLabel(kb.readyUp), 'Ready Up'] as [string, string]] : []),
             ];
     } else if (snapshot.phase === 'planning') {
       items = [
@@ -2608,7 +2638,7 @@ export class TacticalHUD {
     const cmd = snapshot.units.find((u) => u.id === snapshot.commanderId);
     const atts = snapshot.playerAttachments ?? { suppressor: false, extendedMag: false, flashlight: false };
     const unlockedAtts = snapshot.unlockedAttachments ?? [];
-    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.ownedWeapons.join(',')}|${snapshot.activePerkLabel ?? ''}|${atts.suppressor}:${atts.extendedMag}:${atts.flashlight}|${unlockedAtts.join(',')}`;
+    const sig = `${snapshot.playerCash}|${cmd?.weaponId}|${cmd?.armor}|${cmd?.flashbangs}|${snapshot.playerSmokes}|${snapshot.playerC4 ?? 0}|${snapshot.playerDrones ?? 0}|${snapshot.ownedWeapons.join(',')}|${snapshot.activePerkLabel ?? ''}|${atts.suppressor}:${atts.extendedMag}:${atts.flashlight}|${unlockedAtts.join(',')}`;
     if (sig === this.lastBuyMenuSig) return;
     this.lastBuyMenuSig = sig;
     const perkLabel = snapshot.activePerkLabel ?? 'CLEAN RECORD';
@@ -2666,6 +2696,7 @@ export class TacticalHUD {
           <button class="re-btn emerald" data-buy-gear="flashbang" data-tooltip="Blinds nearby enemies for 2.4s">BUY FLASH x2 — $300 (${cmd?.flashbangs ?? 0}/4)</button>
           <button class="re-btn" data-buy-gear="smoke" data-tooltip="Volumetric smoke cloud blocking AI &amp; camera sightlines">BUY SMOKE x2 — $250 (${snapshot.playerSmokes}/4)</button>
           <button class="re-btn" data-buy-gear="c4" data-tooltip="1.4s blast charge shattering doors/walls &amp; stunning far side" style="border-color:#f97316;color:#fed7aa;">BUY C4 CHARGE [4] — $350 (${snapshot.playerC4 ?? 0}/2)</button>
+          <button class="re-btn" data-buy-gear="drone" data-tooltip="Deployable live Recon Drone — fly with WASD + LMB/RMB up/down" style="border-color:#38bdf8;color:#bae6fd;">BUY RECON DRONE [${formatKeyLabel(this.settings.keybinds.reconToggle)}] — $400 (${snapshot.playerDrones ?? 0}/1)</button>
         </div>
 
         <div class="aaa-att-row">
@@ -2698,7 +2729,7 @@ export class TacticalHUD {
     );
     this.buyMenuEl.querySelectorAll('[data-buy-gear]').forEach((el) =>
       el.addEventListener('click', () => {
-        const g = (el as HTMLElement).dataset.buyGear as 'armor' | 'flashbang' | 'smoke' | 'c4';
+        const g = (el as HTMLElement).dataset.buyGear as 'armor' | 'flashbang' | 'smoke' | 'c4' | 'drone';
         this.callbacks.onBuyGear(g);
         this.lastBuyMenuSig = '';
       })
@@ -3133,7 +3164,13 @@ export class TacticalHUD {
                           return `
                           <tr class="sb-row ${isSel ? 'selected' : ''} ${isCurrent ? 'current' : ''}" data-room-row="${r.id}">
                             <td>${r.isOfficial ? '<span class="sb-tag-off">OFF</span>' : '<span class="sb-tag-usr">USR</span>'}</td>
-                            <td class="sb-srv-name">${r.name} <span class="sb-host-sub">by ${r.hostName}</span></td>
+                            <td class="sb-srv-name">
+                              ${r.name}
+                              <span class="sb-host-sub">by ${r.hostName}</span>
+                              <span class="badge ${r.autoBalanceTeams === false ? 'badge-calm' : 'fac-order'}" style="margin-left:5px;font-size:8.5px;padding:1px 4px;">
+                                ${r.autoBalanceTeams === false ? 'FREE TEAMS' : 'BALANCED'}
+                              </span>
+                            </td>
                             <td>${r.scenarioName}</td>
                             <td>#${r.mapSeed} <span class="sb-host-sub">${r.mapName.split('//')[1]?.trim() ?? ''}</span></td>
                             <td>${r.squadsPerFaction}v${r.squadsPerFaction}</td>
@@ -3197,6 +3234,12 @@ export class TacticalHUD {
                   ).join('')}
                   <option value="random">RANDOMIZE LOCATION &amp; SEED</option>
                 </select>
+              </div>
+              <div class="sb-field" style="justify-content:flex-end;">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:11px;color:#e2e8f0;padding:6px 0;">
+                  <input type="checkbox" id="host-auto-balance" checked style="width:15px;height:15px;accent-color:#38bdf8;" />
+                  <span>AUTO-BALANCE TEAMS (Prevents Team Stacking)</span>
+                </label>
               </div>
             </div>
             <div class="sb-host-actions">
@@ -3395,6 +3438,9 @@ export class TacticalHUD {
         seedRaw === 'random'
           ? MAP_CATALOG[Math.floor(Math.random() * MAP_CATALOG.length)].seed
           : Number(seedRaw) || 404;
+      const autoBalanceTeams =
+        (this.serverBrowserEl.querySelector('#host-auto-balance') as HTMLInputElement | null)
+          ?.checked ?? true;
 
       this.callbacks.onHostServer({
         name,
@@ -3402,6 +3448,7 @@ export class TacticalHUD {
         scenarioId,
         squadsPerFaction,
         mapSeed,
+        autoBalanceTeams,
       });
       this.browserTab = 'servers';
       this.callbacks.onToggleServerBrowser();

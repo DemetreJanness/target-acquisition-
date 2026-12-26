@@ -21,6 +21,19 @@ export class CameraController {
   private currentEyeY = 1.56;
   private currentRoll = 0;
   private currentLean = 0;
+  private lastDroneYaw = 0;
+  private droneRoll = 0;
+
+  // 1.4s Cinematic Deploy Dive-In Zoom (Top-Down -> FPS eye swoop)
+  private deployDiveActive = false;
+  private deployDiveElapsed = 0;
+  private readonly deployDiveDuration = 1.4;
+  private readonly deployDiveStartPos = new THREE.Vector3();
+  private readonly deployDiveStartQuat = new THREE.Quaternion();
+  private deployDiveStartFov = 60;
+  private readonly deployDiveTargetPos = new THREE.Vector3();
+  private readonly deployDiveTargetQuat = new THREE.Quaternion();
+  private readonly deployDiveTargetEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 
   // Dynamic Driver chase/cockpit cam smooth follow, slow-mo cinematic orbit & capped FOV state
   private chaseCamInitialized = false;
@@ -374,6 +387,7 @@ export class CameraController {
 
   public setMode(nextMode: CameraMode, snapshot: MatchSnapshot): void {
     this.mode = nextMode;
+    this.deployDiveActive = false;
     this.chaseCamInitialized = false;
     this.chaseShakeSmooth = 0;
     this.camera.up.set(0, 1, 0);
@@ -403,10 +417,24 @@ export class CameraController {
   public setBaseFov(fov: number): void {
     const clamped = Math.max(65, Math.min(100, Number.isFinite(fov) ? fov : 74));
     this.baseFov = clamped;
-    if (this.mode === 'fps') {
+    if (this.mode === 'fps' && !this.deployDiveActive) {
       this.camera.fov = clamped;
       this.camera.updateProjectionMatrix();
     }
+  }
+
+  /**
+   * Smooth 1.4s cinematic dive-in zoom from Top-Down Planning straight into FPS Commander eye view.
+   */
+  public beginDeployDiveToFps(): void {
+    if (this.mode !== 'topdown') return;
+    this.deployDiveStartPos.copy(this.camera.position);
+    this.deployDiveStartQuat.copy(this.camera.quaternion);
+    this.deployDiveStartFov = this.camera.fov;
+    this.deployDiveElapsed = 0;
+    this.deployDiveActive = true;
+    this.mode = 'fps';
+    this.weaponRig.visible = false;
   }
 
   public panTopDown(dx: number, dz: number, dt: number): void {
@@ -433,6 +461,7 @@ export class CameraController {
     // 1. Final Kill Slow-Mo Replay Cam (3.6s dramatic tracking sweep + telephoto orbit on round end!)
     const replay = snapshot.finalKillReplay;
     if (replay?.active && replay.timer > 0) {
+      this.deployDiveActive = false;
       this.weaponRig.visible = false;
       this.cockpitRig.visible = false;
       if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
@@ -473,26 +502,33 @@ export class CameraController {
       return;
     }
 
-    // 2. Live Planning-Phase Recon Camera (Rats: Ground-Level Recon Drone | Enforcers: Live Building CCTV!)
+    // 2. Live Recon Camera (Planning or Buyable Live Recon Drone | Enforcer CCTV!)
     const recon = snapshot.reconState;
-    if (recon?.active && snapshot.phase === 'planning') {
+    if (recon?.active) {
+      this.deployDiveActive = false;
       this.weaponRig.visible = false;
       this.cockpitRig.visible = false;
       if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
       this.camera.up.set(0, 1, 0);
 
       if (recon.mode === 'drone') {
-        const targetFov = 78;
+        const targetFov = 94;
         if (Math.abs(this.camera.fov - targetFov) > 0.1) {
           this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, safeDt * 12);
           this.camera.updateProjectionMatrix();
         }
         const dp = recon.dronePos;
-        this.camera.position.set(dp.x, 0.35, dp.z);
+        const dronePitch = recon.dronePitch ?? -0.06;
+        let yawDelta = recon.droneYaw - this.lastDroneYaw;
+        while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+        while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+        this.lastDroneYaw = recon.droneYaw;
+        const targetBank = Math.max(-0.14, Math.min(0.14, (yawDelta / safeDt) * 0.045));
+        this.droneRoll += (targetBank - this.droneRoll) * Math.min(1, safeDt * 10);
+
+        this.camera.position.set(dp.x, Math.max(0.35, dp.y), dp.z);
         this.camera.rotation.order = 'YXZ';
-        this.camera.rotation.y = recon.droneYaw;
-        this.camera.rotation.x = -0.04;
-        this.camera.rotation.z = 0;
+        this.camera.rotation.set(dronePitch, recon.droneYaw, this.droneRoll);
         return;
       }
 
@@ -528,6 +564,7 @@ export class CameraController {
       : undefined;
 
     if (chaseVan) {
+      this.deployDiveActive = false;
       if (this.weaponFlashlight) this.weaponFlashlight.visible = false;
       if (this.mode === 'topdown') {
         this.chaseCamInitialized = false;
@@ -809,6 +846,29 @@ export class CameraController {
 
     if (!cmd) return;
     this.setActiveWeaponModel(cmd.weaponId);
+
+    // 1.4s Cinematic Deploy Dive-In Swoop from Top-Down -> FPS Commander eyes
+    if (this.deployDiveActive) {
+      this.deployDiveElapsed += safeDt;
+      const t = Math.min(1, this.deployDiveElapsed / this.deployDiveDuration);
+      const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      const eyeY = cmd.position.y + (cmd.crouching ? 1.0 : 1.56);
+      this.deployDiveTargetPos.set(cmd.position.x, eyeY, cmd.position.z);
+      this.deployDiveTargetEuler.set(cmd.pitch, cmd.yaw, 0, 'YXZ');
+      this.deployDiveTargetQuat.setFromEuler(this.deployDiveTargetEuler);
+
+      this.camera.position.lerpVectors(this.deployDiveStartPos, this.deployDiveTargetPos, ease);
+      this.camera.quaternion.slerpQuaternions(this.deployDiveStartQuat, this.deployDiveTargetQuat, ease);
+      this.camera.fov = this.deployDiveStartFov + (this.baseFov - this.deployDiveStartFov) * ease;
+      this.camera.updateProjectionMatrix();
+
+      this.weaponRig.visible = t > 0.85 && cmd.alive;
+      if (t >= 1) {
+        this.deployDiveActive = false;
+        this.currentEyeY = eyeY;
+      }
+      return;
+    }
 
     // Right-Click ADS / Tactical Zoom (74° -> 46° standard, 74° -> 22° AWP Marksman scope!)
     const rawAds = Number.isFinite(snapshot.playerAdsBlend)

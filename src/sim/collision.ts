@@ -470,6 +470,7 @@ export function hasLineOfSight(
     if (t !== null) return false;
   }
   for (let i = 0; i < doors.length; i++) {
+    if (doors[i].doorMaterial === 'glass') continue;
     const da = getDoorAABB(doors[i]);
     if (!da) continue;
     const t = raycastAABB(from, dir, da, maxD);

@@ -44,6 +44,9 @@ export type KeyAction =
 export type KeyBindings = Record<KeyAction, string>;
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
+export type DisplayMode = 'windowed' | 'fullscreen';
+export type ShadowQuality = 'off' | 'medium' | 'high';
+export type AntiAliasingMode = 'off' | 'fxaa' | 'smaa';
 
 export type CrosshairColor = '#22c55e' | '#38bdf8' | '#facc15' | '#ffffff' | '#f43f5e';
 
@@ -68,6 +71,13 @@ export interface GameSettings {
   fov: number;
   masterVolume: number;
   graphicsQuality: GraphicsQuality;
+  displayMode: DisplayMode;
+  resolutionScale: number; // 0.5 .. 1.5
+  shadowQuality: ShadowQuality;
+  bloomEnabled: boolean;
+  volumetricsEnabled: boolean;
+  antiAliasing: AntiAliasingMode;
+  brightness: number; // 0.75 .. 1.4
   crosshairColor: string;
   showMinimap: boolean;
 }
@@ -166,6 +176,13 @@ export const DEFAULT_SETTINGS: GameSettings = {
   fov: 74,
   masterVolume: 0.8,
   graphicsQuality: 'medium',
+  displayMode: 'windowed',
+  resolutionScale: 1.0,
+  shadowQuality: 'medium',
+  bloomEnabled: true,
+  volumetricsEnabled: true,
+  antiAliasing: 'fxaa',
+  brightness: 1.05,
   crosshairColor: '#22c55e',
   showMinimap: true,
 };
@@ -221,6 +238,27 @@ function normalizeSettings(raw: Partial<GameSettings> | null | undefined): GameS
     raw.graphicsQuality === 'high'
   ) {
     base.graphicsQuality = raw.graphicsQuality;
+  }
+  if (raw.displayMode === 'windowed' || raw.displayMode === 'fullscreen') {
+    base.displayMode = raw.displayMode;
+  }
+  if (typeof raw.resolutionScale === 'number' && Number.isFinite(raw.resolutionScale)) {
+    base.resolutionScale = Math.round(clamp(raw.resolutionScale, 0.5, 1.5) * 100) / 100;
+  }
+  if (raw.shadowQuality === 'off' || raw.shadowQuality === 'medium' || raw.shadowQuality === 'high') {
+    base.shadowQuality = raw.shadowQuality;
+  }
+  if (typeof raw.bloomEnabled === 'boolean') {
+    base.bloomEnabled = raw.bloomEnabled;
+  }
+  if (typeof raw.volumetricsEnabled === 'boolean') {
+    base.volumetricsEnabled = raw.volumetricsEnabled;
+  }
+  if (raw.antiAliasing === 'off' || raw.antiAliasing === 'fxaa' || raw.antiAliasing === 'smaa') {
+    base.antiAliasing = raw.antiAliasing;
+  }
+  if (typeof raw.brightness === 'number' && Number.isFinite(raw.brightness)) {
+    base.brightness = Math.round(clamp(raw.brightness, 0.75, 1.4) * 100) / 100;
   }
   if (typeof raw.crosshairColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.crosshairColor)) {
     base.crosshairColor = raw.crosshairColor.toLowerCase();

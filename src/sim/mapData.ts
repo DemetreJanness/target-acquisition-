@@ -102,7 +102,8 @@ function makeDoor(
   width: number,
   axis: 'horizontal' | 'vertical',
   swingDir: 1 | -1,
-  isExterior: boolean
+  isExterior: boolean,
+  doorMaterial?: 'glass' | 'wood' | 'metal'
 ): Omit<DoorState, 'isOpen' | 'openFraction' | 'breached'> {
   const half = width / 2;
   const hingePos: Vec2 =
@@ -158,6 +159,18 @@ function makeDoor(
           ] as [Vec2, Vec2],
         };
 
+  const resolvedMaterial: 'glass' | 'wood' | 'metal' =
+    doorMaterial ??
+    (isExterior && (id === 'door_main' || id === 'door_main_e')
+      ? 'glass'
+      : id.includes('vault') ||
+          id.includes('sec') ||
+          id.includes('rear') ||
+          id.includes('side') ||
+          /VAULT|SECURITY|REAR|SERVICE|EXIT|HATCH|LOCK|ARMORY|SERVER/i.test(label)
+        ? 'metal'
+        : 'wood');
+
   return {
     id,
     label,
@@ -169,6 +182,8 @@ function makeDoor(
     axis,
     swingDir,
     isExterior,
+    doorMaterial: resolvedMaterial,
+    hp: resolvedMaterial === 'glass' ? 25 : undefined,
     stackAnchors,
   };
 }
@@ -234,16 +249,33 @@ export const CQB_MAP: MapData = {
     perimeter('perim_alley_w', 3.6, -20.0, 4.0, -11.0),
 
     // ================= EXTERIOR BUILDING SHELL (30m x 22m) =================
-    // South wall (Z = 11) with Main Entry gap X [-1.2, 1.2] (2.4m double-wide)
-    wall('ext_s_left', -15.0, 11.0 - WT / 2, -1.2, 11.0 + WT / 2),
-    wall('ext_s_right', 1.2, 11.0 - WT / 2, 15.0, 11.0 + WT / 2),
+    // South wall (Z = 11) with Main Entry gap X [-1.2, 1.2] + 2 real 2.6m exterior glass windows
+    wall('ext_s_left_w', -15.0, 11.0 - WT / 2, -9.4, 11.0 + WT / 2),
+    halfWall('ext_s_win_w_sill', -9.4, 11.0 - WT / 2, -6.8, 11.0 + WT / 2, 0.9),
+    { ...wall('ext_s_win_w_hdr', -9.4, 11.0 - WT / 2, -6.8, 11.0 + WT / 2), minY: 2.5 },
+    glassPanel('ext_s_win_w_glass', -9.4, 11.0 - 0.08, -6.8, 11.0 + 0.08, 0.9, 2.5),
+    wall('ext_s_left_e', -6.8, 11.0 - WT / 2, -1.2, 11.0 + WT / 2),
 
-    // West wall (X = -15) with Side Service Door gap Z [-1.8, -0.2] (1.6m)
+    wall('ext_s_right_w', 1.2, 11.0 - WT / 2, 6.8, 11.0 + WT / 2),
+    halfWall('ext_s_win_e_sill', 6.8, 11.0 - WT / 2, 9.4, 11.0 + WT / 2, 0.9),
+    { ...wall('ext_s_win_e_hdr', 6.8, 11.0 - WT / 2, 9.4, 11.0 + WT / 2), minY: 2.5 },
+    glassPanel('ext_s_win_e_glass', 6.8, 11.0 - 0.08, 9.4, 11.0 + 0.08, 0.9, 2.5),
+    wall('ext_s_right_e', 9.4, 11.0 - WT / 2, 15.0, 11.0 + WT / 2),
+
+    // West wall (X = -15) with Side Service Door gap Z [-1.8, -0.2] + 2.6m exterior glass window
     wall('ext_w_north', -15.0 - WT / 2, -11.0, -15.0 + WT / 2, -1.8),
-    wall('ext_w_south', -15.0 - WT / 2, -0.2, -15.0 + WT / 2, 11.0),
+    wall('ext_w_south_n', -15.0 - WT / 2, -0.2, -15.0 + WT / 2, 4.1),
+    halfWall('ext_w_win_sill', -15.0 - WT / 2, 4.1, -15.0 + WT / 2, 6.7, 0.9),
+    { ...wall('ext_w_win_hdr', -15.0 - WT / 2, 4.1, -15.0 + WT / 2, 6.7), minY: 2.5 },
+    glassPanel('ext_w_win_glass', -15.0 - 0.08, 4.1, -15.0 + 0.08, 6.7, 0.9, 2.5),
+    wall('ext_w_south_s', -15.0 - WT / 2, 6.7, -15.0 + WT / 2, 11.0),
 
-    // East wall (X = 15) solid
-    wall('ext_e', 15.0 - WT / 2, -11.0, 15.0 + WT / 2, 11.0),
+    // East wall (X = 15) with 2.6m exterior glass window at Z [4.1, 6.7]
+    wall('ext_e_north', 15.0 - WT / 2, -11.0, 15.0 + WT / 2, 4.1),
+    halfWall('ext_e_win_sill', 15.0 - WT / 2, 4.1, 15.0 + WT / 2, 6.7, 0.9),
+    { ...wall('ext_e_win_hdr', 15.0 - WT / 2, 4.1, 15.0 + WT / 2, 6.7), minY: 2.5 },
+    glassPanel('ext_e_win_glass', 15.0 - 0.08, 4.1, 15.0 + 0.08, 6.7, 0.9, 2.5),
+    wall('ext_e_south', 15.0 - WT / 2, 6.7, 15.0 + WT / 2, 11.0),
 
     // North wall (Z = -11) with Rear Exit Door gap X [9.2, 10.8] (1.6m)
     wall('ext_n_left', -15.0, -11.0 - WT / 2, 9.2, -11.0 + WT / 2),

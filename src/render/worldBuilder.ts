@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { DoorState, MapData, MatchSnapshot } from '../sim/types';
+import { getHighwayCenterX, getHighwayTangentYaw, HIGHWAY_HALF_WIDTH } from '../sim/vehicles';
 import {
   resolveAtmospherePreset,
   type AtmospherePreset,
@@ -699,9 +700,9 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     exteriorFillLights.push(pl);
   }
 
-  // 0. Outer City Pursuit Street Loop (textured asphalt slab + lane lines + 4-Act Highway!)
+  // 0. Outer City Pursuit Street Loop (textured asphalt slab + curved 6-lane interstate + 4-Act Highway!)
   const rb = map.roadBounds;
-  const roadW = rb.maxX - rb.minX;
+  const roadW = Math.max(rb.maxX - rb.minX, 92);
   const roadD = rb.maxZ - rb.minZ;
   asphaltTex.repeat.set(roadW / 18, roadD / 18);
 
@@ -719,28 +720,58 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   asphaltPlane.receiveShadow = true;
   root.add(asphaltPlane);
 
-  // Dashed highway lane markings stretching along the 850m NFS pursuit highway
+  // Curved 6-lane dashed highway markings stretching along the 850m sweeping interstate
   const laneYellowMat = trackMat(
     new THREE.LineDashedMaterial({ color: 0xeab308, dashSize: 4.0, gapSize: 2.0 })
   );
   const laneWhiteMat = trackMat(
     new THREE.LineDashedMaterial({ color: 0x94a3b8, dashSize: 3.0, gapSize: 4.5 })
   );
-  const makeLaneLine = (x: number, mat: THREE.LineDashedMaterial) => {
-    const geo = trackGeo(
-      new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(x, 0.018, 30),
-        new THREE.Vector3(x, 0.018, -860),
-      ])
-    );
+  const makeLaneLine = (offsetX: number, mat: THREE.LineDashedMaterial) => {
+    const pts: THREE.Vector3[] = [];
+    for (let z = 30; z >= -860; z -= 10) {
+      pts.push(new THREE.Vector3(getHighwayCenterX(z) + offsetX, 0.018, z));
+    }
+    const geo = trackGeo(new THREE.BufferGeometry().setFromPoints(pts));
     const ln = new THREE.Line(geo, mat);
     ln.computeLineDistances();
     root.add(ln);
   };
   makeLaneLine(-0.25, laneYellowMat);
   makeLaneLine(0.25, laneYellowMat);
-  makeLaneLine(-11.0, laneWhiteMat);
-  makeLaneLine(11.0, laneWhiteMat);
+  makeLaneLine(-8.0, laneWhiteMat);
+  makeLaneLine(8.0, laneWhiteMat);
+  makeLaneLine(-16.0, laneWhiteMat);
+  makeLaneLine(16.0, laneWhiteMat);
+
+  // Sweeping curved highway side guardrails along `getHighwayCenterX(z) ± HIGHWAY_HALF_WIDTH`
+  const guardrailMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.62, metalness: 0.35 })
+  );
+  const railStep = 14;
+  for (let z = -44; z >= -848; z -= railStep) {
+    const zNext = z - railStep;
+    const x0 = getHighwayCenterX(z);
+    const x1 = getHighwayCenterX(zNext);
+    const midX = (x0 + x1) * 0.5;
+    const midZ = (z + zNext) * 0.5;
+    const segLen = Math.hypot(x1 - x0, railStep) + 0.35;
+    const yaw = Math.atan2(x1 - x0, -railStep);
+    for (const side of [-1, 1]) {
+      const rail = addScaledBox(
+        root,
+        0.55,
+        1.05,
+        segLen,
+        midX + side * (HIGHWAY_HALF_WIDTH + 0.4),
+        0.52,
+        midZ,
+        guardrailMat,
+        { edges: null, cast: false }
+      );
+      rail.rotation.y = -yaw;
+    }
+  }
 
   // ==================== 4-ACT HOT PURSUIT HIGHWAY ENVIRONMENT ====================
   // Synced cleanly with `vehicles.ts` roadSegments:
@@ -834,11 +865,12 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     return citySeed / 4294967296;
   };
   for (let z = -38; z >= -214; z -= 24) {
+    const roadCx = getHighwayCenterX(z);
     for (const side of [-1, 1]) {
       const bw = 9 + cityRand() * 7;
       const bd = 14 + cityRand() * 7;
       const bh = 12 + cityRand() * 22;
-      const bx = side * (29.5 + bw * 0.5);
+      const bx = roadCx + side * (HIGHWAY_HALF_WIDTH + 6.5 + bw * 0.5);
       addScaledBox(root, bw, bh, bd, bx, bh * 0.5, z, skylineBodyMat, {
         edges: null,
         cast: false,
@@ -859,38 +891,41 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
     if (Math.abs(z) % 48 === 38 || Math.abs(z) % 48 === 14) {
-      addStreetLamp(root, -21.8, z, 1, 0, 5.8);
-      addStreetLamp(root, 21.8, z, -1, 0, 5.8);
+      addStreetLamp(root, roadCx - (HIGHWAY_HALF_WIDTH + 0.6), z, 1, 0, 5.8);
+      addStreetLamp(root, roadCx + (HIGHWAY_HALF_WIDTH + 0.6), z, -1, 0, 5.8);
     }
   }
 
   // ACT 2 — HIGHWAY (-220 to -460): Steel gantries, illuminated green highway signboards & reflective road markers
+  const hwEdge = HIGHWAY_HALF_WIDTH + 1.2;
   for (let z = -245; z >= -445; z -= 65) {
-    addScaledBox(root, 1.3, 8.6, 1.4, -22.8, 4.3, z, archMat);
-    addScaledBox(root, 1.3, 8.6, 1.4, 22.8, 4.3, z, archMat);
-    addScaledBox(root, 47.0, 1.15, 1.4, 0, 8.5, z, archMat);
+    const roadCx = getHighwayCenterX(z);
+    addScaledBox(root, 1.3, 8.6, 1.4, roadCx - hwEdge, 4.3, z, archMat);
+    addScaledBox(root, 1.3, 8.6, 1.4, roadCx + hwEdge, 4.3, z, archMat);
+    addScaledBox(root, hwEdge * 2 + 1.4, 1.15, 1.4, roadCx, 8.5, z, archMat);
     // Illuminated highway signboard + under-arch LED speed strips
-    addScaledBox(root, 14.5, 2.2, 0.28, 0, 7.75, z + 0.82, archSignMat, {
+    addScaledBox(root, 14.5, 2.2, 0.28, roadCx, 7.75, z + 0.82, archSignMat, {
       edges: null,
       cast: false,
     });
-    addScaledBox(root, 13.0, 0.14, 0.16, -14.2, 7.82, z + 0.74, archStripMat, {
+    addScaledBox(root, 13.0, 0.14, 0.16, roadCx - 15.2, 7.82, z + 0.74, archStripMat, {
       edges: null,
       cast: false,
     });
-    addScaledBox(root, 13.0, 0.14, 0.16, 14.2, 7.82, z + 0.74, archStripMat, {
+    addScaledBox(root, 13.0, 0.14, 0.16, roadCx + 15.2, 7.82, z + 0.74, archStripMat, {
       edges: null,
       cast: false,
     });
   }
   // Reflective amber highway cat's-eye marker posts along barriers
   for (let z = -224; z >= -456; z -= 16) {
-    addScaledBox(root, 0.18, 0.45, 0.18, -22.2, 2.95, z, roadMarkerMat, {
+    const roadCx = getHighwayCenterX(z);
+    addScaledBox(root, 0.18, 0.45, 0.18, roadCx - (HIGHWAY_HALF_WIDTH + 0.4), 1.35, z, roadMarkerMat, {
       edges: null,
       cast: false,
       receive: false,
     });
-    addScaledBox(root, 0.18, 0.45, 0.18, 22.2, 2.95, z, roadMarkerMat, {
+    addScaledBox(root, 0.18, 0.45, 0.18, roadCx + (HIGHWAY_HALF_WIDTH + 0.4), 1.35, z, roadMarkerMat, {
       edges: null,
       cast: false,
       receive: false,
@@ -899,51 +934,54 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
   // ACT 3 — TUNNEL (-460 to -680): Concrete tunnel ribs + rhythmic glowing sodium tunnel light strips
   for (let z = -464; z >= -676; z -= 18) {
+    const roadCx = getHighwayCenterX(z);
     const isPortal = z === -464 || z <= -662;
     const ribDepth = isPortal ? 3.2 : 1.5;
+    const tunEdge = HIGHWAY_HALF_WIDTH + 1.4;
     // Heavy side tunnel walls + angled haunches + overhead roof rib
-    addScaledBox(root, 2.0, 9.2, ribDepth, -22.4, 4.6, z, tunnelConcreteMat, {
+    addScaledBox(root, 2.0, 9.2, ribDepth, roadCx - tunEdge, 4.6, z, tunnelConcreteMat, {
       edges: null,
       cast: false,
     });
-    addScaledBox(root, 2.0, 9.2, ribDepth, 22.4, 4.6, z, tunnelConcreteMat, {
+    addScaledBox(root, 2.0, 9.2, ribDepth, roadCx + tunEdge, 4.6, z, tunnelConcreteMat, {
       edges: null,
       cast: false,
     });
-    addScaledBox(root, 46.8, 1.5, ribDepth, 0, 9.4, z, tunnelConcreteMat, {
+    addScaledBox(root, tunEdge * 2 + 2.0, 1.5, ribDepth, roadCx, 9.4, z, tunnelConcreteMat, {
       edges: null,
       cast: false,
     });
     // Longitudinal roof side-slats framing the tunnel ceiling (leaves narrow center gap for Top-Down readability)
     if (z > -668) {
-      addScaledBox(root, 11.0, 0.5, 16.5, -16.5, 9.4, z - 9, tunnelConcreteMat, {
+      const midCx = getHighwayCenterX(z - 9);
+      addScaledBox(root, 12.0, 0.5, 16.5, midCx - 18.0, 9.4, z - 9, tunnelConcreteMat, {
         edges: null,
         cast: false,
         receive: false,
       });
-      addScaledBox(root, 11.0, 0.5, 16.5, 16.5, 9.4, z - 9, tunnelConcreteMat, {
+      addScaledBox(root, 12.0, 0.5, 16.5, midCx + 18.0, 9.4, z - 9, tunnelConcreteMat, {
         edges: null,
         cast: false,
         receive: false,
       });
     }
     // Rhythmic glowing warm sodium overhead tunnel light strips & curb markers
-    addScaledBox(root, 6.2, 0.18, 0.42, -9.5, 8.55, z, sodiumLightMat, {
+    addScaledBox(root, 6.2, 0.18, 0.42, roadCx - 10.5, 8.55, z, sodiumLightMat, {
       edges: null,
       cast: false,
       receive: false,
     });
-    addScaledBox(root, 6.2, 0.18, 0.42, 9.5, 8.55, z, sodiumLightMat, {
+    addScaledBox(root, 6.2, 0.18, 0.42, roadCx + 10.5, 8.55, z, sodiumLightMat, {
       edges: null,
       cast: false,
       receive: false,
     });
-    addScaledBox(root, 0.22, 0.22, 4.2, -21.2, 1.45, z, sodiumLightMat, {
+    addScaledBox(root, 0.22, 0.22, 4.2, roadCx - (HIGHWAY_HALF_WIDTH + 0.2), 1.45, z, sodiumLightMat, {
       edges: null,
       cast: false,
       receive: false,
     });
-    addScaledBox(root, 0.22, 0.22, 4.2, 21.2, 1.45, z, sodiumLightMat, {
+    addScaledBox(root, 0.22, 0.22, 4.2, roadCx + (HIGHWAY_HALF_WIDTH + 0.2), 1.45, z, sodiumLightMat, {
       edges: null,
       cast: false,
       receive: false,
@@ -953,26 +991,28 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
   // ACT 4 — BRIDGE FINALE (-680 to -858): Twin suspension bridge towers + angled cable stays + lit rails
   const bridgeTowerZs = [-724, -804];
   for (const tz of bridgeTowerZs) {
+    const roadCx = getHighwayCenterX(tz);
+    const brEdge = HIGHWAY_HALF_WIDTH + 2.0;
     const towerH = 38;
     // Left & right monumental bridge pylons
-    addScaledBox(root, 2.4, towerH, 2.8, -23.6, towerH * 0.5, tz, bridgeTowerMat, {
+    addScaledBox(root, 2.4, towerH, 2.8, roadCx - brEdge, towerH * 0.5, tz, bridgeTowerMat, {
       edges: null,
       cast: false,
     });
-    addScaledBox(root, 2.4, towerH, 2.8, 23.6, towerH * 0.5, tz, bridgeTowerMat, {
+    addScaledBox(root, 2.4, towerH, 2.8, roadCx + brEdge, towerH * 0.5, tz, bridgeTowerMat, {
       edges: null,
       cast: false,
     });
     // Cross-bracing portal beams high above the highway
-    addScaledBox(root, 49.6, 2.2, 2.2, 0, 15.5, tz, bridgeTowerMat, { edges: null, cast: false });
-    addScaledBox(root, 49.6, 2.4, 2.2, 0, 29.0, tz, bridgeTowerMat, { edges: null, cast: false });
+    addScaledBox(root, brEdge * 2 + 2.4, 2.2, 2.2, roadCx, 15.5, tz, bridgeTowerMat, { edges: null, cast: false });
+    addScaledBox(root, brEdge * 2 + 2.4, 2.4, 2.2, roadCx, 29.0, tz, bridgeTowerMat, { edges: null, cast: false });
     // Glowing aviation beacons atop each tower
-    addScaledBox(root, 1.1, 0.75, 1.1, -23.6, towerH + 0.4, tz, bridgeBeaconMat, {
+    addScaledBox(root, 1.1, 0.75, 1.1, roadCx - brEdge, towerH + 0.4, tz, bridgeBeaconMat, {
       edges: null,
       cast: false,
       receive: false,
     });
-    addScaledBox(root, 1.1, 0.75, 1.1, 23.6, towerH + 0.4, tz, bridgeBeaconMat, {
+    addScaledBox(root, 1.1, 0.75, 1.1, roadCx + brEdge, towerH + 0.4, tz, bridgeBeaconMat, {
       edges: null,
       cast: false,
       receive: false,
@@ -980,7 +1020,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
 
     // Angled steel cable stays fanning from each pylon down to the bridge deck flanks
     for (const side of [-1, 1]) {
-      const anchorX = side * 23.2;
+      const anchorX = roadCx + side * (brEdge - 0.4);
       for (const dz of [-34, -22, -12, 12, 22, 34]) {
         const topY = towerH - 2.0 - Math.abs(dz) * 0.14;
         const botY = 2.6;
@@ -1105,6 +1145,48 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     })
   );
 
+  // Interactive Security Breaker Box (`snapshot.breakerBox`: amber/yellow status LED -> dark + sparks when disabled!)
+  const breakerGroup = new THREE.Group();
+  breakerGroup.visible = false;
+  const breakerBodyMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.62 })
+  );
+  const breakerLedMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 2.3,
+      roughness: 0.15,
+    })
+  );
+  const breakerSparkMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    })
+  );
+  addScaledBox(breakerGroup, 0.5, 0.66, 0.24, 0, 0, 0, breakerBodyMat);
+  addScaledBox(breakerGroup, 0.38, 0.12, 0.27, 0, 0.18, 0, breakerLedMat, {
+    edges: null,
+    cast: false,
+  });
+  addScaledBox(breakerGroup, 0.16, 0.16, 0.28, 0, -0.08, 0, breakerLedMat, {
+    edges: null,
+    cast: false,
+  });
+  const breakerSparks: THREE.Mesh[] = [];
+  for (let i = 0; i < 3; i++) {
+    const sp = new THREE.Mesh(unitBoxGeo, breakerSparkMat);
+    sp.scale.set(0.06, 0.06, 0.06);
+    sp.visible = false;
+    breakerGroup.add(sp);
+    breakerSparks.push(sp);
+  }
+  defenseGroup.add(breakerGroup);
+
   // Highway roadblocks & orange barricades with coping trim
   const roadBlockMat = trackMat(
     new THREE.MeshStandardMaterial({
@@ -1222,6 +1304,28 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       emissive: 0xf97316,
       emissiveIntensity: 1.75,
       roughness: 0.25,
+    })
+  );
+
+  // Glowing Cyan Chevron Nitro Boost Strips (`snapshot.chase.boostPads`)
+  const boostPadGroup = new THREE.Group();
+  root.add(boostPadGroup);
+  const boostPadMeshes = new Map<string, THREE.Group>();
+  const boostPadBaseMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      emissive: 0x0891b2,
+      emissiveIntensity: 0.55,
+      roughness: 0.35,
+      metalness: 0.5,
+    })
+  );
+  const boostPadChevronMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x67e8f9,
+      emissive: 0x22d3ee,
+      emissiveIntensity: 2.3,
+      roughness: 0.15,
     })
   );
 
@@ -1693,6 +1797,7 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     const winSlot = (span - 0.5) / winCount;
     const winSpan = Math.min(1.35, winSlot * 0.58);
 
+    const hasRealExteriorGlass = map.colliders.some((c) => c.kind === 'glass');
     if (isHorizontal) {
       const faceZ = cz + outwardSign * (d / 2 + 0.025);
       addScaledBox(root, stripLen, 0.075, 0.05, cx, stripY, faceZ, extLightStripMat, {
@@ -1700,24 +1805,26 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         cast: false,
         receive: false,
       });
-      for (let i = 0; i < winCount; i++) {
-        const wx = cx - (span - 0.5) / 2 + winSlot * (i + 0.5);
-        addScaledBox(root, winSpan + 0.14, 0.88, 0.06, wx, winY, faceZ, windowFrameMat, {
-          edges: null,
-          cast: false,
-          receive: false,
-        });
-        addScaledBox(
-          root,
-          winSpan,
-          0.72,
-          0.04,
-          wx,
-          winY,
-          faceZ + outwardSign * 0.02,
-          windowGlassMat,
-          { edges: null, cast: false, receive: false }
-        );
+      if (!hasRealExteriorGlass) {
+        for (let i = 0; i < winCount; i++) {
+          const wx = cx - (span - 0.5) / 2 + winSlot * (i + 0.5);
+          addScaledBox(root, winSpan + 0.14, 0.88, 0.06, wx, winY, faceZ, windowFrameMat, {
+            edges: null,
+            cast: false,
+            receive: false,
+          });
+          addScaledBox(
+            root,
+            winSpan,
+            0.72,
+            0.04,
+            wx,
+            winY,
+            faceZ + outwardSign * 0.02,
+            windowGlassMat,
+            { edges: null, cast: false, receive: false }
+          );
+        }
       }
     } else {
       const faceX = cx + outwardSign * (w / 2 + 0.025);
@@ -1726,24 +1833,26 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         cast: false,
         receive: false,
       });
-      for (let i = 0; i < winCount; i++) {
-        const wz = cz - (span - 0.5) / 2 + winSlot * (i + 0.5);
-        addScaledBox(root, 0.06, 0.88, winSpan + 0.14, faceX, winY, wz, windowFrameMat, {
-          edges: null,
-          cast: false,
-          receive: false,
-        });
-        addScaledBox(
-          root,
-          0.04,
-          0.72,
-          winSpan,
-          faceX + outwardSign * 0.02,
-          winY,
-          wz,
-          windowGlassMat,
-          { edges: null, cast: false, receive: false }
-        );
+      if (!hasRealExteriorGlass) {
+        for (let i = 0; i < winCount; i++) {
+          const wz = cz - (span - 0.5) / 2 + winSlot * (i + 0.5);
+          addScaledBox(root, 0.06, 0.88, winSpan + 0.14, faceX, winY, wz, windowFrameMat, {
+            edges: null,
+            cast: false,
+            receive: false,
+          });
+          addScaledBox(
+            root,
+            0.04,
+            0.72,
+            winSpan,
+            faceX + outwardSign * 0.02,
+            winY,
+            wz,
+            windowGlassMat,
+            { edges: null, cast: false, receive: false }
+          );
+        }
       }
     }
   };
@@ -2025,16 +2134,49 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     new THREE.MeshBasicMaterial({ color: 0xe0f2fe, side: THREE.DoubleSide })
   );
 
+  const doorGlassBaseMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      color: 0xbfe9ff,
+      emissive: 0x0c4a6e,
+      emissiveIntensity: 0.18,
+      roughness: 0.08,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.44,
+      clearcoat: 1.0,
+    })
+  );
+  const doorWoodBaseMat = doorBaseMat;
+  const doorMetalBaseMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.36, metalness: 0.72 })
+  );
+  const doorBreachBarMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      emissive: 0xea580c,
+      emissiveIntensity: 0.85,
+      roughness: 0.3,
+      metalness: 0.4,
+    })
+  );
+
   for (const d of map.doors) {
+    const doorMatType = (d as DoorState & { doorMaterial?: 'glass' | 'wood' | 'metal' }).doorMaterial ?? 'wood';
     const pivot = new THREE.Group();
     pivot.position.set(d.hingePos.x, 0, d.hingePos.z);
 
     const pw = d.axis === 'horizontal' ? d.width : d.thickness;
     const pd = d.axis === 'horizontal' ? d.thickness : d.width;
     const panelGeo = trackGeo(new THREE.BoxGeometry(pw, d.height, pd));
-    const panelMat = trackMat(doorBaseMat.clone());
+    const baseMat =
+      doorMatType === 'glass'
+        ? doorGlassBaseMat
+        : doorMatType === 'metal'
+          ? doorMetalBaseMat
+          : doorWoodBaseMat;
+    const panelMat = trackMat(baseMat.clone());
     const panel = new THREE.Mesh(panelGeo, panelMat);
-    panel.castShadow = true;
+    panel.castShadow = doorMatType !== 'glass';
     panel.receiveShadow = true;
     panel.position.set(
       d.axis === 'horizontal' ? d.width / 2 : 0,
@@ -2044,13 +2186,38 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
     const pEdges = new THREE.LineSegments(trackGeo(new THREE.EdgesGeometry(panelGeo)), doorEdgeMat);
     panel.add(pEdges);
 
-    // Tactical door push-bar / handle accent
-    const barW = d.axis === 'horizontal' ? d.width * 0.58 : d.thickness + 0.06;
-    const barD = d.axis === 'horizontal' ? d.thickness + 0.06 : d.width * 0.58;
-    addScaledBox(panel, barW, 0.08, barD, 0, -0.08, 0, doorHandleMat, {
-      edges: null,
-      cast: false,
-    });
+    // Material-specific architectural detailing (glass stiles, wood breach trim, metal rivets & orange breach bar)
+    const barW = d.axis === 'horizontal' ? d.width * 0.62 : d.thickness + 0.06;
+    const barD = d.axis === 'horizontal' ? d.thickness + 0.06 : d.width * 0.62;
+    if (doorMatType === 'glass') {
+      const stileThick = 0.09;
+      if (d.axis === 'horizontal') {
+        addScaledBox(panel, d.width, stileThick, d.thickness + 0.04, 0, d.height * 0.5 - stileThick * 0.5, 0, doorFrameMat, { edges: null, cast: false });
+        addScaledBox(panel, d.width, stileThick, d.thickness + 0.04, 0, -d.height * 0.5 + stileThick * 0.5, 0, doorFrameMat, { edges: null, cast: false });
+        addScaledBox(panel, stileThick, d.height, d.thickness + 0.04, -d.width * 0.5 + stileThick * 0.5, 0, 0, doorBreachBarMat, { edges: null, cast: false });
+        addScaledBox(panel, stileThick, d.height, d.thickness + 0.04, d.width * 0.5 - stileThick * 0.5, 0, 0, doorBreachBarMat, { edges: null, cast: false });
+      } else {
+        addScaledBox(panel, d.thickness + 0.04, stileThick, d.width, 0, d.height * 0.5 - stileThick * 0.5, 0, doorFrameMat, { edges: null, cast: false });
+        addScaledBox(panel, d.thickness + 0.04, stileThick, d.width, 0, -d.height * 0.5 + stileThick * 0.5, 0, doorFrameMat, { edges: null, cast: false });
+        addScaledBox(panel, d.thickness + 0.04, d.height, stileThick, 0, 0, -d.width * 0.5 + stileThick * 0.5, doorBreachBarMat, { edges: null, cast: false });
+        addScaledBox(panel, d.thickness + 0.04, d.height, stileThick, 0, 0, d.width * 0.5 - stileThick * 0.5, doorBreachBarMat, { edges: null, cast: false });
+      }
+      addScaledBox(panel, barW, 0.06, barD, 0, -0.06, 0, doorHandleMat, { edges: null, cast: false });
+    } else if (doorMatType === 'metal') {
+      // Heavy steel security door with bright orange breach bar + reinforcement rivet bands
+      addScaledBox(panel, barW, 0.11, barD, 0, -0.08, 0, doorBreachBarMat, { edges: null, cast: false });
+      for (const ry of [-0.62, 0.58]) {
+        const ribW = d.axis === 'horizontal' ? d.width * 0.86 : d.thickness + 0.045;
+        const ribD = d.axis === 'horizontal' ? d.thickness + 0.045 : d.width * 0.86;
+        addScaledBox(panel, ribW, 0.07, ribD, 0, ry, 0, doorHandleMat, { edges: null, cast: false });
+      }
+    } else {
+      // Warm tactical wood door with orange breach trim + push-bar
+      addScaledBox(panel, barW, 0.08, barD, 0, -0.08, 0, doorHandleMat, { edges: null, cast: false });
+      const trimW = d.axis === 'horizontal' ? d.width * 0.92 : d.thickness + 0.035;
+      const trimD = d.axis === 'horizontal' ? d.thickness + 0.035 : d.width * 0.92;
+      addScaledBox(panel, trimW, 0.06, trimD, 0, d.height * 0.36, 0, doorBreachBarMat, { edges: null, cast: false });
+    }
 
     pivot.add(panel);
     root.add(pivot);
@@ -3283,6 +3450,59 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       rg.visible = snapshot.chase.active;
     }
 
+    // Sync Glowing Cyan Chevron Nitro Boost Strips (`snapshot.chase.boostPads`)
+    boostPadChevronMat.emissiveIntensity = 1.9 + Math.sin(time * 7.5) * 0.55;
+    const activeBoostPads = snapshot.chase.boostPads ?? [];
+    for (const bp of activeBoostPads) {
+      let bpg = boostPadMeshes.get(bp.id);
+      if (!bpg) {
+        bpg = new THREE.Group();
+        addScaledBox(bpg, bp.width, 0.05, bp.length, 0, 0.025, 0, boostPadBaseMat, {
+          edges: null,
+          cast: false,
+          receive: false,
+        });
+        for (const cz of [-bp.length * 0.28, 0, bp.length * 0.28]) {
+          const leftWing = addScaledBox(
+            bpg,
+            bp.width * 0.42,
+            0.06,
+            0.42,
+            -bp.width * 0.16,
+            0.055,
+            cz + 0.22,
+            boostPadChevronMat,
+            { edges: null, cast: false, receive: false }
+          );
+          leftWing.rotation.y = 0.48;
+          const rightWing = addScaledBox(
+            bpg,
+            bp.width * 0.42,
+            0.06,
+            0.42,
+            bp.width * 0.16,
+            0.055,
+            cz + 0.22,
+            boostPadChevronMat,
+            { edges: null, cast: false, receive: false }
+          );
+          rightWing.rotation.y = -0.48;
+        }
+        for (const sx of [-bp.width * 0.48, bp.width * 0.48]) {
+          addScaledBox(bpg, 0.14, 0.08, bp.length, sx, 0.045, 0, boostPadChevronMat, {
+            edges: null,
+            cast: false,
+            receive: false,
+          });
+        }
+        bpg.position.set(bp.x, 0, bp.z);
+        bpg.rotation.y = -getHighwayTangentYaw(bp.z);
+        boostPadGroup.add(bpg);
+        boostPadMeshes.set(bp.id, bpg);
+      }
+      bpg.visible = snapshot.chase.active;
+    }
+
     // Sync Heat 3+ Police Roadblocks & Spike Lanes (`snapshot.chase.roadblocks`)
     const activeRoadblocks = snapshot.chase.roadblocks ?? [];
     for (const rbEntry of activeRoadblocks) {
@@ -3361,13 +3581,13 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       }
     }
 
-    // Sync Enforcer Security Cameras (3D volumetric scan cones: cyan -> amber -> crimson) & Laser Tripwires
+    // Sync Enforcer Security Cameras (bolder housings + 3D volumetric scan cones) & Laser Tripwires
     for (const cam of snapshot.securityCameras) {
       let cm = camMeshes.get(cam.id);
       if (!cm) {
         const g = new THREE.Group();
-        addScaledBox(g, 0.32, 0.22, 0.44, 0, 0, 0, camHousingMat, { edges: null });
-        addScaledBox(g, 0.14, 0.14, 0.08, 0, 0, -0.24, camLensMat, { edges: null, cast: false });
+        addScaledBox(g, 0.44, 0.3, 0.58, 0, 0, 0, camHousingMat, { edges: null });
+        addScaledBox(g, 0.22, 0.2, 0.1, 0, 0, -0.32, camLensMat, { edges: null, cast: false });
         const coneMat = trackMat(
           new THREE.MeshBasicMaterial({
             color: 0x38bdf8,
@@ -3427,10 +3647,10 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         });
         beam.rotation.y = yaw;
 
-        // Twin shootable/disarmable wall-mounted Laser Emitter Boxes with glowing red lenses
+        // Twin bold shootable/disarmable wall-mounted Laser Emitter Boxes with bright glowing red lenses
         for (const pt of [laser.start, laser.end]) {
-          addScaledBox(grp, 0.18, 0.22, 0.18, pt.x, laser.y, pt.z, camHousingMat, { edges: null });
-          addScaledBox(grp, 0.2, 0.09, 0.2, pt.x, laser.y, pt.z, camLensMat, {
+          addScaledBox(grp, 0.26, 0.3, 0.26, pt.x, laser.y, pt.z, camHousingMat, { edges: null });
+          addScaledBox(grp, 0.3, 0.13, 0.3, pt.x, laser.y, pt.z, camLensMat, {
             edges: null,
             cast: false,
           });
@@ -3449,6 +3669,39 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
         laserMeshes.set(laser.id, lm);
       }
       lm.visible = laser.active && !snapshot.chase.active;
+    }
+
+    // Sync Interactive Security Breaker Box (`snapshot.breakerBox`)
+    const breaker = (
+      snapshot as MatchSnapshot & {
+        breakerBox?: { position: { x: number; y: number; z: number }; disabled: boolean; cooldown: number };
+      }
+    ).breakerBox;
+    breakerGroup.visible = Boolean(breaker && !snapshot.chase.active);
+    if (breaker && breakerGroup.visible) {
+      breakerGroup.position.set(breaker.position.x, breaker.position.y, breaker.position.z);
+      if (breaker.disabled) {
+        breakerLedMat.color.setHex(0x1f2937);
+        breakerLedMat.emissive.setHex(0x000000);
+        breakerLedMat.emissiveIntensity = 0;
+        for (let i = 0; i < breakerSparks.length; i++) {
+          const sp = breakerSparks[i];
+          sp.visible = Math.sin(time * 26 + i * 2.9) > 0.45;
+          if (sp.visible) {
+            sp.position.set(
+              Math.sin(time * 31 + i * 4) * 0.28,
+              Math.cos(time * 23 + i * 3) * 0.32,
+              0.18 + Math.abs(Math.sin(time * 19 + i)) * 0.14
+            );
+          }
+        }
+      } else {
+        const pulse = 0.5 + 0.5 * Math.sin(time * 5.0);
+        breakerLedMat.color.setHex(0xfacc15);
+        breakerLedMat.emissive.setHex(0xf59e0b);
+        breakerLedMat.emissiveIntensity = 1.6 + pulse * 1.1;
+        for (const sp of breakerSparks) sp.visible = false;
+      }
     }
 
     // Sync Spike Strip road hazards on the highway
@@ -3620,6 +3873,8 @@ export function buildGreyboxWorld(scene: THREE.Scene, map: MapData): WorldVisual
       const vis = doorVisuals.get(d.id);
       if (!vis) continue;
       vis.pivot.rotation.y = computeDoorPivotAngle(d);
+      const dExt = d as DoorState & { doorMaterial?: 'glass' | 'wood' | 'metal'; hp?: number };
+      vis.panel.visible = !(dExt.doorMaterial === 'glass' && dExt.hp !== undefined && dExt.hp <= 0);
 
       const isAimed = snapshot.aimedDoorId === d.id;
       const isHovered = hoveredDoorId === d.id;

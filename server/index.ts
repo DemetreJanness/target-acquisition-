@@ -80,6 +80,7 @@ interface ConnectedClient {
   assignedVehicleId: string | null;
   faction: Faction;
   preferredFaction: 'order' | 'outlaw' | null;
+  swappedTeamThisRound: boolean;
   isSpectator: boolean;
   lastSeq: number;
   mode: CameraMode;
@@ -99,6 +100,7 @@ interface GameRoom {
   name: string;
   hostName: string;
   isOfficial: boolean;
+  autoBalanceTeams: boolean;
   createdAt: number;
   emptySince: number | null;
   hadHumanPlayer: boolean;
@@ -192,6 +194,7 @@ function createRoom(cfg: CreateRoomRequest & { isOfficial?: boolean }): GameRoom
     name: cfg.name.trim().slice(0, 36) || `TACTICAL ROOM #${roomCounter}`,
     hostName: cfg.hostName.trim().slice(0, 20) || 'HOST',
     isOfficial: Boolean(cfg.isOfficial),
+    autoBalanceTeams: cfg.autoBalanceTeams !== false,
     createdAt: now,
     emptySince: now,
     hadHumanPlayer: false,
@@ -243,6 +246,7 @@ function getServerListings(): ServerListing[] {
       phase: snap.tournament.phase,
       chaseActive: snap.chase.active,
       isOfficial: r.isOfficial,
+      autoBalanceTeams: r.autoBalanceTeams,
       createdAt: r.createdAt,
     });
   }
@@ -486,6 +490,7 @@ function removeClientFromCurrentRoom(client: ConnectedClient): void {
   client.assignedUnitId = null;
   client.assignedVehicleId = null;
   client.preferredFaction = null;
+  client.swappedTeamThisRound = false;
   client.isSpectator = true;
   client.voiceSpeaking = false;
 }
@@ -888,6 +893,12 @@ function applySecondaryCommanderInput(room: GameRoom, client: ConnectedClient, d
   clearEdgeTriggeredIntents(intent);
 }
 
+function resetTeamSwapFlags(room: GameRoom): void {
+  for (const c of room.clients.values()) {
+    c.swappedTeamThisRound = false;
+  }
+}
+
 function handleTacticalCommand(
   room: GameRoom,
   client: ConnectedClient,
@@ -928,10 +939,41 @@ function handleTacticalCommand(
     return;
   }
 
-  // Team switching during 60s planning phase (supports full all-human teams on either side!)
+  // Team switching during 60s planning phase (once per round + optional autoBalanceTeams)
   if (payload.cmd === 'switch_team') {
     if (snap.phase !== 'planning') return;
     if (payload.faction !== 'order' && payload.faction !== 'outlaw') return;
+    if (client.faction === payload.faction) return;
+
+    if (client.swappedTeamThisRound) {
+      sendMsg(client.ws, {
+        type: 'error',
+        message: 'You can only change teams once per round.',
+      });
+      return;
+    }
+
+    if (room.autoBalanceTeams) {
+      const targetFaction = payload.faction;
+      const otherFaction: 'order' | 'outlaw' = targetFaction === 'order' ? 'outlaw' : 'order';
+      let targetHumans = 0;
+      let otherHumans = 0;
+      for (const c of room.clients.values()) {
+        if (c.isSpectator || c.id === client.id) continue;
+        if (c.faction === targetFaction) targetHumans++;
+        else if (c.faction === otherFaction) otherHumans++;
+      }
+      // After moving client onto targetFaction: (targetHumans + 1) vs otherHumans
+      if (targetHumans + 1 > otherHumans + 1) {
+        sendMsg(client.ws, {
+          type: 'error',
+          message: 'Teams are auto-balanced — cannot stack.',
+        });
+        return;
+      }
+    }
+
+    client.swappedTeamThisRound = true;
     client.preferredFaction = payload.faction;
     assignSlotsForRoom(room);
     broadcastRoomList();
@@ -1017,6 +1059,7 @@ function handleTacticalCommand(
     if (payload.cmd === 'map_seed') {
       sim.loadMapSeed(payload.seed);
       room.lastRoundOver = false;
+      resetTeamSwapFlags(room);
       assignSlotsForRoom(room);
       broadcastRoomList();
     } else {
@@ -1025,6 +1068,7 @@ function handleTacticalCommand(
       const sc = getScenario(payload.scenarioId);
       sim.resetRound(payload.scenarioId, sc.attackerFactionDefault);
       room.lastRoundOver = false;
+      resetTeamSwapFlags(room);
       assignSlotsForRoom(room);
       broadcastRoomList();
     }
@@ -1044,6 +1088,7 @@ function handleTacticalCommand(
     case 'reset':
       sim.resetRound();
       room.lastRoundOver = false;
+      resetTeamSwapFlags(room);
       assignSlotsForRoom(room);
       break;
     case 'swap_faction':
@@ -1454,6 +1499,7 @@ const httpServer = http.createServer(async (req, res) => {
         scenarioId,
         squadsPerFaction: Number(cfg.squadsPerFaction) || 1,
         mapSeed: Number(cfg.mapSeed) || 404,
+        autoBalanceTeams: cfg.autoBalanceTeams !== false,
       });
       sendJson(res, 201, { room: getServerListings().find((r) => r.id === room.id) });
     } catch {
@@ -1491,6 +1537,7 @@ wss.on('connection', (ws) => {
     assignedVehicleId: null,
     faction: 'neutral',
     preferredFaction: null,
+    swappedTeamThisRound: false,
     isSpectator: true,
     lastSeq: 0,
     mode: 'topdown',
@@ -1723,6 +1770,7 @@ const tickInterval = setInterval(() => {
         persistRoundStatsForSignedInClients(room, snap);
       } else if (!snap.roundOver && room.lastRoundOver) {
         room.lastRoundOver = false;
+        resetTeamSwapFlags(room);
       }
 
       const posMap = new Map<string, { pos: Vec3; crouching: boolean; alive: boolean }>();
@@ -1741,6 +1789,40 @@ const tickInterval = setInterval(() => {
 
       if (snap.tick % SNAPSHOT_EVERY_N_TICKS === 0 || urgent) {
         for (const c of room.clients.values()) {
+          let clientSnap: MatchSnapshot = snap;
+          if (snap.chase.active && c.assignedVehicleId) {
+            const veh = snap.chase.vehicles.find((v) => v.id === c.assignedVehicleId);
+            const isConvoy = snap.scenario.id === 'convoy_ambush';
+            const role: 'getaway' | 'interceptor' = veh
+              ? veh.kind === 'getaway_van'
+                ? 'getaway'
+                : 'interceptor'
+              : isConvoy
+                ? c.faction === 'order'
+                  ? 'getaway'
+                  : 'interceptor'
+                : c.faction === 'order'
+                  ? 'interceptor'
+                  : 'getaway';
+            clientSnap = {
+              ...snap,
+              playerFaction: c.faction !== 'neutral' ? c.faction : snap.playerFaction,
+              commanderId: c.assignedUnitId ?? snap.commanderId,
+              chase: {
+                ...snap.chase,
+                playerVehicleId: c.assignedVehicleId,
+                playerChaseRole: role,
+                countermeasureLabel: role === 'getaway' ? 'SMOKE SCREEN' : 'EMP PULSE',
+                steerAngle: veh
+                  ? Math.max(-1, Math.min(1, veh.steerAngle / 0.56))
+                  : snap.chase.steerAngle,
+                driftExitBoostTimer: veh
+                  ? (veh.driftExitBoostTimer ?? 0)
+                  : snap.chase.driftExitBoostTimer,
+              },
+            };
+          }
+
           sendMsg(c.ws, {
             type: 'snapshot',
             roomId: room.id,
@@ -1751,7 +1833,7 @@ const tickInterval = setInterval(() => {
             isSpectator: c.isSpectator,
             assignedUnitId: c.assignedUnitId,
             faction: c.faction,
-            snapshot: snap,
+            snapshot: clientSnap,
           });
         }
       }

@@ -228,6 +228,14 @@ function bootstrap(): void {
   const applyGameSettings = (next: GameSettings): void => {
     gameSettings = next;
     graphics.setQuality(next.graphicsQuality);
+    graphics.applyOptions({
+      resolutionScale: next.resolutionScale,
+      shadowQuality: next.shadowQuality,
+      bloomEnabled: next.bloomEnabled,
+      volumetricsEnabled: next.volumetricsEnabled,
+      antiAliasing: next.antiAliasing,
+      brightness: next.brightness,
+    });
     cameraCtrl.setBaseFov(next.fov);
     audio.setMasterVolume(next.masterVolume);
     voiceChat.setMasterVolume(next.masterVolume);
@@ -512,6 +520,8 @@ function bootstrap(): void {
     onRefreshLeaderboard: () => void netClient.fetchLeaderboard(),
     onGetInviteLink: (roomId) => netClient.getInviteLink(roomId),
     onBuyWeapon: (id) => {
+      audio.unlock();
+      audio.playPurchaseConfirm();
       if (netClient.isConnected()) {
         netClient.sendTacticalCmd({
           cmd: 'buy_weapon',
@@ -522,6 +532,8 @@ function bootstrap(): void {
       }
     },
     onBuyGear: (kind) => {
+      audio.unlock();
+      audio.playPurchaseConfirm();
       if (netClient.isConnected()) {
         netClient.sendTacticalCmd({
           cmd: 'buy_gear',
@@ -532,6 +544,8 @@ function bootstrap(): void {
       }
     },
     onToggleAttachment: (kind) => {
+      audio.unlock();
+      audio.playPurchaseConfirm();
       if (netClient.isConnected()) {
         netClient.sendToggleAttachment(kind);
       } else {
@@ -774,7 +788,11 @@ function bootstrap(): void {
     }
     if (e.code === kb.reconToggle && !e.repeat && !aaaMenu.isOpen()) {
       const snap = sim.getSnapshot();
-      if (snap.phase === 'planning' && !snap.chase.active) {
+      const canLiveDrone =
+        snap.phase === 'live' &&
+        !snap.chase.active &&
+        ((snap.playerDrones ?? 0) > 0 || Boolean(snap.reconState?.active));
+      if ((snap.phase === 'planning' && !snap.chase.active) || canLiveDrone) {
         e.preventDefault();
         sim.toggleReconMode();
         return;
@@ -894,10 +912,24 @@ function bootstrap(): void {
     }
   });
 
-  window.addEventListener('resize', () => {
-    graphics.resize(window.innerWidth, window.innerHeight);
-    cameraCtrl.onResize(window.innerWidth, window.innerHeight);
+  const syncViewportResolution = (): void => {
+    const w = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1280);
+    const h = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 720);
+    graphics.resize(w, h);
+    cameraCtrl.onResize(w, h);
+  };
+
+  window.addEventListener('resize', syncViewportResolution);
+  document.addEventListener('fullscreenchange', () => {
+    syncViewportResolution();
+    // Some browsers settle native fullscreen dimensions 1-2 frames after fullscreenchange
+    requestAnimationFrame(syncViewportResolution);
+    setTimeout(syncViewportResolution, 120);
   });
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => syncViewportResolution());
+    ro.observe(document.documentElement);
+  }
 
   // Expose simulation hook on window for quick DevTools inspection / verification
   (window as unknown as { __TACTICAL_SIM__: TacticalSimulation }).__TACTICAL_SIM__ = sim;
@@ -911,9 +943,35 @@ function bootstrap(): void {
   let sirenYelpTimer = 0;
   let lastCountdownAudioPhase: string = 'planning';
   let lastCountdownAudioSec = -1;
+  let deployDiveTriggered = false;
 
   const frame = (now: number): void => {
-    requestAnimationFrame(frame);
+    // Tactile delegated UI hover/click audio across menus, settings & shop (#290)
+  const uiAudioSelector =
+    '.aaa-btn, .aaa-nav-btn, .aaa-menu-tab, .aaa-menu-deploy-btn, .aaa-menu-fac-btn, .aaa-gfx-btn, .aaa-menu-inst-btn, .ta-keycap-btn, .ta-quality-card, .buy-item-btn, .aaa-att-btn, .mini-btn';
+  let lastHoveredUiBtn: Element | null = null;
+  document.addEventListener('pointerover', (e) => {
+    const target = e.target as Element | null;
+    const btn = target?.closest?.(uiAudioSelector) ?? null;
+    if (btn && btn !== lastHoveredUiBtn) {
+      lastHoveredUiBtn = btn;
+      audio.playUiHover();
+    } else if (!btn) {
+      lastHoveredUiBtn = null;
+    }
+  });
+  document.addEventListener('click', (e) => {
+    const target = e.target as Element | null;
+    const btn = target?.closest?.(uiAudioSelector) ?? null;
+    if (btn) {
+      audio.unlock();
+      if (!btn.classList.contains('buy-item-btn') && !btn.classList.contains('aaa-att-btn')) {
+        audio.playUiClick();
+      }
+    }
+  });
+
+  requestAnimationFrame(frame);
     const frameDt = Math.min(0.1, (now - lastTime) / 1000);
     lastTime = now;
     accumulator += frameDt;
@@ -929,12 +987,13 @@ function bootstrap(): void {
       } else if (!aaaMenu.isOpen()) {
         const preSnap = sim.getSnapshot();
         if (
-          preSnap.phase === 'planning' &&
+          !preSnap.roundOver &&
           preSnap.reconState?.active &&
           preSnap.reconState.mode === 'drone'
         ) {
-          sim.stepReconDrone(intent.moveForward, intent.moveRight, intent.yaw, FIXED_DT);
-          sim.step({ ...intent, moveForward: 0, moveRight: 0 }, cameraCtrl.mode);
+          const verticalInput = (intent.fireHeld ? 1 : 0) - (intent.adsHeld ? 1 : 0);
+          sim.stepReconDrone(intent.moveForward, intent.moveRight, intent.yaw, FIXED_DT, verticalInput, intent.pitch);
+          sim.step({ ...intent, moveForward: 0, moveRight: 0, fireHeld: false, fireJustPressed: false, adsHeld: false }, cameraCtrl.mode);
         } else {
           sim.step(intent, cameraCtrl.mode);
         }
@@ -976,6 +1035,25 @@ function bootstrap(): void {
       audio.playHitConfirm(snapshot.lastHitKind);
     } else if (snapshot.tick < lastHitAudioTick) {
       lastHitAudioTick = -1;
+    }
+
+    // At 5 seconds left in Planning, smoothly swoop from Top-Down into FPS right before BREACH! (#235)
+    if (snapshot.phase !== 'planning') {
+      deployDiveTriggered = false;
+    } else if (
+      !deployDiveTriggered &&
+      snapshot.planningTimer <= 5.0 &&
+      snapshot.planningTimer > 0 &&
+      !(netClient.isConnected() && netClient.state.isSpectator)
+    ) {
+      deployDiveTriggered = true;
+      if (snapshot.reconState?.active) {
+        sim.toggleReconMode();
+      }
+      if (cameraCtrl.mode === 'topdown') {
+        cameraCtrl.beginDeployDiveToFps();
+        input.syncAimFromCommander();
+      }
     }
 
     // 10-second round-start countdown audio pips & BREACH GO chord (#215)
@@ -1036,6 +1114,14 @@ function bootstrap(): void {
     effects.update(snapshot, frameDt);
     cameraCtrl.update(snapshot, frameDt);
     audio.updateEngineAudio(snapshot);
+    const musicMood: 'menu' | 'stealth' | 'alarm' | 'chase' = aaaMenu.isOpen()
+      ? 'menu'
+      : snapshot.chase.active
+        ? 'chase'
+        : snapshot.objective.alarmTriggered || snapshot.bombState?.planted
+          ? 'alarm'
+          : 'stealth';
+    audio.updateMusicMood(musicMood, frameDt);
 
     graphics.render(frameDt);
 
@@ -1085,6 +1171,31 @@ function bootstrap(): void {
       );
     }
   };
+
+  // Tactile delegated UI hover/click audio across menus, settings & shop (#290)
+  const uiAudioSelector =
+    '.aaa-btn, .aaa-nav-btn, .aaa-menu-tab, .aaa-menu-deploy-btn, .aaa-menu-fac-btn, .aaa-gfx-btn, .aaa-menu-inst-btn, .ta-keycap-btn, .ta-quality-card, .buy-item-btn, .aaa-att-btn, .mini-btn';
+  let lastHoveredUiBtn: Element | null = null;
+  document.addEventListener('pointerover', (e) => {
+    const target = e.target as Element | null;
+    const btn = target?.closest?.(uiAudioSelector) ?? null;
+    if (btn && btn !== lastHoveredUiBtn) {
+      lastHoveredUiBtn = btn;
+      audio.playUiHover();
+    } else if (!btn) {
+      lastHoveredUiBtn = null;
+    }
+  });
+  document.addEventListener('click', (e) => {
+    const target = e.target as Element | null;
+    const btn = target?.closest?.(uiAudioSelector) ?? null;
+    if (btn) {
+      audio.unlock();
+      if (!btn.classList.contains('buy-item-btn') && !btn.classList.contains('aaa-att-btn')) {
+        audio.playUiClick();
+      }
+    }
+  });
 
   requestAnimationFrame(frame);
 }

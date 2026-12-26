@@ -31,10 +31,12 @@ import {
 import { getWeapon, type WeaponId } from './weapons';
 import type {
   AABB,
+  ActiveBullet,
   AITrait,
   AttachmentKind,
   AudioEvent,
   BombState,
+  BreakerBoxState,
   C4ChargeEvent,
   CaptainOrder,
   ChaseState,
@@ -125,6 +127,7 @@ export class TacticalSimulation {
   private chase!: ChaseState;
 
   private recentProjectiles: ProjectileEvent[] = [];
+  private activeBullets: ActiveBullet[] = [];
   private recentAudio: AudioEvent[] = [];
   private recentDamage: DamageNumberEvent[] = [];
   private killFeed: KillFeedEntry[] = [];
@@ -160,6 +163,8 @@ export class TacticalSimulation {
   private roundCashEarned = 0;
   private securityCameras: SecurityCameraState[] = [];
   private laserTripwires: LaserTripwireState[] = [];
+  private breakerBox: BreakerBoxState | null = null;
+  private playerLastHurtTime = -999;
   private doubleOrNothingStreak = 0;
   private playerCash = 1600; // Starting CS economy bank so players can buy immediately or save for AWP!
   private ownedWeapons: WeaponId[] = ['pistol', 'carbine'];
@@ -197,6 +202,7 @@ export class TacticalSimulation {
   private teamSwapNonce = 0;
   private getawayTransitionTimer = 0;
   private entrySlowMoTimer = 0;
+  private killSpeedTimer = 0;
 
   private eventCounter = 0;
   private rand: () => number;
@@ -258,6 +264,7 @@ export class TacticalSimulation {
     this.winnerFaction = null;
     this.winReason = '';
     this.recentProjectiles = [];
+    this.activeBullets = [];
     this.recentAudio = [];
     this.recentDamage = [];
     this.killFeed = [];
@@ -385,13 +392,28 @@ export class TacticalSimulation {
       };
     });
 
+    // Place interactive Security Breaker Box cleanly in the Security Office / side hall
+    const breakerPt = resolveCircleWorldCollision(
+      { x: midX + (fp.maxX - fp.minX) * 0.22, z: midZ + (fp.maxZ - fp.minZ) * 0.18 },
+      0.55,
+      this.activeColliders,
+      []
+    );
+    this.breakerBox = {
+      position: { x: breakerPt.x, y: 1.35, z: breakerPt.z },
+      disabled: false,
+      cooldown: 0,
+    };
+
     this.playerHitMarker = { active: false, killed: false, headshot: false, timer: 0 };
     this.lastDamageFrom = null;
     this.lastDamageTick = -999;
+    this.playerLastHurtTime = -999;
     this.lastHitKind = null;
     this.lastHitTick = -999;
     this.getawayTransitionTimer = 0;
     this.entrySlowMoTimer = 0;
+    this.killSpeedTimer = 0;
     this.rand = createSeededRng(19980821 + this.tournament.getState().roundNumber * 7919);
 
     // Build objective state
@@ -444,7 +466,10 @@ export class TacticalSimulation {
 
     // Spawn squads dynamically according to tournament's squadsPerFaction
     const squadsPerFaction = this.tournament.getSquadsPerFaction();
-    const attackerFaction: Faction = this.playerFaction;
+    const attackerFaction: Faction =
+      this.scenario.id === 'hostage_rescue' || this.scenario.id === 'vip_escort'
+        ? 'order'
+        : 'outlaw';
     const defenderFaction: Faction = attackerFaction === 'order' ? 'outlaw' : 'order';
 
     this.units = [];
@@ -469,7 +494,7 @@ export class TacticalSimulation {
       for (let m = 0; m < this.scenario.squadSize; m++) {
         const sp = this.map.attackerSpawns[spawnCursor % this.map.attackerSpawns.length];
         spawnCursor++;
-        const isCommander = s === 0 && m === 0;
+        const isCommander = s === 0 && m === 0 && attackerFaction === this.playerFaction;
         const unitId = isCommander ? 'u_p_0' : `u_atk_${s}_${m}`;
         const callsign = isCommander
           ? `${sqName}-1 (YOU)`
@@ -497,16 +522,11 @@ export class TacticalSimulation {
         faction: attackerFaction,
         commanderId: memberIds[0],
         memberIds,
-        isAIControlled: s > 0,
+        isAIControlled: s > 0 || attackerFaction !== this.playerFaction,
         goCodePending: false,
         goCodeSequence: 0,
       });
     }
-
-    // Select first AI squadmate individually by default (NOT grouped!) so player can split-stack doors effortlessly
-    this.commanderId = 'u_p_0';
-    const initialMates = this.squads[0].memberIds.filter((id) => id !== this.commanderId);
-    this.selectedUnitIds = initialMates[0] ? [initialMates[0]] : [];
 
     // Spawn Defending Squads
     let defCursor = 0;
@@ -527,14 +547,18 @@ export class TacticalSimulation {
           this.activeColliders,
           this.doors
         );
-        const unitId = `u_def_${s}_${m}`;
+        const isCommander = s === 0 && m === 0 && defenderFaction === this.playerFaction;
+        const unitId = isCommander ? 'u_p_0' : `u_def_${s}_${m}`;
+        const callsign = isCommander
+          ? `${sqName}-1 (YOU)`
+          : `${sqName}-${m + 1}`;
         const u = this.createUnit({
           id: unitId,
-          callsign: `${sqName}-${m + 1}`,
+          callsign,
           squadId: sqId,
           faction: defenderFaction,
-          role: 'defender',
-          isPlayerControlled: false,
+          role: isCommander ? 'commander' : 'defender',
+          isPlayerControlled: isCommander,
           x: clearSp.x,
           z: clearSp.z,
           yaw: sp.yaw,
@@ -552,11 +576,18 @@ export class TacticalSimulation {
         faction: defenderFaction,
         commanderId: memberIds[0],
         memberIds,
-        isAIControlled: true,
+        isAIControlled: s > 0 || defenderFaction !== this.playerFaction,
         goCodePending: false,
         goCodeSequence: 0,
       });
     }
+
+    // Select first AI squadmate in the player's actual squad individually by default
+    this.commanderId = 'u_p_0';
+    const playerSquad =
+      this.squads.find((sq) => sq.memberIds.includes(this.commanderId)) ?? this.squads[0];
+    const initialMates = playerSquad.memberIds.filter((id) => id !== this.commanderId);
+    this.selectedUnitIds = initialMates[0] ? [initialMates[0]] : [];
 
     // Spawn Yellow/White VIP capsule in vip_escort scenario
     if (this.scenario.objectiveType === 'vip_extract') {
@@ -861,26 +892,48 @@ export class TacticalSimulation {
   }
 
   public toggleReconMode(): boolean {
-    if (this.phase !== 'planning') {
-      this.reconState.active = false;
-      return false;
+    const cmd = this.getCommander();
+    if (this.phase === 'planning') {
+      this.reconState.active = !this.reconState.active;
+      this.reconState.mode = this.playerFaction === 'order' ? 'cctv' : 'drone';
+      if (this.reconState.active && this.reconState.mode === 'drone') {
+        const fwd = forwardFromYawPitch(cmd.yaw, 0);
+        if (Math.hypot(this.reconState.dronePos.x, this.reconState.dronePos.z) < 0.01) {
+          this.reconState.dronePos = {
+            x: cmd.position.x + fwd.x * 1.1,
+            y: 0.35,
+            z: cmd.position.z + fwd.z * 1.1,
+          };
+        }
+        this.reconState.droneYaw = cmd.yaw;
+      }
+      this.pushAudio('go_code', cmd.position, 0.7);
+      return this.reconState.active;
     }
-    this.reconState.active = !this.reconState.active;
-    this.reconState.mode = this.playerFaction === 'order' ? 'cctv' : 'drone';
-    if (this.reconState.active && this.reconState.mode === 'drone') {
-      const cmd = this.getCommander();
-      const fwd = forwardFromYawPitch(cmd.yaw, 0);
-      if (Math.hypot(this.reconState.dronePos.x, this.reconState.dronePos.z) < 0.01) {
+
+    if (this.phase === 'live') {
+      if (this.reconState.active) {
+        this.reconState.active = false;
+        this.pushAudio('go_code', cmd.position, 0.7);
+        return false;
+      }
+      if (cmd && cmd.alive && !this.chase.active && (cmd.drones ?? 0) > 0) {
+        this.reconState.active = true;
+        this.reconState.mode = 'drone';
+        const fwd = forwardFromYawPitch(cmd.yaw, 0);
         this.reconState.dronePos = {
           x: cmd.position.x + fwd.x * 1.1,
-          y: 0.25,
+          y: Math.max(0.35, cmd.position.y + 0.45),
           z: cmd.position.z + fwd.z * 1.1,
         };
+        this.reconState.droneYaw = cmd.yaw;
+        this.pushAudio('go_code', cmd.position, 0.7);
+        return true;
       }
-      this.reconState.droneYaw = cmd.yaw;
     }
-    this.pushAudio('go_code', this.getCommander().position, 0.7);
-    return this.reconState.active;
+
+    this.reconState.active = false;
+    return false;
   }
 
   public cycleCctvCamera(delta = 1): void {
@@ -891,11 +944,23 @@ export class TacticalSimulation {
     this.pushAudio('door_open', this.securityCameras[this.reconState.activeCamIdx].position, 0.6);
   }
 
-  public stepReconDrone(moveForward: number, moveRight: number, yaw: number, dt: number): void {
-    if (this.phase !== 'planning' || !this.reconState.active || this.reconState.mode !== 'drone') {
+  public stepReconDrone(
+    moveForward: number,
+    moveRight: number,
+    yaw: number,
+    dt: number,
+    verticalInput = 0,
+    pitch = 0
+  ): void {
+    if (
+      (this.phase !== 'planning' && this.phase !== 'live') ||
+      !this.reconState.active ||
+      this.reconState.mode !== 'drone'
+    ) {
       return;
     }
     this.reconState.droneYaw = yaw;
+    this.reconState.dronePitch = Math.max(-0.72, Math.min(0.72, pitch));
     const fwd = forwardFromYawPitch(yaw, 0);
     const right = rightFromYaw(yaw);
     let mx = fwd.x * moveForward + right.x * moveRight;
@@ -906,6 +971,10 @@ export class TacticalSimulation {
       mz /= len;
     }
     const speed = 6.2;
+    const nextY = Math.max(
+      0.35,
+      Math.min(4.4, this.reconState.dronePos.y + verticalInput * 3.2 * dt)
+    );
     const nextPos = resolveCircleWorldCollision(
       {
         x: this.reconState.dronePos.x + mx * speed * dt,
@@ -913,14 +982,15 @@ export class TacticalSimulation {
       },
       0.22,
       this.activeColliders,
-      this.doors
+      this.doors,
+      nextY
     );
     this.reconState.dronePos.x = nextPos.x;
     this.reconState.dronePos.z = nextPos.z;
-    this.reconState.dronePos.y = 0.25;
+    this.reconState.dronePos.y = nextY;
 
     // Auto-tag visible enemy defenders within 14m of the recon drone
-    const droneEye: Vec3 = { x: nextPos.x, y: 0.45, z: nextPos.z };
+    const droneEye: Vec3 = { x: nextPos.x, y: nextY + 0.15, z: nextPos.z };
     for (const u of this.units) {
       if (
         !u.alive ||
@@ -1115,7 +1185,9 @@ export class TacticalSimulation {
     return { ok: true, msg: `Equipped ${spec.name}` };
   }
 
-  public buyGear(kind: 'armor' | 'flashbang' | 'smoke' | 'c4'): { ok: boolean; msg: string } {
+  public buyGear(
+    kind: 'armor' | 'flashbang' | 'smoke' | 'c4' | 'drone'
+  ): { ok: boolean; msg: string } {
     const cmd = this.getCommander();
     if (!cmd || !cmd.alive) return { ok: false, msg: 'Commander down' };
     const mult = this.moralStanding.getActivePerk().gearDiscountMult;
@@ -1159,6 +1231,19 @@ export class TacticalSimulation {
       cmd.c4Charges = Math.min(2, curC4 + 1);
       this.pushAudio('go_code', cmd.position, 0.75);
       return { ok: true, msg: '+1 C4 Breach Charge purchased' };
+    }
+
+    if (kind === 'drone') {
+      const cost = Math.round(400 * mult);
+      const teamHasDrone = this.units.some(
+        (u) => u.faction === cmd.faction && (u.drones ?? 0) > 0
+      );
+      if (teamHasDrone) return { ok: false, msg: 'TEAM DRONE LIMIT (1/1)' };
+      if (this.playerCash < cost) return { ok: false, msg: `Need $${cost} for Recon Drone` };
+      this.playerCash -= cost;
+      cmd.drones = 1;
+      this.pushAudio('go_code', cmd.position, 0.75);
+      return { ok: true, msg: 'Recon Drone purchased ([V] to deploy live)' };
     }
     return { ok: false, msg: 'Unknown gear' };
   }
@@ -1431,7 +1516,7 @@ export class TacticalSimulation {
       velocity: { x: 0, y: 0, z: 0 },
       yaw: params.yaw,
       pitch: 0,
-      radius: 0.35,
+      radius: params.isPlayerControlled ? 0.35 : 0.41,
       height: 1.75,
       crouching: false,
       sprinting: false,
@@ -1459,8 +1544,8 @@ export class TacticalSimulation {
 
       weaponId: 'carbine',
       attachments: { suppressor: false, extendedMag: false, flashlight: false },
-      armor: params.isPlayerControlled ? 50 : params.role === 'defender' ? 25 : 0,
-      maxArmor: 50,
+      armor: params.isPlayerControlled ? 75 : params.role === 'defender' ? 25 : 0,
+      maxArmor: params.isPlayerControlled ? 75 : 50,
       ammo: 30,
       magSize: 30,
       reserveAmmo: 120,
@@ -2056,6 +2141,22 @@ export class TacticalSimulation {
     if (this.getawayTransitionTimer > 0) {
       this.getawayTransitionTimer = Math.max(0, this.getawayTransitionTimer - dt);
     }
+    if (this.killSpeedTimer > 0) {
+      this.killSpeedTimer = Math.max(0, this.killSpeedTimer - dt);
+    }
+
+    // Out-of-Combat Tactical Recovery: after 4.5s without taking damage, human player HP regenerates (+10 HP/s) up to 75 HP
+    const regenCmd = this.getCommander();
+    if (
+      this.phase === 'live' &&
+      !this.roundOver &&
+      regenCmd &&
+      regenCmd.alive &&
+      regenCmd.health < 75 &&
+      this.timeSeconds - this.playerLastHurtTime >= 4.5
+    ) {
+      regenCmd.health = Math.min(75, regenCmd.health + 10.0 * dt);
+    }
 
     // Age & expire 3D Tactical Pings (6.5s)
     for (let i = this.pings.length - 1; i >= 0; i--) {
@@ -2125,11 +2226,13 @@ export class TacticalSimulation {
       if (u.fireCooldown > 0) u.fireCooldown = Math.max(0, u.fireCooldown - dt);
       if (u.hitFlashTimer > 0) u.hitFlashTimer = Math.max(0, u.hitFlashTimer - dt);
       if (u.adrenalineTimer > 0) u.adrenalineTimer = Math.max(0, u.adrenalineTimer - dt);
-      // Smooth recoil recovery
-      u.recoilPitch *= Math.pow(0.001, dt);
-      u.recoilYaw *= Math.pow(0.001, dt);
+      // Crisp recoil recovery & clean reset between bursts
+      u.recoilPitch *= Math.pow(0.0002, dt);
+      u.recoilYaw *= Math.pow(0.0002, dt);
+      if (Math.abs(u.recoilPitch) < 0.0008) u.recoilPitch = 0;
+      if (Math.abs(u.recoilYaw) < 0.0008) u.recoilYaw = 0;
       if (u.fireCooldown <= 0) {
-        u.shotsFiredBurst = Math.max(0, u.shotsFiredBurst - dt * 12);
+        u.shotsFiredBurst = Math.max(0, u.shotsFiredBurst - dt * 15);
       }
       if (u.reloading) {
         const reloadMult = u.adrenalineTimer > 0 ? 2.0 : 1.0;
@@ -2223,7 +2326,8 @@ export class TacticalSimulation {
       }
     }
 
-    // Update flashbangs, smokes & C4 breaching charges
+    // Update flashbangs, smokes, C4 breaching charges & physical ballistic bullets
+    this.stepActiveBullets(dt);
     this.updateFlashbangs(dt);
     this.updateSmokes(dt);
     this.updateC4Charges(dt);
@@ -2240,7 +2344,32 @@ export class TacticalSimulation {
     this.updateObjectiveAndWinConditions(dt);
   }
 
+  private disableSecurityGrid(actor: UnitState): void {
+    if (!this.breakerBox || this.breakerBox.disabled) return;
+    this.breakerBox.disabled = true;
+    this.breakerBox.cooldown = 25.0;
+    for (const cam of this.securityCameras) {
+      cam.alertProgress = 0;
+      cam.detectProgress = 0;
+    }
+    this.pushAudio('door_breach', this.breakerBox.position, 0.9);
+    if (actor.isPlayerControlled) {
+      this.awardCash(300);
+      this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.25 };
+      this.lastHitKind = 'kill';
+      this.lastHitTick = this.tick;
+    }
+  }
+
   private updateEnforcerDefenses(dt: number): void {
+    // Security Breaker Box shutdown: disables ALL cameras & lasers for 25s!
+    if (this.breakerBox?.disabled) {
+      this.breakerBox.cooldown = Math.max(0, this.breakerBox.cooldown - dt);
+      if (this.breakerBox.cooldown <= 0) {
+        this.breakerBox.disabled = false;
+      }
+      return;
+    }
     // 1. Security Cameras sweep and detect attackers (Rats) in cone -> trips Alarm!
     for (const cam of this.securityCameras) {
       if (!cam.alive) continue;
@@ -2268,8 +2397,8 @@ export class TacticalSimulation {
 
       if (spotted) {
         const prevProgress = cam.alertProgress;
-        // 2.2s amber warning lock-on window before tripping full alarm!
-        cam.alertProgress = Math.min(100, cam.alertProgress + (100 / 2.2) * dt);
+        // Generous 3.5s amber warning lock-on window before tripping full alarm!
+        cam.alertProgress = Math.min(100, cam.alertProgress + (100 / 3.5) * dt);
         cam.detectProgress = Math.min(1, cam.alertProgress / 100);
         // Periodic amber warning beep at 15%, 45%, 75% so player hears lock-on & can shoot camera
         if (
@@ -2711,20 +2840,31 @@ export class TacticalSimulation {
     if (!cmd.alive) {
       cmd.ads = false;
       cmd.adsBlend = 0;
+      this.reconState.active = false;
       this.contextualPrompt = 'COMMANDER DOWN — PRESS [F5] TO RESET OR [TAB] FOR OVERVIEW';
       this.aimedDoorId = null;
       return;
     }
 
     if (mode === 'fps') {
-      // Live Planning Recon Mode (Rats pilot Recon Drone; Enforcers view live CCTV cameras)
-      if (this.phase === 'planning' && this.reconState.active) {
+      // Live Planning & Live-Bought Recon Mode (Recon Drone / CCTV cameras)
+      if ((this.phase === 'planning' || this.phase === 'live') && this.reconState.active) {
         cmd.velocity.x = 0;
         cmd.velocity.z = 0;
         cmd.sprinting = false;
+        cmd.crouching = true;
+        cmd.ads = false;
         if (this.reconState.mode === 'drone') {
-          this.stepReconDrone(intent.moveForward, intent.moveRight, intent.yaw, dt);
-          this.contextualPrompt = 'RECON DRONE LIVE — [WASD] DRIVE  |  [V] EXIT DRONE  |  [F4] READY UP';
+          const verticalInput = (intent.fireHeld ? 1 : 0) - (intent.adsHeld ? 1 : 0);
+          this.stepReconDrone(
+            intent.moveForward,
+            intent.moveRight,
+            intent.yaw,
+            dt,
+            verticalInput,
+            intent.pitch
+          );
+          this.contextualPrompt = 'RECON DRONE LIVE — [WASD] FLY  |  [LMB/RMB] UP/DOWN  |  [V] EXIT DRONE';
         } else {
           if (intent.interactPressed) this.cycleCctvCamera(1);
           if (intent.regroupPressed) this.cycleCctvCamera(-1);
@@ -2828,7 +2968,7 @@ export class TacticalSimulation {
           // Horizontal movement (Slide vs Sprint vs Walk vs Crouch)
           if (cmd.slideTimer > 0) {
             cmd.slideTimer = Math.max(0, cmd.slideTimer - dt);
-            const slideSpeed = 3.2 + (cmd.slideTimer / 0.52) * 4.8; // 8.0 m/s burst tapering down
+            const slideSpeed = 3.8 + (cmd.slideTimer / 0.52) * 5.2; // Punchy 9.0 m/s burst tapering down
             cmd.crouching = true;
             cmd.sprinting = false;
             cmd.height = 1.02;
@@ -2882,12 +3022,14 @@ export class TacticalSimulation {
                 ? PLAYER_SPRINT_SPEED
                 : PLAYER_WALK_SPEED;
             const adrenalineMult = cmd.adrenalineTimer > 0 ? 1.14 : 1.0;
+            const killBurstMult = this.killSpeedTimer > 0 ? 1.12 : 1.0;
             const adsSpeedMult = 1 - 0.25 * cmd.adsBlend;
             const weaponMoveMult = getWeapon(cmd.weaponId).moveSpeedMult ?? 1.0;
             const bagCarryMult = this.moralStanding.getActivePerk().bagCarrySpeedMult;
             const speed =
               (cmd.carryingObjective ? baseSpeed * bagCarryMult : baseSpeed) *
               adrenalineMult *
+              killBurstMult *
               adsSpeedMult *
               weaponMoveMult;
 
@@ -2899,16 +3041,36 @@ export class TacticalSimulation {
               mz /= mLen;
             }
 
+            // Snappy FPS ground acceleration + instant counter-strafe stop on key release (zero floaty drift!)
+            let vx = cmd.velocity.x;
+            let vz = cmd.velocity.z;
+            if (mLen < 0.01) {
+              if (cmd.grounded) {
+                vx = 0;
+                vz = 0;
+              } else {
+                vx *= Math.pow(0.25, dt);
+                vz *= Math.pow(0.25, dt);
+              }
+            } else {
+              const targetVx = mx * speed;
+              const targetVz = mz * speed;
+              const accel = cmd.grounded ? 26.0 : 10.0;
+              const blend = Math.min(1, accel * dt);
+              vx += (targetVx - vx) * blend;
+              vz += (targetVz - vz) * blend;
+            }
+
             const nextPos = resolveCircleWorldCollision(
-              { x: cmd.position.x + mx * speed * dt, z: cmd.position.z + mz * speed * dt },
+              { x: cmd.position.x + vx * dt, z: cmd.position.z + vz * dt },
               cmd.radius,
               this.activeColliders,
               this.doors,
               cmd.position.y
             );
 
-            cmd.velocity.x = (nextPos.x - cmd.position.x) / dt;
-            cmd.velocity.z = (nextPos.z - cmd.position.z) / dt;
+            cmd.velocity.x = mLen < 0.01 && cmd.grounded ? 0 : (nextPos.x - cmd.position.x) / dt;
+            cmd.velocity.z = mLen < 0.01 && cmd.grounded ? 0 : (nextPos.z - cmd.position.z) / dt;
             cmd.position.x = nextPos.x;
             cmd.position.z = nextPos.z;
           }
@@ -3097,10 +3259,20 @@ export class TacticalSimulation {
           this.bombState.sitePos.z - cmd.position.z
         ) < 2.6;
 
+      const nearBreakerBox =
+        this.breakerBox !== null &&
+        !this.breakerBox.disabled &&
+        Math.hypot(
+          this.breakerBox.position.x - cmd.position.x,
+          this.breakerBox.position.z - cmd.position.z
+        ) < 2.6;
+
       if (canDefuseBomb) {
         this.contextualPrompt = `[E] DEFUSE BOMB (${Math.ceil(this.bombState!.timer)}s LEFT)`;
       } else if (canPlantBomb) {
         this.contextualPrompt = '[E] PLANT 35s BOMB AT VAULT SITE (+$300)';
+      } else if (nearBreakerBox && !isPlanning) {
+        this.contextualPrompt = '[E] DISABLE SECURITY BREAKER BOX (25s GRID SHUTDOWN +$300)';
       } else if (nearbyHostage) {
         this.contextualPrompt =
           nearbyHostage.hostageFollowingId === cmd.id
@@ -3146,6 +3318,8 @@ export class TacticalSimulation {
           this.defuseBomb(cmd);
         } else if (canPlantBomb && !isPlanning) {
           this.plantBomb(cmd);
+        } else if (nearBreakerBox && !isPlanning) {
+          this.disableSecurityGrid(cmd);
         } else if (nearbyHostage && !isPlanning) {
           nearbyHostage.hostageFollowingId =
             nearbyHostage.hostageFollowingId === cmd.id ? null : cmd.id;
@@ -3207,111 +3381,114 @@ export class TacticalSimulation {
 
     const origin = this.getEffectiveEyePos(shooter);
     const pelletCount = shooter.isPlayerControlled ? spec.pellets : 1;
+    const baseBodyDmg = shooter.attachments?.suppressor
+      ? Math.max(1, Math.round(spec.bodyDamage * 0.95))
+      : spec.bodyDamage;
 
     for (let p = 0; p < pelletCount; p++) {
       const pYaw = aimYaw + (pelletCount > 1 ? (this.rand() - 0.5) * 2 * spec.pelletSpread : 0);
       const pPitch = aimPitch + (pelletCount > 1 ? (this.rand() - 0.5) * 2 * spec.pelletSpread : 0);
       const dir = forwardFromYawPitch(pYaw, pPitch);
-      let hit = raycastHitscan(
+      const speed = spec.muzzleVelocity || 160;
+
+      this.activeBullets.push({
+        id: `bul_${++this.eventCounter}`,
+        shooterId: shooter.id,
+        shooterFaction: shooter.faction,
+        weaponId: shooter.weaponId,
+        position: { ...origin },
+        prevPosition: { ...origin },
+        velocity: { x: dir.x * speed, y: dir.y * speed, z: dir.z * speed },
+        speed,
+        baseSpeed: speed,
+        damage: baseBodyDmg,
+        headDamage: spec.headDamage,
+        penetrated: false,
+        age: 0,
+        maxAge: 1.25,
+      });
+    }
+
+    this.pushAudio(
+      shooter.isPlayerControlled ? 'gunshot_player' : 'gunshot_ai',
+      shooter.position,
+      shooter.isPlayerControlled ? 1.0 : 0.88
+    );
+
+    const gunfireNoiseRadius = shooter.attachments?.suppressor ? 18.5 * 0.4 : 18.5;
+    notifyAIOfSound(
+      { x: shooter.position.x, z: shooter.position.z },
+      gunfireNoiseRadius,
+      shooter.faction,
+      this.units,
+      this.doors,
+      this.navGrid
+    );
+  }
+
+  private stepActiveBullets(dt: number): void {
+    for (let i = this.activeBullets.length - 1; i >= 0; i--) {
+      const b = this.activeBullets[i];
+      b.age += dt;
+      if (b.age >= b.maxAge || b.speed < 12) {
+        this.activeBullets.splice(i, 1);
+        continue;
+      }
+
+      const shooter = this.units.find((u) => u.id === b.shooterId);
+      const spec = getWeapon(b.weaponId);
+
+      // Subtle ballistic gravity drop (-4.5 m/s²)
+      b.velocity.y -= 4.5 * dt;
+      b.prevPosition = { ...b.position };
+
+      const dx = b.velocity.x * dt;
+      const dy = b.velocity.y * dt;
+      const dz = b.velocity.z * dt;
+      const segLen = Math.hypot(dx, dy, dz);
+      if (segLen < 1e-4) {
+        this.activeBullets.splice(i, 1);
+        continue;
+      }
+      const dir: Vec3 = { x: dx / segLen, y: dy / segLen, z: dz / segLen };
+      const origin = b.prevPosition;
+
+      const hit = raycastHitscan(
         origin,
         dir,
-        75,
-        shooter.id,
+        segLen,
+        b.shooterId,
         this.activeColliders,
         this.doors,
         this.units
       );
 
-      // Destructible Glass & Breakable Cover: shooting glass shatters it in 1-2 hits & lets bullets pass straight through!
-      if (!hit.unitId && hit.colliderId) {
-        const hitCol = this.activeColliders.find(
-          (c) => c.id === hit.colliderId && c.destructible && !c.breached
-        );
-        if (hitCol) {
-          const hitDmg = hitCol.kind === 'glass' ? Math.max(25, spec.bodyDamage) : spec.bodyDamage;
-          const shattered = this.damageDestructibleCollider(hitCol, hitDmg);
-          if (shattered && hitCol.kind === 'glass') {
-            const stepThrough = 0.18;
-            const remainingDist = Math.max(1, 75 - hit.distance - stepThrough);
-            const behindGlass: Vec3 = {
-              x: hit.point.x + dir.x * stepThrough,
-              y: hit.point.y + dir.y * stepThrough,
-              z: hit.point.z + dir.z * stepThrough,
-            };
-            const thruHit = raycastHitscan(
-              behindGlass,
-              dir,
-              remainingDist,
-              shooter.id,
-              this.activeColliders,
-              this.doors,
-              this.units
-            );
-            hit = {
-              ...thruHit,
-              distance: hit.distance + stepThrough + thruHit.distance,
-            };
+      // Forgiving 0.85m ray-to-point hitbox for shooting cameras, laser emitters & breaker box!
+      const rayHitsPoint = (px: number, py: number, pz: number, hitRad = 0.85): boolean => {
+        const pdx = px - origin.x;
+        const pdy = py - origin.y;
+        const pdz = pz - origin.z;
+        const proj = pdx * dir.x + pdy * dir.y + pdz * dir.z;
+        if (proj < -0.1 || proj > Math.min(segLen, hit.distance) + 0.35) return false;
+        const perpSq = pdx * pdx + pdy * pdy + pdz * pdz - proj * proj;
+        return perpSq <= hitRad * hitRad;
+      };
+
+      if (shooter) {
+        if (this.breakerBox && !this.breakerBox.disabled) {
+          const bp = this.breakerBox.position;
+          if (rayHitsPoint(bp.x, bp.y, bp.z, 0.85)) {
+            this.disableSecurityGrid(shooter);
           }
         }
-      }
-
-      // Breacher Shotgun blasts open closed orange doors & soft drywall walls at close range!
-      if (spec.breachesDoorsAndSoftWalls && hit.distance < 4.5) {
-        if (hit.doorId) {
-          const d = this.doors.find((dr) => dr.id === hit.doorId);
-          if (d && !d.isOpen) this.breachDoor(d, shooter);
-        } else if (hit.colliderId) {
-          this.breachSoftWall(hit.colliderId);
-        }
-      }
-
-      // Wall-Bang Penetration: Rifle / Sniper / Shotgun rounds punch through soft walls & wooden doors with ~45% falloff!
-      let wallBanged = false;
-      if (!hit.unitId && spec.penetratesSoftCover) {
-        const hitSoftWall = hit.colliderId
-          ? this.activeColliders.find((c) => c.id === hit.colliderId && c.kind === 'soft_wall')
-          : null;
-        const hitDoor = hit.doorId ? this.doors.find((d) => d.id === hit.doorId) : null;
-        if (hitSoftWall || hitDoor) {
-          const stepThrough = 0.55;
-          const remainingDist = Math.max(1, 75 - hit.distance - stepThrough);
-          const behindOrigin: Vec3 = {
-            x: hit.point.x + dir.x * stepThrough,
-            y: hit.point.y + dir.y * stepThrough,
-            z: hit.point.z + dir.z * stepThrough,
-          };
-          const penHit = raycastHitscan(
-            behindOrigin,
-            dir,
-            remainingDist,
-            shooter.id,
-            this.activeColliders,
-            this.doors,
-            this.units
-          );
-          wallBanged = true;
-          hit = {
-            ...penHit,
-            distance: hit.distance + stepThrough + penHit.distance,
-          };
-        }
-      }
-
-      // Check shooting out Security Cameras (1 crisp shot destroys camera, cancels lock-on + awards $150!)
-      for (const cam of this.securityCameras) {
-        if (!cam.alive) continue;
-        const dx = cam.position.x - origin.x;
-        const dy = cam.position.y - origin.y;
-        const dz = cam.position.z - origin.z;
-        const dist = Math.hypot(dx, dy, dz);
-        if (dist < hit.distance + 0.5 && dist < 35) {
-          const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / Math.max(0.01, dist);
-          if (dot > 0.992) {
+        for (const cam of this.securityCameras) {
+          if (!cam.alive) continue;
+          if (rayHitsPoint(cam.position.x, cam.position.y, cam.position.z, 0.85)) {
             cam.alive = false;
             cam.alertProgress = 0;
             cam.detectProgress = 0;
             if (shooter.isPlayerControlled) {
-              this.awardCash(150);
+              this.awardCash(200);
               this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.24 };
               this.lastHitKind = 'kill';
               this.lastHitTick = this.tick;
@@ -3319,22 +3496,13 @@ export class TacticalSimulation {
             }
           }
         }
-      }
-
-      // Check shooting out Laser Tripwire wall emitters (1 crisp shot disables beam + awards $150!)
-      for (const laser of this.laserTripwires) {
-        if (!laser.active) continue;
-        for (const ep of [laser.start, laser.end]) {
-          const dx = ep.x - origin.x;
-          const dy = laser.y - origin.y;
-          const dz = ep.z - origin.z;
-          const dist = Math.hypot(dx, dy, dz);
-          if (dist < hit.distance + 0.5 && dist < 28) {
-            const dot = (dx * dir.x + dy * dir.y + dz * dir.z) / Math.max(0.01, dist);
-            if (dot > 0.992) {
+        for (const laser of this.laserTripwires) {
+          if (!laser.active) continue;
+          for (const ep of [laser.start, laser.end]) {
+            if (rayHitsPoint(ep.x, laser.y, ep.z, 0.85)) {
               laser.active = false;
               if (shooter.isPlayerControlled) {
-                this.awardCash(150);
+                this.awardCash(200);
                 this.playerHitMarker = { active: true, killed: true, headshot: false, timer: 0.24 };
                 this.lastHitKind = 'kill';
                 this.lastHitTick = this.tick;
@@ -3346,27 +3514,171 @@ export class TacticalSimulation {
         }
       }
 
+      if (!hit.hit) {
+        b.position = { x: origin.x + dx, y: origin.y + dy, z: origin.z + dz };
+        if (b.position.y <= 0.02) {
+          this.activeBullets.splice(i, 1);
+        }
+        continue;
+      }
+
+      // Breacher Shotgun blasts open closed orange doors & soft drywall walls at close range!
+      if (shooter && spec.breachesDoorsAndSoftWalls && b.age * b.baseSpeed < 4.8) {
+        if (hit.doorId) {
+          const d = this.doors.find((dr) => dr.id === hit.doorId);
+          if (d && !d.isOpen) this.breachDoor(d, shooter);
+        } else if (hit.colliderId) {
+          this.breachSoftWall(hit.colliderId);
+        }
+      }
+
+      // Destructible Glass: shatters in 1-2 hits & bullet flies straight through!
+      if (!hit.unitId && hit.colliderId) {
+        const hitCol = this.activeColliders.find(
+          (c) => c.id === hit.colliderId && c.destructible && !c.breached
+        );
+        if (hitCol) {
+          const hitDmg = hitCol.kind === 'glass' ? Math.max(25, b.damage) : b.damage;
+          const shattered = this.damageDestructibleCollider(hitCol, hitDmg);
+          if (shattered && hitCol.kind === 'glass') {
+            b.position = {
+              x: hit.point.x + dir.x * 0.22,
+              y: hit.point.y + dir.y * 0.22,
+              z: hit.point.z + dir.z * 0.22,
+            };
+            continue;
+          }
+        }
+      }
+
+      // Door Material Ballistics: Glass (shatters in 25 HP), Metal (bulletproof except sniper/lmg), Wood (wall-bang)
+      let forcedRicochet = false;
+      if (!hit.unitId && hit.doorId) {
+        const hitDoor = this.doors.find((d) => d.id === hit.doorId);
+        if (hitDoor && hitDoor.doorMaterial === 'glass') {
+          hitDoor.hp = (hitDoor.hp ?? 25) - b.damage;
+          if (hitDoor.hp <= 0) {
+            hitDoor.isOpen = true;
+            hitDoor.openFraction = 1;
+            hitDoor.breached = true;
+            this.shatterEvents.push({
+              id: `shat_door_${++this.eventCounter}`,
+              colliderId: hitDoor.id,
+              position: { x: hitDoor.centerPos.x, y: hitDoor.height * 0.5, z: hitDoor.centerPos.z },
+              size: {
+                x: hitDoor.axis === 'horizontal' ? hitDoor.width : hitDoor.thickness,
+                y: hitDoor.height,
+                z: hitDoor.axis === 'horizontal' ? hitDoor.thickness : hitDoor.width,
+              },
+              kind: 'glass',
+              timestamp: this.timeSeconds,
+            });
+            this.pushAudio('door_breach', { x: hitDoor.centerPos.x, y: 1.2, z: hitDoor.centerPos.z }, 0.9);
+          }
+          // Bullet passes cleanly through glass door
+          b.speed *= 0.85;
+          b.damage = Math.max(1, Math.round(b.damage * 0.85));
+          b.headDamage = Math.max(1, Math.round(b.headDamage * 0.85));
+          b.velocity = { x: dir.x * b.speed, y: dir.y * b.speed, z: dir.z * b.speed };
+          b.position = {
+            x: hit.point.x + dir.x * 0.25,
+            y: hit.point.y + dir.y * 0.25,
+            z: hit.point.z + dir.z * 0.25,
+          };
+          continue;
+        } else if (hitDoor && hitDoor.doorMaterial === 'metal') {
+          if (!b.penetrated && (b.weaponId === 'sniper' || b.weaponId === 'lmg')) {
+            b.penetrated = true;
+            b.speed *= 0.35;
+            b.damage = Math.max(1, Math.round(b.damage * 0.18));
+            b.headDamage = Math.max(1, Math.round(b.headDamage * 0.18));
+            const curYaw = Math.atan2(-dir.x, -dir.z) + (this.rand() - 0.5) * 0.11;
+            const curPitch =
+              Math.asin(Math.max(-0.99, Math.min(0.99, dir.y))) + (this.rand() - 0.5) * 0.11;
+            const newDir = forwardFromYawPitch(curYaw, curPitch);
+            b.velocity = { x: newDir.x * b.speed, y: newDir.y * b.speed, z: newDir.z * b.speed };
+            b.position = {
+              x: hit.point.x + newDir.x * 0.48,
+              y: hit.point.y + newDir.y * 0.48,
+              z: hit.point.z + newDir.z * 0.48,
+            };
+            this.recentProjectiles.push({
+              id: `proj_${++this.eventCounter}`,
+              tick: this.tick,
+              shooterId: b.shooterId,
+              shooterFaction: b.shooterFaction,
+              origin,
+              end: hit.point,
+              hitUnitId: null,
+              hitZone: 'world',
+              damage: 0,
+              killed: false,
+              wallBanged: true,
+              timestamp: this.timeSeconds,
+            });
+            continue;
+          } else {
+            forcedRicochet = true;
+          }
+        }
+      }
+
+      // Balanced Wall-Bang Penetration: cuts speed by 50%, tumbles ±0.055 rad, drops damage sharply!
+      if (!forcedRicochet && !hit.unitId && !b.penetrated && spec.penetratesSoftCover) {
+        const hitSoftWall = hit.colliderId
+          ? this.activeColliders.find((c) => c.id === hit.colliderId && c.kind === 'soft_wall')
+          : null;
+        const hitDoor = hit.doorId
+          ? this.doors.find((d) => d.id === hit.doorId && d.doorMaterial !== 'metal' && d.doorMaterial !== 'glass')
+          : null;
+        if (hitSoftWall || hitDoor) {
+          const penMult = spec.penetrationDamageMult || 0.24;
+          b.penetrated = true;
+          b.speed *= 0.5;
+          b.damage = Math.max(1, Math.round(b.damage * penMult));
+          b.headDamage = Math.max(1, Math.round(b.headDamage * penMult));
+
+          // Tumble / deflect direction slightly (±0.055 rad)
+          const curYaw = Math.atan2(-dir.x, -dir.z) + (this.rand() - 0.5) * 0.11;
+          const curPitch = Math.asin(Math.max(-0.99, Math.min(0.99, dir.y))) + (this.rand() - 0.5) * 0.11;
+          const newDir = forwardFromYawPitch(curYaw, curPitch);
+          b.velocity = { x: newDir.x * b.speed, y: newDir.y * b.speed, z: newDir.z * b.speed };
+          b.position = {
+            x: hit.point.x + newDir.x * 0.48,
+            y: hit.point.y + newDir.y * 0.48,
+            z: hit.point.z + newDir.z * 0.48,
+          };
+          this.recentProjectiles.push({
+            id: `proj_${++this.eventCounter}`,
+            tick: this.tick,
+            shooterId: b.shooterId,
+            shooterFaction: b.shooterFaction,
+            origin,
+            end: hit.point,
+            hitUnitId: null,
+            hitZone: 'world',
+            damage: 0,
+            killed: false,
+            wallBanged: true,
+            timestamp: this.timeSeconds,
+          });
+          continue;
+        }
+      }
+
+      // Unit Hit Resolution
       let damage = 0;
       let killed = false;
-
-      if (hit.unitId) {
+      if (hit.unitId && shooter) {
         const victim = this.units.find((u) => u.id === hit.unitId);
         if (victim && victim.alive && !victim.hostageRescued && victim.faction !== shooter.faction) {
-          let baseDmg = hit.hitZone === 'head' ? spec.headDamage : spec.bodyDamage;
-          if (shooter.attachments?.suppressor && hit.hitZone === 'body') {
-            baseDmg = Math.max(1, Math.round(baseDmg * 0.95));
-          }
-          // Fair, exciting TTK vs Human Players: scale AI-vs-Human damage by 0.55x and cap AI headshot mult at 1.35x!
+          let rawDmg = hit.hitZone === 'head' ? b.headDamage : b.damage;
           if (!shooter.isPlayerControlled && victim.isPlayerControlled) {
             if (hit.hitZone === 'head') {
-              baseDmg = Math.min(spec.headDamage, Math.round(spec.bodyDamage * 1.35));
+              rawDmg = Math.min(b.headDamage, Math.round(b.damage * 1.35));
             }
-            baseDmg = Math.max(1, Math.round(baseDmg * 0.55));
+            rawDmg = Math.min(28, Math.max(1, Math.round(rawDmg * 0.38)));
           }
-          const rawDmg = wallBanged
-            ? Math.max(1, Math.round(baseDmg * (spec.penetrationDamageMult || 0.55)))
-            : baseDmg;
-          // Kevlar Armor absorbs 45% of bodyshots until depleted
           let absorbed = 0;
           if (hit.hitZone === 'body' && victim.armor > 0) {
             absorbed = Math.min(victim.armor, Math.round(rawDmg * 0.45));
@@ -3381,12 +3693,12 @@ export class TacticalSimulation {
           if (victim.isPlayerControlled) {
             this.lastDamageFrom = { x: shooter.position.x, z: shooter.position.z };
             this.lastDamageTick = this.tick;
+            this.playerLastHurtTime = this.timeSeconds;
           }
 
           const isCivilian =
             victim.role === 'normie' || victim.role === 'vip' || victim.role === 'hostage';
 
-          // Track combat damage & headshot accuracy for Round-End MVP Summary
           if (!isCivilian) {
             this.roundDamageByUnit.set(
               shooter.id,
@@ -3397,13 +3709,11 @@ export class TacticalSimulation {
             if (hit.hitZone === 'head') hsRec.headshots++;
             this.roundHitsByUnit.set(shooter.id, hsRec);
           } else if (victim.role === 'hostage' && shooter.isPlayerControlled && victim.health > 0) {
-            // Hurting a hostage triggers immediate Reputation penalty, fine & Bounty!
             this.awardCash(-250);
             this.moralStanding.setBountyActive(true);
             this.moralStanding.applyShift(-12, `Injured Hostage (${victim.callsign})`, this.tick);
           }
 
-          // Make living non-player combatants immediately snap toward & shoot back at attackers!
           if (!victim.isPlayerControlled && !isCivilian && victim.health > 0) {
             victim.lastSeenTargetPos = { x: shooter.position.x, z: shooter.position.z };
             victim.investigatePos = { x: shooter.position.x, z: shooter.position.z };
@@ -3437,7 +3747,6 @@ export class TacticalSimulation {
                 weaponName: spec.name,
                 headshot: hit.hitZone === 'head',
               };
-              // Killstreak Reward: 3 hostile kills within 10s triggers 8s ADRENALINE (2x reload + move boost)!
               const killWindow = this.unitKillTimestamps.get(shooter.id) ?? [];
               killWindow.push(this.timeSeconds);
               const recent = killWindow.filter((t) => this.timeSeconds - t <= 10.0);
@@ -3445,18 +3754,12 @@ export class TacticalSimulation {
                 shooter.adrenalineTimer = 8.0;
                 this.unitKillTimestamps.set(shooter.id, []);
                 this.pushAudio('getaway_trigger', shooter.position, 0.95);
-                if (shooter.isPlayerControlled) {
-                  this.awardCash(200);
-                }
+                if (shooter.isPlayerControlled) this.awardCash(200);
               } else {
                 this.unitKillTimestamps.set(shooter.id, recent);
               }
             }
-
-            if (victim.carryingObjective) {
-              this.dropObjective(victim);
-            }
-
+            if (victim.carryingObjective) this.dropObjective(victim);
             this.killFeed.unshift({
               id: `kf_${++this.eventCounter}`,
               time: this.timeSeconds,
@@ -3467,7 +3770,6 @@ export class TacticalSimulation {
               headshot: hit.hitZone === 'head',
             });
             if (this.killFeed.length > 6) this.killFeed.length = 6;
-
             if (victim.role === 'normie' || victim.role === 'hostage') {
               this.normieCasualties++;
             }
@@ -3485,10 +3787,12 @@ export class TacticalSimulation {
                 this.moralStanding.setBountyActive(true);
                 this.moralStanding.applyShift(-20, `Normie Bystander Casualty (${victim.callsign})`, this.tick);
               } else if (this.playerFaction === 'order') {
-                this.awardCash(hit.hitZone === 'head' ? 450 : 300);
+                this.awardCash((hit.hitZone === 'head' ? 450 : 300) + 100);
+                this.killSpeedTimer = 1.6;
                 this.moralStanding.applyShift(+4, `Neutralized Rat (${victim.callsign})`, this.tick);
               } else {
-                this.awardCash(hit.hitZone === 'head' ? 450 : 300);
+                this.awardCash((hit.hitZone === 'head' ? 450 : 300) + 100);
+                this.killSpeedTimer = 1.6;
                 this.moralStanding.applyShift(-4, `Downed Enforcer (${victim.callsign})`, this.tick);
               }
             }
@@ -3527,37 +3831,27 @@ export class TacticalSimulation {
         }
       }
 
+      const isShallowRicochet =
+        forcedRicochet || (!hit.unitId && (Math.abs(dir.x) < 0.28 || Math.abs(dir.z) < 0.28));
+
       this.recentProjectiles.push({
         id: `proj_${++this.eventCounter}`,
         tick: this.tick,
-        shooterId: shooter.id,
-        shooterFaction: shooter.faction,
+        shooterId: b.shooterId,
+        shooterFaction: b.shooterFaction,
         origin,
         end: hit.point,
         hitUnitId: hit.unitId,
         hitZone: hit.hitZone,
         damage,
         killed,
-        wallBanged,
+        wallBanged: b.penetrated,
+        ricochet: isShallowRicochet,
         timestamp: this.timeSeconds,
       });
+
+      this.activeBullets.splice(i, 1);
     }
-
-    this.pushAudio(
-      shooter.isPlayerControlled ? 'gunshot_player' : 'gunshot_ai',
-      shooter.position,
-      shooter.isPlayerControlled ? 1.0 : 0.88
-    );
-
-    const gunfireNoiseRadius = shooter.attachments?.suppressor ? 18.5 * 0.4 : 18.5;
-    notifyAIOfSound(
-      { x: shooter.position.x, z: shooter.position.z },
-      gunfireNoiseRadius,
-      shooter.faction,
-      this.units,
-      this.doors,
-      this.navGrid
-    );
   }
 
   private toggleDoorManual(door: DoorState, unit: UnitState): void {
@@ -4310,6 +4604,12 @@ export class TacticalSimulation {
       moralStanding: this.moralStanding.getSnapshot(),
       tournament: this.tournament.getState(),
       recentProjectiles: this.recentProjectiles,
+      activeBullets: this.activeBullets.map((b) => ({
+        ...b,
+        position: { ...b.position },
+        prevPosition: { ...b.prevPosition },
+        velocity: { ...b.velocity },
+      })),
       recentAudio: this.recentAudio,
       recentDamage: this.recentDamage,
       killFeed: this.killFeed,
@@ -4354,6 +4654,7 @@ export class TacticalSimulation {
       playerAdrenalineTimer: cmd.adrenalineTimer,
       playerSmokes: cmd.smokes,
       playerC4: cmd.c4Charges ?? 0,
+      playerDrones: cmd.drones ?? 0,
       roundSummary: this.roundSummary ? { ...this.roundSummary } : null,
       hostageStats,
       doubleOrNothingStreak: this.doubleOrNothingStreak,
@@ -4376,6 +4677,9 @@ export class TacticalSimulation {
         : null,
       securityCameras: this.securityCameras,
       laserTripwires: this.laserTripwires,
+      breakerBox: this.breakerBox
+        ? { ...this.breakerBox, position: { ...this.breakerBox.position } }
+        : null,
     };
   }
 }

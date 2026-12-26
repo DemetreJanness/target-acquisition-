@@ -191,6 +191,15 @@ export interface ChaseRoadSegment {
   themeColor: string;
 }
 
+export interface ChaseBoostPad {
+  id: string;
+  x: number;
+  z: number;
+  width: number;
+  length: number;
+  cooldown: number;
+}
+
 export interface ChaseState {
   active: boolean;
   seat: VehicleSeat;
@@ -236,6 +245,7 @@ export interface ChaseState {
   rearSmokes?: Vec3[];
   steerAngle?: number; // -1..+1 normalized steering for 3D cockpit wheel
   driftExitBoostTimer?: number;
+  boostPads?: ChaseBoostPad[];
 }
 
 export interface Waypoint {
@@ -284,6 +294,7 @@ export interface UnitState {
   flashbangs: number;
   smokes: number;
   c4Charges?: number;
+  drones?: number;
   lean: number; // -1 (left) .. 0 (center) .. +1 (right)
   ads?: boolean;
   adsBlend?: number; // 0..1 smooth Right-Click ADS / zoom blend
@@ -359,6 +370,8 @@ export interface DoorState {
   openFraction: number; // 0 = closed, 1 = fully open (90 deg)
   breached: boolean;
   isExterior: boolean;
+  doorMaterial?: 'glass' | 'wood' | 'metal';
+  hp?: number;
   /** Stack-up anchor positions on both sides of the doorway */
   stackAnchors: {
     sideA: [Vec2, Vec2]; // South or West side (left/right of doorway)
@@ -489,6 +502,7 @@ export interface ReconState {
   mode: 'drone' | 'cctv';
   dronePos: Vec3;
   droneYaw: number;
+  dronePitch?: number;
   activeCamIdx: number;
   taggedUnitIds: string[];
 }
@@ -552,7 +566,25 @@ export interface ProjectileEvent {
   damage: number;
   killed: boolean;
   wallBanged?: boolean;
+  ricochet?: boolean;
   timestamp: number;
+}
+
+export interface ActiveBullet {
+  id: string;
+  shooterId: string;
+  shooterFaction: Faction;
+  weaponId: WeaponId;
+  position: Vec3;
+  prevPosition: Vec3;
+  velocity: Vec3;
+  speed: number;
+  baseSpeed: number;
+  damage: number;
+  headDamage: number;
+  penetrated: boolean;
+  age: number;
+  maxAge: number;
 }
 
 export interface AudioEvent {
@@ -791,6 +823,7 @@ export interface MatchSnapshot {
   moralStanding: MoralStandingSnapshot;
   tournament: TournamentState;
   recentProjectiles: ProjectileEvent[];
+  activeBullets: ActiveBullet[];
   recentAudio: AudioEvent[];
   recentDamage: DamageNumberEvent[];
   killFeed: KillFeedEntry[];
@@ -835,6 +868,7 @@ export interface MatchSnapshot {
   playerAdrenalineTimer: number;
   playerSmokes: number;
   playerC4: number;
+  playerDrones?: number;
   roundSummary: RoundSummary | null;
   hostageStats: HostageStats;
   doubleOrNothingStreak: number;
@@ -847,6 +881,13 @@ export interface MatchSnapshot {
   finalKillReplay: FinalKillReplay | null;
   securityCameras: SecurityCameraState[];
   laserTripwires: LaserTripwireState[];
+  breakerBox?: BreakerBoxState | null;
+}
+
+export interface BreakerBoxState {
+  position: Vec3;
+  disabled: boolean;
+  cooldown: number;
 }
 
 export interface SecurityCameraState {

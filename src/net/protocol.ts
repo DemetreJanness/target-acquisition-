@@ -61,6 +61,7 @@ export interface ServerListing {
   phase: TournamentPhase;
   chaseActive: boolean;
   isOfficial: boolean;
+  autoBalanceTeams?: boolean;
   createdAt: number;
 }
 
@@ -70,6 +71,7 @@ export interface CreateRoomRequest {
   scenarioId: ScenarioId;
   squadsPerFaction: number;
   mapSeed: number;
+  autoBalanceTeams?: boolean;
 }
 
 export interface QuickMatchRequest {
@@ -244,4 +246,8 @@ export type ServerMessage =
       type: 'pong';
       clientTime: number;
       serverTime: number;
+    }
+  | {
+      type: 'error';
+      message: string;
     };

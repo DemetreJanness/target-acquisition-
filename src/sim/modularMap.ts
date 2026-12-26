@@ -11,12 +11,12 @@ export interface MapCatalogEntry {
 }
 
 export const MAP_CATALOG: MapCatalogEntry[] = [
-  { seed: 404, code: 'M01', name: 'VAULT BANK', archetype: 'vault_bank', subtitle: 'Classic Compound 04 Heist' },
-  { seed: 101, code: 'M02', name: 'DOCKSIDE WAREHOUSE', archetype: 'dockside_warehouse', subtitle: 'Shipping Container Lanes' },
-  { seed: 207, code: 'M03', name: 'PENTHOUSE SUITE', archetype: 'penthouse_suite', subtitle: 'Glass Atrium & Exec Wings' },
-  { seed: 512, code: 'M04', name: 'ROADSIDE MOTEL', archetype: 'roadside_motel', subtitle: 'U-Courtyard & Safe Room' },
+  { seed: 404, code: 'M01', name: 'GRAND ATRIUM BANK', archetype: 'vault_bank', subtitle: 'Open Rotunda, Teller Cover & Rear Vault' },
+  { seed: 101, code: 'M02', name: 'CARGO KILLHOUSE', archetype: 'dockside_warehouse', subtitle: 'Shipping Container Maze & Flank Alleys' },
+  { seed: 207, code: 'M03', name: 'GLASS PENTHOUSE', archetype: 'penthouse_suite', subtitle: 'L-Lounge Glass Sightlines & Service Wing' },
+  { seed: 512, code: 'M04', name: 'SUBURBAN SAFE HOUSE', archetype: 'roadside_motel', subtitle: 'Front Porch, Side Garage & Kitchen Loop' },
   { seed: 777, code: 'M05', name: 'FINANCIAL EXCHANGE', archetype: 'vault_bank', subtitle: 'Trading Floor Vault Variant' },
-  { seed: 108, code: 'M06', name: 'SUBWAY CONCOURSE', archetype: 'dockside_warehouse', subtitle: 'Twin-Platform Transit Hub' },
+  { seed: 108, code: 'M06', name: 'TRIPLE-LANE MARKET', archetype: 'dockside_warehouse', subtitle: 'West Long Alley, Mid Window & East Catwalk' },
   { seed: 114, code: 'M07', name: 'DATA CENTER', archetype: 'penthouse_suite', subtitle: 'Cold-Aisle Server Labyrinth' },
   { seed: 121, code: 'M08', name: 'ART GALLERY', archetype: 'penthouse_suite', subtitle: 'Open Rotunda & Vault Wings' },
   { seed: 135, code: 'M09', name: 'NIGHTCLUB VIP', archetype: 'roadside_motel', subtitle: 'Neon Dancefloor & VIP Booths' },
@@ -161,7 +161,8 @@ function makeDoor(
   width: number,
   axis: 'horizontal' | 'vertical',
   swingDir: 1 | -1,
-  isExterior: boolean
+  isExterior: boolean,
+  doorMaterial?: 'glass' | 'wood' | 'metal'
 ): Omit<DoorState, 'isOpen' | 'openFraction' | 'breached'> {
   const half = width / 2;
   const hingePos: Vec2 =
@@ -210,6 +211,21 @@ function makeDoor(
           ] as [Vec2, Vec2],
         };
 
+  const resolvedMaterial: 'glass' | 'wood' | 'metal' =
+    doorMaterial ??
+    (isExterior && (id === 'door_main' || id === 'door_main_e')
+      ? 'glass'
+      : id.includes('vault') ||
+          id.includes('sec') ||
+          id.includes('rear') ||
+          id.includes('side') ||
+          id.includes('airlock') ||
+          id.includes('core') ||
+          id.includes('cage') ||
+          /VAULT|SECURITY|REAR|SERVICE|EXIT|HATCH|LOCK|ARMORY|SERVER/i.test(label)
+        ? 'metal'
+        : 'wood');
+
   return {
     id,
     label,
@@ -221,6 +237,8 @@ function makeDoor(
     axis,
     swingDir,
     isExterior,
+    doorMaterial: resolvedMaterial,
+    hp: resolvedMaterial === 'glass' ? 25 : undefined,
     stackAnchors,
   };
 }
@@ -1253,6 +1271,110 @@ function injectInteriorGlassPartitions(map: MapData): MapData {
 }
 
 /**
+ * Splits South, West, and East exterior shell walls around real 2.6m-wide destructible glass
+ * windows (minY: 0.9, maxY: 2.5, hp: 25) with 0.9m vaultable sills and 2.5..maxY headers.
+ * Preserves exact 2D footprint so A* reachability is 100% unchanged across all 30 maps.
+ */
+function injectExteriorWindows(map: MapData): MapData {
+  const fp = map.buildingFootprint;
+  const out: AABB[] = [];
+  let southCount = 0;
+  let westCount = 0;
+  let eastCount = 0;
+
+  for (const c of map.colliders) {
+    if (c.kind !== 'wall' || c.minY > 0.05 || c.maxY < 2.6) {
+      out.push(c);
+      continue;
+    }
+    const isSouth = Math.abs(c.minZ - fp.maxZ) < 0.6 && Math.abs(c.maxZ - fp.maxZ) < 0.6;
+    const isWest = Math.abs(c.minX - fp.minX) < 0.6 && Math.abs(c.maxX - fp.minX) < 0.6;
+    const isEast = Math.abs(c.minX - fp.maxX) < 0.6 && Math.abs(c.maxX - fp.maxX) < 0.6;
+
+    if (isSouth && southCount < 2 && c.maxX - c.minX >= 4.6) {
+      southCount++;
+      const wx = (c.minX + c.maxX) * 0.5;
+      const wMin = wx - 1.3;
+      const wMax = wx + 1.3;
+      const cz = (c.minZ + c.maxZ) * 0.5;
+      out.push({ ...c, id: `${c.id}_wl`, maxX: wMin });
+      out.push({
+        ...c,
+        id: `${c.id}_sill`,
+        minX: wMin,
+        maxX: wMax,
+        minY: 0,
+        maxY: 0.9,
+        kind: 'cover',
+        blocksSight: false,
+        blocksMovement: true,
+      });
+      out.push({ ...c, id: `${c.id}_hdr`, minX: wMin, maxX: wMax, minY: 2.5 });
+      out.push({
+        id: `ext_win_s_${southCount}_${c.id}`,
+        minX: wMin,
+        maxX: wMax,
+        minY: 0.9,
+        maxY: 2.5,
+        minZ: cz - 0.08,
+        maxZ: cz + 0.08,
+        kind: 'glass',
+        blocksSight: false,
+        blocksMovement: true,
+        destructible: true,
+        hp: 25,
+        maxHp: 25,
+      });
+      out.push({ ...c, id: `${c.id}_wr`, minX: wMax });
+      continue;
+    }
+
+    if ((isWest && westCount < 1 || isEast && eastCount < 1) && c.maxZ - c.minZ >= 4.6) {
+      const side = isWest ? 'w' : 'e';
+      if (isWest) westCount++;
+      else eastCount++;
+      const wz = (c.minZ + c.maxZ) * 0.5;
+      const wMin = wz - 1.3;
+      const wMax = wz + 1.3;
+      const cx = (c.minX + c.maxX) * 0.5;
+      out.push({ ...c, id: `${c.id}_wn`, maxZ: wMin });
+      out.push({
+        ...c,
+        id: `${c.id}_sill`,
+        minZ: wMin,
+        maxZ: wMax,
+        minY: 0,
+        maxY: 0.9,
+        kind: 'cover',
+        blocksSight: false,
+        blocksMovement: true,
+      });
+      out.push({ ...c, id: `${c.id}_hdr`, minZ: wMin, maxZ: wMax, minY: 2.5 });
+      out.push({
+        id: `ext_win_${side}_${c.id}`,
+        minX: cx - 0.08,
+        maxX: cx + 0.08,
+        minY: 0.9,
+        maxY: 2.5,
+        minZ: wMin,
+        maxZ: wMax,
+        kind: 'glass',
+        blocksSight: false,
+        blocksMovement: true,
+        destructible: true,
+        hp: 25,
+        maxHp: 25,
+      });
+      out.push({ ...c, id: `${c.id}_ws`, minZ: wMax });
+      continue;
+    }
+
+    out.push(c);
+  }
+  return { ...map, colliders: out };
+}
+
+/**
  * M6+ Procedural 25-Location Multi-Map Assembler.
  * Deterministically builds all 25 named locations in `MAP_CATALOG` (plus any arbitrary seed)
  * across 8 distinct CQB floorplans, cover packs, soft breachable walls, and wing flips.
@@ -1319,5 +1441,5 @@ export function assembleModularMap(seed: number): MapData {
 
   const mirrorWings = bp ? bp.mirror : seed > 600 && rand() > 0.45;
   const finalMap = mirrorWings ? applyWingMirror(base) : base;
-  return injectInteriorGlassPartitions(finalMap);
+  return injectExteriorWindows(injectInteriorGlassPartitions(finalMap));
 }

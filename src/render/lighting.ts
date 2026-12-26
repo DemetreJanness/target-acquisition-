@@ -10,6 +10,15 @@ import type { LocationArchetype } from '../sim/types';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high';
 
+export interface GraphicsAdvancedOptions {
+  resolutionScale?: number;
+  shadowQuality?: 'off' | 'medium' | 'high';
+  bloomEnabled?: boolean;
+  volumetricsEnabled?: boolean;
+  antiAliasing?: 'off' | 'fxaa' | 'smaa';
+  brightness?: number;
+}
+
 export type AtmosphereId = 'dusk_metro' | 'overcast_dawn' | 'neon_night' | 'high_noon';
 
 export interface AtmospherePreset {
@@ -208,6 +217,7 @@ export function resolveAtmospherePreset(
 export interface GraphicsController {
   render(dt: number): void;
   setQuality(q: GraphicsQuality): void;
+  applyOptions(opts: GraphicsAdvancedOptions): void;
   getQuality(): GraphicsQuality;
   setAtmosphere(archetype: LocationArchetype, seed: number): AtmospherePreset;
   resize(w: number, h: number): void;
@@ -381,6 +391,12 @@ export function setupGraphics(
 
   // 3. Mutable pipeline state
   let currentQuality: GraphicsQuality = quality;
+  let resolutionScale = 1.0;
+  let shadowMode: 'off' | 'medium' | 'high' = quality === 'low' ? 'off' : quality;
+  let bloomEnabled = quality !== 'low';
+  let volumetricsEnabled = quality !== 'low';
+  let aaMode: 'off' | 'fxaa' | 'smaa' = quality === 'low' ? 'off' : quality === 'high' ? 'smaa' : 'fxaa';
+  let brightnessMult = 1.0;
   let disposed = false;
   let blackoutActive = false;
   let blackoutBlend = 0;
@@ -410,9 +426,9 @@ export function setupGraphics(
 
   const getPixelRatioForQuality = (q: GraphicsQuality): number => {
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    if (q === 'low') return Math.min(dpr, 1.0);
-    if (q === 'medium') return Math.min(dpr, 1.5);
-    return Math.min(dpr, 2.0);
+    const baseCap = q === 'low' ? 1.0 : q === 'medium' ? 1.5 : 2.0;
+    const scaled = Math.min(dpr, baseCap) * resolutionScale;
+    return Math.max(0.5, Math.min(2.5, scaled));
   };
 
   const disposeComposer = (): void => {
@@ -457,7 +473,8 @@ export function setupGraphics(
 
   const buildComposer = (q: GraphicsQuality): void => {
     disposeComposer();
-    if (q === 'low') return;
+    const needsPost = bloomEnabled || volumetricsEnabled || aaMode !== 'off';
+    if (!needsPost) return;
 
     const pr = renderer.getPixelRatio();
     const effW = Math.max(1, Math.floor(viewportW * pr));
@@ -470,33 +487,33 @@ export function setupGraphics(
     renderPass = new RenderPass(scene, camera);
     composer.addPass(renderPass);
 
-    // Gentle HDR bloom so muzzle flashes, NOS cones, streetlamps, and extraction rings glow
-    // without washing out tactical faction silhouettes or floor grid readability.
-    const bloomStrength = q === 'high' ? 0.36 : 0.28;
-    const bloomRadius = q === 'high' ? 0.40 : 0.32;
-    const bloomThreshold = q === 'high' ? 0.86 : 0.90;
-    bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(viewportW, viewportH),
-      bloomStrength,
-      bloomRadius,
-      bloomThreshold
-    );
-    composer.addPass(bloomPass);
+    if (bloomEnabled) {
+      const bloomStrength = q === 'high' ? 0.36 : 0.28;
+      const bloomRadius = q === 'high' ? 0.40 : 0.32;
+      const bloomThreshold = q === 'high' ? 0.86 : 0.90;
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(viewportW, viewportH),
+        bloomStrength,
+        bloomRadius,
+        bloomThreshold
+      );
+      composer.addPass(bloomPass);
+    }
 
-    // GPU Screen-Space Volumetric Atmosphere & God-Ray Scattering Pass (medium=7 taps, high=12 taps)
-    volumetricPass = new ShaderPass(VolumetricAtmosphereShader);
-    volumetricPass.material.uniforms['uSamples'].value = q === 'high' ? 12.0 : 7.0;
-    volumetricPass.material.uniforms['uSunColor'].value.setHex(preset.skyGlow);
-    composer.addPass(volumetricPass);
+    if (volumetricsEnabled) {
+      volumetricPass = new ShaderPass(VolumetricAtmosphereShader);
+      volumetricPass.material.uniforms['uSamples'].value = q === 'high' ? 12.0 : 7.0;
+      volumetricPass.material.uniforms['uSunColor'].value.setHex(preset.skyGlow);
+      composer.addPass(volumetricPass);
+    }
 
-    // Apply ACES tone mapping + Linear -> sRGB conversion
     outputPass = new OutputPass();
     composer.addPass(outputPass);
 
-    if (q === 'high') {
+    if (aaMode === 'smaa') {
       smaaPass = new SMAAPass(effW, effH);
       composer.addPass(smaaPass);
-    } else {
+    } else if (aaMode === 'fxaa') {
       fxaaPass = new ShaderPass(FXAAShader);
       syncFxaaResolution();
       composer.addPass(fxaaPass);
@@ -541,7 +558,7 @@ export function setupGraphics(
     fog.color.copy(baseFogColor);
     fog.near = next.fogNear;
     fog.far = next.fogFar;
-    renderer.toneMappingExposure = next.exposure;
+    renderer.toneMappingExposure = preset.exposure * brightnessMult;
 
     if (scene.background instanceof THREE.Color) {
       scene.background.setHex(next.skyZenith);
@@ -556,13 +573,14 @@ export function setupGraphics(
 
     const pr = getPixelRatioForQuality(q);
     renderer.setPixelRatio(pr);
-    renderer.setSize(viewportW, viewportH, false);
+    renderer.setSize(viewportW, viewportH, true);
+    renderer.toneMappingExposure = preset.exposure * brightnessMult;
 
-    const enableShadows = q !== 'low';
+    const enableShadows = shadowMode !== 'off';
     renderer.shadowMap.enabled = enableShadows;
     keyLight.castShadow = enableShadows;
 
-    const nextMapSize = q === 'high' ? 2048 : 1024;
+    const nextMapSize = shadowMode === 'high' ? 2048 : 1024;
     if (enableShadows && (shadowMapSize !== nextMapSize || !keyLight.shadow.map)) {
       shadowMapSize = nextMapSize;
       keyLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
@@ -660,7 +678,7 @@ export function setupGraphics(
         .lerp(blackoutFogColor, blackoutBlend);
 
       // Update GPU Volumetric Atmosphere god-ray screen projection & scattering intensity
-      if (volumetricPass && currentQuality !== 'low') {
+      if (volumetricPass && volumetricsEnabled) {
         camera.getWorldPosition(tmpCamPos);
         camera.getWorldDirection(tmpCamDir);
         tmpSunDir.copy(keyOffset).normalize();
@@ -688,7 +706,7 @@ export function setupGraphics(
           0.22 + blackoutBlend * 0.25 + alarmPulse * 0.1;
       }
 
-      if (composer && currentQuality !== 'low') {
+      if (composer) {
         composer.render(safeDt);
       } else {
         renderer.render(scene, camera);
@@ -697,8 +715,43 @@ export function setupGraphics(
 
     setQuality(q: GraphicsQuality): void {
       if (disposed) return;
-      if (q === currentQuality && (q === 'low' || composer !== null)) return;
+      shadowMode = q === 'low' ? 'off' : q;
+      bloomEnabled = q !== 'low';
+      volumetricsEnabled = q !== 'low';
+      aaMode = q === 'low' ? 'off' : q === 'high' ? 'smaa' : 'fxaa';
       applyQuality(q, false);
+    },
+
+    applyOptions(opts: GraphicsAdvancedOptions): void {
+      if (disposed) return;
+      let changed = false;
+      if (typeof opts.resolutionScale === 'number' && Math.abs(opts.resolutionScale - resolutionScale) > 0.001) {
+        resolutionScale = Math.max(0.5, Math.min(1.5, opts.resolutionScale));
+        changed = true;
+      }
+      if (opts.shadowQuality && opts.shadowQuality !== shadowMode) {
+        shadowMode = opts.shadowQuality;
+        changed = true;
+      }
+      if (typeof opts.bloomEnabled === 'boolean' && opts.bloomEnabled !== bloomEnabled) {
+        bloomEnabled = opts.bloomEnabled;
+        changed = true;
+      }
+      if (typeof opts.volumetricsEnabled === 'boolean' && opts.volumetricsEnabled !== volumetricsEnabled) {
+        volumetricsEnabled = opts.volumetricsEnabled;
+        changed = true;
+      }
+      if (opts.antiAliasing && opts.antiAliasing !== aaMode) {
+        aaMode = opts.antiAliasing;
+        changed = true;
+      }
+      if (typeof opts.brightness === 'number' && Math.abs(opts.brightness - brightnessMult) > 0.001) {
+        brightnessMult = Math.max(0.75, Math.min(1.4, opts.brightness));
+        renderer.toneMappingExposure = preset.exposure * brightnessMult;
+      }
+      if (changed) {
+        applyQuality(currentQuality, false);
+      }
     },
 
     getQuality(): GraphicsQuality {
@@ -713,7 +766,7 @@ export function setupGraphics(
       viewportH = Math.max(1, Math.floor(h));
       const pr = getPixelRatioForQuality(currentQuality);
       renderer.setPixelRatio(pr);
-      renderer.setSize(viewportW, viewportH, false);
+      renderer.setSize(viewportW, viewportH, true);
 
       if (composer) {
         composer.setPixelRatio(pr);
@@ -721,6 +774,9 @@ export function setupGraphics(
       }
       if (bloomPass) {
         bloomPass.resolution.set(viewportW, viewportH);
+      }
+      if (smaaPass) {
+        smaaPass.setSize(Math.max(1, Math.floor(viewportW * pr)), Math.max(1, Math.floor(viewportH * pr)));
       }
       syncFxaaResolution();
     },
