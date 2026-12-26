@@ -1012,6 +1012,11 @@ function bootstrap(): void {
         }
       : sim.getSnapshot();
 
+    // Release pointer lock automatically once the Round Complete summary screen appears so buttons are immediately clickable
+    if (snapshot.roundOver && !snapshot.finalKillReplay?.active && input.pointerLocked) {
+      input.releasePointerLock();
+    }
+
     // Waiting spectators stay in Top-Down; active Getaway Chase always forces FPS Cockpit/Chase Cam!
     if (netClient.isConnected() && netClient.state.isSpectator && cameraCtrl.mode !== 'topdown') {
       cameraCtrl.setMode('topdown', snapshot);

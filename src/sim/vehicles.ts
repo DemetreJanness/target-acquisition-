@@ -675,34 +675,62 @@ function computeGearAndRpm(speedAbs: number): { gear: number; rpm: number } {
   return { gear: 6, rpm: 0.95 };
 }
 
-function buildSolidChaseColliders(chase: ChaseState, _map: MapData): AABB[] {
-  // Clean 6-lane curved interstate: compound building + only the 2 active Heat 3/4 Police Roadblocks (zero random wall clutter!)
-  const solidColliders: AABB[] = [
-    {
-      id: 'veh_compound_core',
-      minX: -20.2,
-      maxX: 11.2,
-      minY: 0,
-      maxY: 3.2,
-      minZ: -20.2,
-      maxZ: 20.2,
-      kind: 'wall',
-      blocksSight: true,
-      blocksMovement: true,
-    },
-    {
-      id: 'veh_compound_se',
-      minX: 11.2,
-      maxX: 20.2,
-      minY: 0,
-      maxY: 3.2,
-      minZ: -11.2,
-      maxZ: 20.2,
-      kind: 'wall',
-      blocksSight: true,
-      blocksMovement: true,
-    },
-  ];
+function buildSolidChaseColliders(chase: ChaseState, map: MapData): AABB[] {
+  // Clean 6-lane curved interstate: compound building (mirrored if van bay is on West side) + only the 2 active Heat 3/4 Police Roadblocks
+  const mirrored = map.extractionZone.vanCenter.x < 0;
+  const solidColliders: AABB[] = mirrored
+    ? [
+        {
+          id: 'veh_compound_core',
+          minX: -11.2,
+          maxX: 20.2,
+          minY: 0,
+          maxY: 3.2,
+          minZ: -20.2,
+          maxZ: 20.2,
+          kind: 'wall',
+          blocksSight: true,
+          blocksMovement: true,
+        },
+        {
+          id: 'veh_compound_sw',
+          minX: -20.2,
+          maxX: -11.2,
+          minY: 0,
+          maxY: 3.2,
+          minZ: -11.2,
+          maxZ: 20.2,
+          kind: 'wall',
+          blocksSight: true,
+          blocksMovement: true,
+        },
+      ]
+    : [
+        {
+          id: 'veh_compound_core',
+          minX: -20.2,
+          maxX: 11.2,
+          minY: 0,
+          maxY: 3.2,
+          minZ: -20.2,
+          maxZ: 20.2,
+          kind: 'wall',
+          blocksSight: true,
+          blocksMovement: true,
+        },
+        {
+          id: 'veh_compound_se',
+          minX: 11.2,
+          maxX: 20.2,
+          minY: 0,
+          maxY: 3.2,
+          minZ: -11.2,
+          maxZ: 20.2,
+          kind: 'wall',
+          blocksSight: true,
+          blocksMovement: true,
+        },
+      ];
 
   for (const rb of chase.roadblocks ?? []) {
     if (!rb.active) continue;
@@ -1352,17 +1380,11 @@ export function stepGetawayChase(
   }
 
   const ez = chase.escapeZone;
-  const ezCx = (ez.minX + ez.maxX) / 2;
-  const ezCz = (ez.minZ + ez.maxZ) / 2;
-  chase.distanceToEscape = Math.hypot(ezCx - van.position.x, ezCz - van.position.z);
+  chase.distanceToEscape = Math.max(0, van.position.z - ez.maxZ);
   result.comboCashBonus = chase.comboCashBonus ?? 0;
 
-  if (
-    van.position.x >= ez.minX &&
-    van.position.x <= ez.maxX &&
-    van.position.z >= ez.minZ &&
-    van.position.z <= ez.maxZ
-  ) {
+  // Crossing the Escape Portal finish line (z <= ez.maxZ) across ANY lane ends the pursuit cleanly — never stuck at the end wall!
+  if (van.position.z <= ez.maxZ) {
     const bonus = chase.comboCashBonus ?? 0;
     result.outcome = 'escaped';
     result.reason = `BRIDGE FINALE ESCAPE — ${chase.takedowns} TAKEDOWNS • ${chase.nearMisses} NEAR MISSES • +$${bonus} COMBO BONUS`;
@@ -1580,25 +1602,44 @@ function stepHumanDrivenNFS(
 
 function stepAIWheelmanVehicle(
   v: VehicleState,
-  waypoints: Vec2[],
+  _waypoints: Vec2[],
   colliders: AABB[],
   chase: ChaseState,
   dt: number,
   evasiveChase = false
 ): void {
-  if (waypoints.length === 0) return;
-  const target = waypoints[Math.min(v.loopWaypointIdx, waypoints.length - 1)];
-  const dx = target.x - v.position.x;
-  const dz = target.z - v.position.z;
-  const dist = Math.hypot(dx, dz);
+  // Dynamically follow the curved 6-lane interstate northbound toward the Escape Portal so the AI NEVER turns around or gets stuck!
+  const lookZ = Math.max(chase.escapeZone.maxZ - 8.0, v.position.z - 34.0);
+  let targetX = getHighwayCenterX(lookZ);
+  let targetZ = lookZ;
 
-  if (dist < 10.0 && v.loopWaypointIdx < waypoints.length - 1) {
-    v.loopWaypointIdx++;
+  // Thread cleanly through any active Police Roadblock gap ahead
+  for (const rb of chase.roadblocks ?? []) {
+    if (!rb.active) continue;
+    const distAhead = v.position.z - rb.z;
+    if (distAhead > -3.0 && distAhead < 75.0) {
+      targetX = (rb.gapMinX + rb.gapMaxX) * 0.5;
+      targetZ = Math.min(v.position.z - 12.0, rb.z - 6.0);
+      break;
+    }
   }
 
+  // Dodge slow commuter traffic directly ahead
+  for (const other of chase.vehicles) {
+    if (other.id === v.id || !other.alive || other.kind !== 'civilian_traffic') continue;
+    const dzAhead = v.position.z - other.position.z;
+    if (dzAhead > 1.0 && dzAhead < 24.0 && Math.abs(other.position.x - v.position.x) < 3.1) {
+      const roadCx = getHighwayCenterX(other.position.z);
+      targetX = other.position.x >= roadCx ? other.position.x - 4.8 : other.position.x + 4.8;
+      break;
+    }
+  }
+
+  const dx = targetX - v.position.x;
+  const dz = targetZ - v.position.z;
   const desiredYaw = yawFromDelta(dx, dz);
   const diff = angleDiff(v.yaw, desiredYaw);
-  const turn = Math.max(-1, Math.min(1, diff * 1.9));
+  const turn = Math.max(-1, Math.min(1, diff * 2.1));
   v.steerAngle = turn * 0.52;
   v.boosting = false;
   v.drifting = Math.abs(diff) > 0.45 && v.speed > 14;
@@ -1606,17 +1647,17 @@ function stepAIWheelmanVehicle(
   // When an Enforcer player is chasing an AI Rat Getaway Car, drive briskly for an exciting pursuit!
   const spikeMult = v.spikePenaltyTimer > 0 ? 0.62 : 1.0;
   const empMult = chase.empShockTimer > 0 ? 0.68 : 1.0;
-  const straightSpeed = evasiveChase ? 29.0 : 20.5;
-  const cornerSpeed = evasiveChase ? 18.0 : 12.5;
+  const straightSpeed = evasiveChase ? 32.0 : 22.5;
+  const cornerSpeed = evasiveChase ? 21.0 : 14.5;
   const baseTargetSpeed = Math.abs(diff) > 0.65 ? cornerSpeed : straightSpeed;
   const targetSpeed = baseTargetSpeed * spikeMult * empMult;
   if (v.speed < targetSpeed) {
-    v.speed = Math.min(targetSpeed, v.speed + VAN_ACCEL * 0.72 * dt);
+    v.speed = Math.min(targetSpeed, v.speed + VAN_ACCEL * 0.78 * dt);
   } else {
     v.speed = Math.max(targetSpeed, v.speed - VAN_BRAKE * 0.65 * dt);
   }
 
-  v.yaw += turn * VAN_TURN_RATE * Math.min(1, Math.abs(v.speed) / 4.0) * dt;
+  v.yaw += turn * VAN_TURN_RATE * Math.min(1, Math.max(0.35, Math.abs(v.speed) / 4.0)) * dt;
   const gr = computeGearAndRpm(Math.abs(v.speed));
   v.gear = gr.gear;
   v.rpm = gr.rpm;

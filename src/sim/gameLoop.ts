@@ -456,10 +456,11 @@ export class TacticalSimulation {
         : null;
 
     const isConvoyMode = this.scenario.id === 'convoy_ambush';
+    const chaseEscaperFaction: Faction = isConvoyMode ? 'order' : 'outlaw';
     this.chase = createInitialChaseState(
       this.map,
       hotStart,
-      this.playerFaction,
+      chaseEscaperFaction,
       this.playerFaction,
       isConvoyMode
     );
@@ -4158,7 +4159,7 @@ export class TacticalSimulation {
 
     // Chain directly into live Getaway Vehicle & Hot Pursuit phase with 1.6s dramatic transition cue!
     if (this.scenario.chainsIntoHotPursuit) {
-      activateGetawayChase(this.chase, this.map, this.playerFaction);
+      activateGetawayChase(this.chase, this.map, 'outlaw', this.playerFaction, false);
       this.getawayTransitionTimer = 1.6;
       this.contextualPrompt =
         this.playerFaction === 'order'
@@ -4301,12 +4302,22 @@ export class TacticalSimulation {
       this.pushAudio('door_breach', van.position, 0.85);
     }
 
+    let interceptorTargetHint = '';
+    if (this.chase.playerChaseRole === 'interceptor' && van && playerVeh && playerVeh.id !== van.id) {
+      const dz = Math.round(playerVeh.position.z - van.position.z);
+      interceptorTargetHint =
+        dz >= 0 ? ` • TARGET ${dz}m AHEAD` : ` • TARGET ${Math.abs(dz)}m BEHIND`;
+    }
+
     this.contextualPrompt =
       this.chase.seat === 'driver'
-        ? this.playerFaction === 'order'
-          ? `[INTERCEPTOR] WASD DRIVE • [SHIFT] NOS • [F] EMP PULSE • [C] CAM • ${Math.round(this.chase.distanceToEscape)}m`
+        ? this.chase.playerChaseRole === 'interceptor'
+          ? `[INTERCEPTOR] WASD DRIVE • [SHIFT] NOS • [F] EMP PULSE • [C] CAM${interceptorTargetHint} • ESCAPE ${Math.round(this.chase.distanceToEscape)}m`
           : `[DRIVER] WASD DRIVE • [SHIFT] NOS • [SPACE] DRIFT • [F] SMOKE • [C] CAM • ${Math.round(this.chase.distanceToEscape)}m`
         : `[GUNNER - AI WHEELMAN] AIM & SHOOT • [R] RELOAD • [V] TAKE WHEEL • ${Math.round(this.chase.distanceToEscape)}m`;
+
+    const escapeWinner: Faction = van?.faction ?? 'outlaw';
+    const interceptWinner: Faction = escapeWinner === 'order' ? 'outlaw' : 'order';
 
     if (res.outcome === 'escaped') {
       if (res.comboCashBonus && res.comboCashBonus > 0) {
@@ -4318,10 +4329,10 @@ export class TacticalSimulation {
         this.tick
       );
       this.pushAudio('getaway_trigger', cmd.position, 1.0);
-      this.finishRound('outlaw', res.reason);
+      this.finishRound(escapeWinner, res.reason);
     } else if (res.outcome === 'busted') {
       this.moralStanding.applyShift(+10, 'Intercepted in Pursuit', this.tick);
-      this.finishRound('order', res.reason);
+      this.finishRound(interceptWinner, res.reason);
     }
   }
 
